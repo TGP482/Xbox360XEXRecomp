@@ -20,7 +20,7 @@ set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
 # guest threads read the pads, which SDL's debug-only main thread checks reject
 set(SDL_ASSERTIONS release CACHE STRING "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
-# FFmpeg's LGPL shared build for XMA (libavcodec's XMA2 decoder): the runtime loads its DLLs, the headers match them
+# FFmpeg's LGPL shared build for XMA (libavcodec's WMA Pro decoder): the runtime loads its DLLs, the headers match them
 FetchContent_Declare(ffmpeg
     URL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip)
 FetchContent_MakeAvailable(tomlplusplus imgui SDL3 ffmpeg)

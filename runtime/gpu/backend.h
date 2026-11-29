@@ -63,6 +63,7 @@ public:
 };
 
 std::unique_ptr<Backend> CreateBackend();  // Direct3D 12
+std::unique_ptr<Backend> CreateD3D11Backend();
 // the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
 app::Renderer Renderer(app::Renderer setting);
 // Renderer(setting)'s backend, null for one this build lacks

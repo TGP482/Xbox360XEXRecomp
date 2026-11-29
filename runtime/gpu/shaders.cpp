@@ -338,6 +338,17 @@ float3 CubeDir(float3 c) {
 }
 )";
 
+// FXC lacks HLSL 2021's select and or; its ?: and || run per component
+const char* kDxbcPrelude = R"(#define select(c, a, b) ((c) ? (a) : (b))
+#define or(a, b) ((a) || (b))
+cbuffer Swizzles : register(b4) { uint4 g_swizzles[8]; };
+float4 Swizzled(float4 v, uint t) {
+    uint m = g_swizzles[t >> 2][t & 3];
+    float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
+    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
+}
+)";
+
 const char* kVertexPrelude = R"(cbuffer Fetch : register(b3) { uint4 g_vfetch[32]; };
 ByteAddressBuffer g_vertices : register(t0, space1);
 
@@ -415,13 +426,15 @@ static float oDepth;
 
 class Translator {
 public:
-    Translator(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt, ShaderInfo& info)
-        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info) {}
+    Translator(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt, ShaderInfo& info,
+               ShaderTarget target)
+        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info), target_(target) {}
 
     std::string Translate();
 
 private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
+    bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
     void Line(const std::string& s) { body_ += std::string(indent_ * 4, ' ') + s + "\n"; }
     void Open(const std::string& s) {
         Line(s + (s.empty() ? "{" : " {"));
@@ -450,6 +463,7 @@ private:
     std::string ScalarExpr(const Alu& a);
     std::string Reg(uint32_t index, bool rel) const;
     uint32_t Binding(const Fetch& f);
+    uint8_t DxbcSampler(const TextureBinding& b) const;
     std::string Head() const;
     std::string Entry() const;
 
@@ -458,6 +472,7 @@ private:
     size_t dwords_;
     const ShaderOptions& opt_;
     ShaderInfo& info_;
+    ShaderTarget target_;
     std::string body_;
     int indent_ = 0;
     bool index_written_ = false;  // vertex: r0.x, where the vertex's index arrives, written
@@ -497,6 +512,7 @@ std::string Translator::Source(const Alu& a, int n, bool force_const) {
 }
 
 std::string Translator::Sampler(uint32_t t) const {
+    if (Dxbc()) return F("s%u", info_.sampler_slots[t]);
     if (!opt_.sampler_heap) return F("s%u", t);
     return F("g_samplers[g_%s_samplers[%u].%c]", Pixel() ? "ps" : "vs", (t & 31) / 4, "xyzw"[t % 4]);
 }
@@ -756,7 +772,18 @@ uint32_t Translator::Binding(const Fetch& f) {
             return i;
     }
     list.push_back(b);
+    if (Dxbc()) info_.sampler_slots.push_back(DxbcSampler(b));
     return uint32_t(list.size() - 1);
+}
+
+// a slot per texture while they last, then the slot of the first texture of the same fetch constant
+uint8_t Translator::DxbcSampler(const TextureBinding& b) const {
+    uint32_t i = uint32_t(info_.sampler_slots.size());
+    if (i < kDxbcSamplers) return uint8_t(i);
+    for (uint32_t k = 0; k < kDxbcSamplers; k++) {
+        if (info_.textures[k].fetch == b.fetch) return uint8_t(k);
+    }
+    return uint8_t(kDxbcSamplers - 1);
 }
 
 void Translator::EmitTextureFetch(const Fetch& f) {
@@ -816,6 +843,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             fetch = F("t%u.Sample(%s, %s)", t, smp.c_str(), at.c_str());
         }
         Line("float4 ft = " + fetch + ";");
+        if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
         bool flagged = Pixel() && dim == kDim2D && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;
@@ -964,8 +992,12 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
 
 // helpers the ALU expressions call, which set the pending predicate, address register and kill
 std::string Translator::Head() const {
-    std::string s = kPrelude + Hooks().Constants() + kPreludeEnd;
-    s += Pixel() ? kPixelPrelude : kVertexPrelude;
+    std::string s = Dxbc() ? kDxbcPrelude : "";
+    s += kPrelude + Hooks().Constants() + kPreludeEnd;
+    std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
+    // DXBC has no register spaces: the vertex bytes take a texture slot
+    if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
+    s += stage;
     s += R"(static bool pn;
 static bool pn_set;
 static int a0n;
@@ -1007,7 +1039,8 @@ void CommitAlu() {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3;
         s += F("%s<float4> t%u : register(t%u);\n", kTypes[dim], i, i);
-        if (!opt_.sampler_heap) s += F("SamplerState s%u : register(s%u);\n", i, i);
+        bool slot_owner = !Dxbc() || info_.sampler_slots[i] == i;
+        if (!opt_.sampler_heap && slot_owner) s += F("SamplerState s%u : register(s%u);\n", i, i);
     }
     return s;
 }
@@ -1113,9 +1146,9 @@ std::string Translator::Translate() {
 }  // namespace
 
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info) {
+                            ShaderInfo& info, ShaderTarget target) {
     info = {};
-    return Translator(stage, code, dwords, opt, info).Translate();
+    return Translator(stage, code, dwords, opt, info, target).Translate();
 }
 
 FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords) {

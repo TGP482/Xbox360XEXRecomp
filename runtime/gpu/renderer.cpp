@@ -26,8 +26,11 @@ constexpr wchar_t kNoRenderer[] =
 app::Renderer Renderer(app::Renderer setting) { return g_extension ? app::Renderer::D3D12 : setting; }
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
-    if (Renderer(setting) == app::Renderer::D3D12) return CreateBackend();
-    return nullptr;
+    switch (Renderer(setting)) {
+        case app::Renderer::D3D12: return CreateBackend();
+        case app::Renderer::D3D11: return CreateD3D11Backend();
+        default: return nullptr;
+    }
 }
 
 void NoRenderer() {

@@ -12,10 +12,6 @@
 
 namespace gpu {
 
-// what a renderer's compiler makes of the HLSL
-enum class ShaderTarget : uint8_t { Dxil, Dxbc, Spirv };
-constexpr size_t kShaderTargets = 3;
-
 // a renderer's own data for a shader, its variants among them
 struct ShaderHost {
     virtual ~ShaderHost() = default;

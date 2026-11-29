@@ -312,6 +312,7 @@ float xmul(float a, float b) { return (a == 0 || b == 0) ? 0 : a * b; }
 float4 xmul(float4 a, float4 b) { return select(or(a == 0, b == 0), (float4)0, a * b); }
 float xdot4(float4 a, float4 b) { float4 m = xmul(a, b); return m.x + m.y + m.z + m.w; }
 float xdot3(float4 a, float4 b) { float4 m = xmul(a, b); return m.x + m.y + m.z; }
+float xdot2(float4 a, float4 b) { float4 m = xmul(a, b); return m.x + m.y; }
 int AddressReg(float v) { return clamp(int(floor(v + 0.5)), -256, 255); }
 
 // s1 is the vector as zzxy: tc, sc, twice the major axis, face
@@ -552,7 +553,7 @@ std::string Translator::VectorExpr(const Alu& a) {
         case kCndGt: return "select(s1 > 0, s2, s3)";
         case kDot4: return "xdot4(s1, s2).xxxx";
         case kDot3: return "xdot3(s1, s2).xxxx";
-        case kDot2Add: return "(xmul(s1.x, s2.x) + xmul(s1.y, s2.y) + s3.x).xxxx";
+        case kDot2Add: return "(xdot2(s1, s2) + s3.x).xxxx";
         case kCube: return "Cube(s1)";
         case kMax4: return "max(max(s1.x, s1.y), max(s1.z, s1.w)).xxxx";
         case kPredSetEPush: return "PredPush(s1.w == 0 && s2.w == 0, s1.x == 0 && s2.x == 0, s1)";
@@ -1110,17 +1111,17 @@ POut main(PIn i) {
     s += Hooks().Output();
     if (opt_.alpha_test) {
         s += R"(    float a = oC[0].a;
-    bool pass = true;
+    bool shown = true;
     switch (g_alpha_func) {
-        case 0: pass = false; break;
-        case 1: pass = a < g_alpha_ref; break;
-        case 2: pass = a == g_alpha_ref; break;
-        case 3: pass = a <= g_alpha_ref; break;
-        case 4: pass = a > g_alpha_ref; break;
-        case 5: pass = a != g_alpha_ref; break;
-        case 6: pass = a >= g_alpha_ref; break;
+        case 0: shown = false; break;
+        case 1: shown = a < g_alpha_ref; break;
+        case 2: shown = a == g_alpha_ref; break;
+        case 3: shown = a <= g_alpha_ref; break;
+        case 4: shown = a > g_alpha_ref; break;
+        case 5: shown = a != g_alpha_ref; break;
+        case 6: shown = a >= g_alpha_ref; break;
     }
-    if (!pass) discard;
+    if (!shown) discard;
 )";
     }
     s += "    POut o;\n";

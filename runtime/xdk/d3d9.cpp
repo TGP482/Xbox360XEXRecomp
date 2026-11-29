@@ -1620,8 +1620,7 @@ HLE_FUNC(D3D_SetDefaultRegisters) {
 
 // Occlusion queries count on the host; other types stay with the library
 namespace {
-std::unordered_map<uint32_t, uint32_t> g_queries;  // the library's query to the host's
-uint32_t g_next_query = 0;
+std::unordered_map<uint32_t, uint32_t> g_queries;  // the library's query to its own host slot, kept for life
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(D3DQuery_Issue));
@@ -1638,8 +1637,8 @@ PPC_FUNC(GUEST(D3DQuery_Issue)) {
     std::lock_guard lock(g_lock);
     gpu::Backend* backend = Backend();
     if (flags & 2) {
-        g_queries[query] = g_next_query;
-        backend->BeginQuery(g_next_query++);
+        uint32_t slot = g_queries.try_emplace(query, uint32_t(g_queries.size())).first->second;
+        backend->BeginQuery(slot);
     }
     auto it = g_queries.find(query);
     if (flags & 1 && it != g_queries.end()) backend->EndQuery(it->second);

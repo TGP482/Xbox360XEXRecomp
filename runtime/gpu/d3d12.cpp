@@ -36,6 +36,7 @@
 #include "kernel/memory.h"
 
 namespace gpu {
+namespace {
 
 // a translation of the title's microcode for one set of options
 struct Variant {
@@ -45,15 +46,12 @@ struct Variant {
     std::atomic<bool> building{false};  // compiling on a build thread; dxil and key are read once it is done
 };
 
-struct Shader {
-    ShaderStage stage;
-    std::vector<uint32_t> code;
-    uint64_t hash = 0;  // of code
-    ShaderInfo info;  // default options: what the title's Direct3D links and fetches by
+// the variants this renderer built for a shader
+struct DxilShader final : ShaderHost {
     std::unordered_map<uint64_t, std::unique_ptr<Variant>> variants;
 };
 
-namespace {
+DxilShader& Host(const Shader* s) { return static_cast<DxilShader&>(*s->host[size_t(ShaderTarget::Dxil)]); }
 
 using Microsoft::WRL::ComPtr;
 
@@ -630,8 +628,7 @@ class D3D12Backend final : public Backend, public Context {
 public:
     ~D3D12Backend() override;
     bool Init(uint32_t width, uint32_t height) override;
-    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) override;
-    const ShaderInfo& Info(const Shader* s) const override { return s->info; }
+    void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
     void DrawBatch(size_t count, const DrawSource& get) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
@@ -852,7 +849,6 @@ private:
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
-    std::vector<std::unique_ptr<Shader>> shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> resolve_pipelines_;
     std::unordered_map<uint64_t, uint32_t> sampler_sets_;
@@ -1620,16 +1616,10 @@ void D3D12Backend::ApplySpanClear(Target& t) {
 
 // Shaders and pipelines
 
-Shader* D3D12Backend::CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) {
-    auto s = std::make_unique<Shader>();
-    s->stage = stage;
-    s->code.assign(code, code + dwords);
-    s->hash = Hash64(code, dwords * 4);
-    TranslateShader(stage, code, dwords, ShaderOptions{}, s->info);
-    if (s->info.unknown) LOGR("shader: %u instructions not understood", s->info.unknown);
-    if (s->info.memexport) LOGR("shader: memory export left out");
-    shaders_.push_back(std::move(s));
-    return shaders_.back().get();
+// a shader drawn again after a renderer swap keeps the variants built before it
+void D3D12Backend::Adopt(Shader& s, const std::string&) {
+    auto& host = s.host[size_t(ShaderTarget::Dxil)];
+    if (!host) host = std::make_unique<DxilShader>();
 }
 
 Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
@@ -1655,7 +1645,7 @@ void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile) {
 
 Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
-    auto& v = s->variants[key];
+    auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info);

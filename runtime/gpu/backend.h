@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
+#include "gpu/shader_object.h"
 #include "gpu/state.h"
 
 namespace gpu {
@@ -18,9 +20,12 @@ public:
     virtual ~Backend() = default;
     // the title's back buffer size, the output window may differ
     virtual bool Init(uint32_t width, uint32_t height) = 0;
-    // the title's microcode in host order, kept for the shader's life; State::ps may be null for depth only draws
-    virtual Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) = 0;
-    virtual const ShaderInfo& Info(const Shader* s) const = 0;
+    // the title's microcode in host order, kept for the title's life whichever renderer draws it; State::ps may be
+    // null for depth only draws
+    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords);
+    const ShaderInfo& Info(const Shader* s) const { return s->info; }
+    // each shader CreateShader made, with its HLSL at default options: the renderer sets its ShaderHost
+    virtual void Adopt(Shader& /*s*/, const std::string& /*hlsl*/) {}
     virtual void Draw(const State& s, const DrawArgs& a) = 0;
     // count draws in order, which the renderer may record on several threads; get fills draw i, once each
     using DrawSource = std::function<void(size_t, const State*&, const DrawArgs*&)>;

@@ -330,10 +330,7 @@ public:
         });
         return true;
     }
-    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) override {
-        return inner_->CreateShader(stage, code, dwords);
-    }
-    const ShaderInfo& Info(const Shader* s) const override { return inner_->Info(s); }
+    void Adopt(Shader& s, const std::string& hlsl) override { inner_->Adopt(s, hlsl); }
 
     void Draw(const State& s, const DrawArgs& a) override {
         if (!s.vs) return;

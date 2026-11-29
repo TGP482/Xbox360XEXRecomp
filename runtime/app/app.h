@@ -19,6 +19,7 @@ inline const char* RendererName(Renderer r) {
     if (r == Renderer::D3D11) return "Direct3D 11";
     return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
 }
+Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 inline constexpr int kPorts = 4;
 // the console's language ids, as XGetLanguage returns them
@@ -39,7 +40,7 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
-    Renderer renderer = Renderer::D3D12;  // one that fails to start, or loses the GPU, gives way to the others
+    Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     uint32_t aniso = 0;              // forced on every texture in place of the game's, 0 off
     uint32_t msaa = 0;               // samples of the title's multisampled targets, 0 off
     bool async_shaders = true;       // a draw whose shaders are still being built is skipped; settings file only

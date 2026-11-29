@@ -333,6 +333,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override {
         width_ = width;
         height_ = height;
+        LogSupport();
         if (!Start(renderer_) && !StartOther(renderer_)) return false;
         thread_ = std::thread([this] {
             kernel::UseHostCores();
@@ -497,6 +498,7 @@ private:
             return false;
         }
         renderer_ = r;
+        LOGR("Renderer: %s", app::RendererName(r));
         ForEachShader([&](Shader& s, const std::string& hlsl) { inner_->Adopt(s, hlsl); });
         std::lock_guard lock(queue_lock_);
         for (uint32_t slot = 0; slot < kQuerySlots; slot++)

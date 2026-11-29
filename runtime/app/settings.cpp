@@ -21,6 +21,7 @@
 #include "app/app.h"
 #include "audio/xaudio2.h"
 #include "core/log.h"
+#include "gpu/backend.h"
 
 namespace app {
 
@@ -30,6 +31,8 @@ const char* kModes[] = {"fullscreen", "borderless", "windowed"};
 const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};  // by Renderer
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
+
+bool OnWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
 
 // "keyboard", "controllerN", both joined by '+', or "none"
 std::string PortName(const Port& p) {
@@ -94,6 +97,11 @@ void LoadPlayers(const toml::table& t, Settings& s) {
 Settings& Get() {
     static Settings s;
     return s;
+}
+
+Renderer DefaultRenderer() {
+    if (OnWine() && gpu::Supported(Renderer::Vulkan)) return Renderer::Vulkan;
+    return gpu::Supported(Renderer::D3D12) ? Renderer::D3D12 : Renderer::D3D11;
 }
 
 void Load() {

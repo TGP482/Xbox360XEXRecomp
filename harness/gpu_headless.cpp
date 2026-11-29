@@ -4,6 +4,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "harness.h"
+#include "kernel/kernel.h"
 
 namespace gpu {
 namespace {
@@ -28,5 +29,12 @@ public:
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<HeadlessBackend>(); }
+app::Renderer Renderer(app::Renderer setting) { return setting; }
+std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
+
+void NoRenderer() {
+    LOGE("harness: no renderer");
+    kernel::Shutdown(1);
+}
 
 }  // namespace gpu

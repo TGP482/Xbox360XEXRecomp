@@ -23,6 +23,13 @@ Shader* NewShader(ShaderStage stage, const uint32_t* code, size_t dwords, std::s
     return g_shaders.back().get();
 }
 
+void ForEachShader(const std::function<void(Shader&, const std::string& hlsl)>& f) {
+    for (const std::unique_ptr<Shader>& s : g_shaders) {
+        ShaderInfo info;
+        f(*s, TranslateShader(s->stage, s->code.data(), s->code.size(), ShaderOptions{}, info));
+    }
+}
+
 Shader* Backend::CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) {
     std::string hlsl;
     Shader* s = NewShader(stage, code, dwords, hlsl);

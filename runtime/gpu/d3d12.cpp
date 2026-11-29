@@ -55,6 +55,23 @@ DxilShader& Host(const Shader* s) { return static_cast<DxilShader&>(*s->host[siz
 
 using Microsoft::WRL::ComPtr;
 
+// what anti latency waits on: the frame fence
+class FenceWaiter final : public latency::FrameFence {
+public:
+    explicit FenceWaiter(ComPtr<ID3D12Fence> fence)
+        : fence_(std::move(fence)), event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+    ~FenceWaiter() override { CloseHandle(event_); }
+    void Wait(uint64_t value) override {
+        if (fence_->GetCompletedValue() < value && SUCCEEDED(fence_->SetEventOnCompletion(value, event_))) {
+            WaitForSingleObject(event_, INFINITE);
+        }
+    }
+
+private:
+    ComPtr<ID3D12Fence> fence_;
+    HANDLE event_;
+};
+
 constexpr int kFrames = 3;  // frames in flight, one more queued than the GPU runs
 constexpr uint64_t kUploadSize = 96ull << 20;  // per frame, more chunks while a frame needs them
 constexpr uint64_t kDrawUploads = 16ull << 20;  // a draw's indices, vertices and constants, at most
@@ -639,6 +656,7 @@ public:
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
+    bool Lost() override { return lost_.load(std::memory_order_relaxed); }
 
     // Context
     ID3D12Device* Device() override { return dev_.Get(); }
@@ -814,7 +832,11 @@ private:
     std::vector<uint32_t> free_rtv_, free_dsv_;
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12Fence> fence_;
+    std::shared_ptr<latency::FrameFence> latency_fence_;
     HANDLE event_ = nullptr;
+    bool started_ = false;  // Init went through
+    bool present_failed_ = false;  // logged once
+    std::atomic<bool> lost_{false};
     uint64_t fence_value_ = 0;
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
@@ -977,9 +999,10 @@ private:
 };
 
 D3D12Backend::~D3D12Backend() {
-    if (!dev_) return;
-    Submit(true);
-    ImGui_ImplDX12_Shutdown();
+    if (started_) {
+        Submit(true);
+        ImGui_ImplDX12_Shutdown();
+    }
     if (event_) CloseHandle(event_);
 }
 
@@ -1003,6 +1026,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     }
     Begin();
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
+    started_ = true;
     return true;
 }
 
@@ -1165,6 +1189,7 @@ void D3D12Backend::CreateFrames() {
         dev_->CreateShaderResourceView(ring.list[0].res.Get(), &raw, CopyView(kPsTextures + i));
     }
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+    latency_fence_ = std::make_shared<FenceWaiter>(fence_);
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&L().cl));
     for (size_t l = 1; l < lanes_.size(); l++) {
@@ -3496,11 +3521,11 @@ void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
     Submit(false);
     bool vsync = app::Get().vsync;
     HRESULT hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    static bool lost = false;
-    if (FAILED(hr) && !std::exchange(lost, true)) {
+    if (FAILED(hr) && !std::exchange(present_failed_, true)) {
         uint32_t why = uint32_t(dev_->GetDeviceRemovedReason());
         LOGE("D3D12: present failed %08X, device removed for %08X", uint32_t(hr), why);
     }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) lost_ = true;
 }
 
 void D3D12Backend::Present(const uint32_t front[6]) {
@@ -3512,7 +3537,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     }
     ResizeSwap();
     ShowFrame(t);
-    latency::Submitted(fence_.Get(), CurrentFrame().fence);
+    latency::Submitted(latency_fence_, CurrentFrame().fence);
 
     for (const UploadChunk& c : LaneRing().list) g_perf.upload_bytes += c.used;
     presents_++;

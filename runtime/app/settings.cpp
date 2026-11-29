@@ -27,6 +27,7 @@ namespace app {
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
+const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};  // by Renderer
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
@@ -111,6 +112,9 @@ void Load() {
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
+    std::string renderer = t["renderer"].value_or(std::string(kRenderers[uint32_t(s.renderer)]));
+    for (uint32_t i = 0; i < 3; i++)
+        if (renderer == kRenderers[i]) s.renderer = Renderer(i);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
     s.async_shaders = t["async_shaders"].value_or(s.async_shaders);
@@ -142,6 +146,7 @@ toml::table Table() {
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
+                  {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
                   {"async_shaders", s.async_shaders},

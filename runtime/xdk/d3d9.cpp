@@ -171,16 +171,8 @@ void RequireLayout() {
 gpu::Backend* Backend() {
     if (g_backend) return g_backend.get();
     RequireLayout();
-    g_backend = gpu::Threaded(gpu::CreateBackend());
-    if (!g_backend->Init(kTitleWidth, kTitleHeight)) {
-        LOGE("d3d: renderer init failed");
-        // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
-        MessageBoxW(nullptr,
-                    L"Direct3D 12 could not be started. Make sure your graphics card supports it and its driver is "
-                    L"up to date.",
-                    app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
-        kernel::Shutdown(1);
-    }
+    g_backend = gpu::Threaded(app::Get().renderer);
+    if (!g_backend->Init(kTitleWidth, kTitleHeight)) gpu::NoRenderer();
     return g_backend.get();
 }
 

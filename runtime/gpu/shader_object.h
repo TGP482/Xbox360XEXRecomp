@@ -3,6 +3,7 @@
 // built for it
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,5 +31,7 @@ struct Shader {
 
 // the title's microcode in host order, kept for the title's life; hlsl gets its translation at default options
 Shader* NewShader(ShaderStage stage, const uint32_t* code, size_t dwords, std::string& hlsl);
+// each shader so far with its translation at default options, for a renderer started after a swap
+void ForEachShader(const std::function<void(Shader&, const std::string& hlsl)>& f);
 
 }  // namespace gpu

@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "app/app.h"
 #include "gpu/shader_object.h"
 #include "gpu/state.h"
 
@@ -57,11 +58,21 @@ public:
     // job runs on the renderer after the commands before it, with the fences passed by then; it may read the title's
     // fenced buffers, so a fence wait waits for it
     virtual void Run(std::function<void(Backend&, uint64_t)> job) { job(*this, 0); }
+    // the GPU was removed, hung or reset: nothing drawn shows again; any thread
+    virtual bool Lost() { return false; }
 };
 
-std::unique_ptr<Backend> CreateBackend();
-// records on the title's thread and runs inner on a render thread (threaded.cpp)
-std::unique_ptr<Backend> Threaded(std::unique_ptr<Backend> inner);
+std::unique_ptr<Backend> CreateBackend();  // Direct3D 12
+// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
+app::Renderer Renderer(app::Renderer setting);
+// Renderer(setting)'s backend, null for one this build lacks
+std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);
+// records on the title's thread and runs the renderer on a render thread (threaded.cpp); a present that finds the
+// setting naming another renderer swaps to it, and one that fails to start or loses the GPU gives way to the first of
+// the others that starts
+std::unique_ptr<Backend> Threaded(app::Renderer renderer);
+// tells the player no renderer starts on this PC, then quits
+[[noreturn]] void NoRenderer();
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};

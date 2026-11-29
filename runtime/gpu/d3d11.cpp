@@ -419,6 +419,10 @@ private:
 
     // targets
     Target* EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height);
+    // scale, less where w x h title pixels would pass the largest texture edge
+    float EdgeScale(float scale, uint32_t w, uint32_t h) const {
+        return std::min(scale, float(max_size_) / float(std::max(w, h)));
+    }
     void MakeTargetViews(Target& t);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
@@ -479,7 +483,8 @@ private:
     void Unbind();
 
     // resolves, copies and present
-    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1);
+    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
+                             uint32_t faces = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
@@ -852,7 +857,7 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     t.samples = HostSamples(sf.samples);
     t.width = width;
     t.height = std::max(height, old.height);
-    t.scale = scale_;
+    t.scale = EdgeScale(scale_, t.width, t.height);
     t.fmt = depth ? kDepthFormat : ColorFormat(sf.format);
     t.w = uint32_t(std::ceil(t.width * t.scale));
     t.h = uint32_t(std::ceil(t.height * t.scale));
@@ -1088,6 +1093,11 @@ ID3D11BlendState* D3D11Backend::BlendState(const StateKey& k) {
     D3D11_BLEND_DESC d{};
     d.AlphaToCoverageEnable = Bits(k.color_control, 4, 1);
     d.IndependentBlendEnable = TRUE;
+    // the slots past the title's four as well: a zero factor is no D3D11_BLEND
+    for (D3D11_RENDER_TARGET_BLEND_DESC& rt : d.RenderTarget) {
+        rt = {FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO,
+              D3D11_BLEND_OP_ADD, 0};
+    }
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t b = k.blend[i];
         D3D11_RENDER_TARGET_BLEND_DESC& rt = d.RenderTarget[i];
@@ -1194,8 +1204,9 @@ void D3D11Backend::SetPass(Pass p, ID3D11ShaderResourceView* src, const PassCons
 void D3D11Backend::RunPass(Pass p, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* src,
                            const PassConstants& c, const D3D11_VIEWPORT& vp, const RECT& scissor) {
     if (!EnsurePass(p)) return;
-    SetPass(p, src, c, vp, scissor);
+    // the target first: a source still bound as one would be dropped from the shader
     ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    SetPass(p, src, c, vp, scissor);
     ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     ctx_->OMSetDepthStencilState(pass_depth_[0].Get(), 0);
     ctx_->Draw(4, 0);
@@ -1934,7 +1945,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, r.dst_faces);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
         dst.copied = -1;
         if (dst.tex) CopyResolve(*src, dst, r);
         auto read = cpu_reads_.find(r.dst_base);
@@ -1960,15 +1971,17 @@ bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
-Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces) {
+Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
+                                       uint32_t faces) {
     constexpr size_t kSpares = 2;
+    scale = EdgeScale(scale, w, h);
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale_)) return dst;
+    if (Fits(dst, format, w, h, faces, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
-        if (it->second.scale != scale_) {
+        if (it->second.scale != scale) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale_)) {
+        } else if (Fits(it->second, format, w, h, faces, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -1983,10 +1996,10 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
-    dst.scale = scale_;
+    dst.scale = scale;
     D3D11_TEXTURE2D_DESC d{};
-    d.Width = std::max(uint32_t(std::ceil(w * scale_)), 1u);
-    d.Height = std::max(uint32_t(std::ceil(h * scale_)), 1u);
+    d.Width = std::max(uint32_t(std::ceil(w * scale)), 1u);
+    d.Height = std::max(uint32_t(std::ceil(h * scale)), 1u);
     d.MipLevels = 1;
     d.ArraySize = faces;
     d.Format = format;
@@ -2048,7 +2061,7 @@ void D3D11Backend::Copy(const CopyArgs& c) {
     if (sr.x2 <= sr.x1 || sr.y2 <= sr.y1) sr = {0, 0, int32_t(src.width), int32_t(src.height)};
     Rect dr = c.dst_rect;
     if (dr.x2 <= dr.x1 || dr.y2 <= dr.y1) dr = {0, 0, int32_t(dst.width), int32_t(dst.height)};
-    Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height);
+    Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height, from->second.scale);
     out.copied = int32_t(dst.format);
     if (out.tex) CopyResolved(resolved_[ResolvedKey(src.base, 0)], out, sr, dr);
 }
@@ -2064,10 +2077,11 @@ void D3D11Backend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, c
     c.opts[1] = 1;  // alpha kept
     c.opts[2] = 1;  // one tap
     c.opts[3] = 1;
-    float dw = (dst.x2 - dst.x1) * scale_;
-    float dh = (dst.y2 - dst.y1) * scale_;
-    D3D11_VIEWPORT vp{dst.x1 * scale_, dst.y1 * scale_, dw, dh, 0, 1};
-    RECT sc{0, 0, LONG(std::ceil(to.width * scale_)), LONG(std::ceil(to.height * scale_))};
+    float ts = to.scale;
+    float dw = (dst.x2 - dst.x1) * ts;
+    float dh = (dst.y2 - dst.y1) * ts;
+    D3D11_VIEWPORT vp{dst.x1 * ts, dst.y1 * ts, dw, dh, 0, 1};
+    RECT sc{0, 0, LONG(std::ceil(to.width * ts)), LONG(std::ceil(to.height * ts))};
     RunPass(Pass::Blit, to.rtv[0].Get(), from.srv.Get(), c, vp, sc);
 }
 
@@ -2129,13 +2143,14 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     if (!EnsurePass(pass)) return;
     // source in its own host pixels; destination in whole host pixels by HostRect's rule, so tiled resolves meet
     float ss = src.scale;
-    float k = ss / scale_;
+    float ds = dst.scale;
+    float k = ss / ds;
     Rect span{r.dst_x, r.dst_y, r.dst_x + r.rect.x2 - r.rect.x1, r.dst_y + r.rect.y2 - r.rect.y1};
-    RECT to = HostRect(span, scale_);
+    RECT to = HostRect(span, ds);
     float bias = src.depth ? 1.0f : std::exp2(float(r.exp_bias));
     PassConstants c;
-    c.rect[0] = r.rect.x1 * ss + (to.left - r.dst_x * scale_) * k;
-    c.rect[1] = r.rect.y1 * ss + (to.top - r.dst_y * scale_) * k;
+    c.rect[0] = r.rect.x1 * ss + (to.left - r.dst_x * ds) * k;
+    c.rect[1] = r.rect.y1 * ss + (to.top - r.dst_y * ds) * k;
     c.rect[2] = (to.right - to.left) * k;
     c.rect[3] = (to.bottom - to.top) * k;
     c.opts[0] = float(src.samples);
@@ -2143,7 +2158,7 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     c.opts[3] = bias;
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
     D3D11_VIEWPORT vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
-    RECT sc{0, 0, LONG(std::ceil(dst.width * scale_)), LONG(std::ceil(dst.height * scale_))};
+    RECT sc{0, 0, LONG(std::ceil(dst.width * ds)), LONG(std::ceil(dst.height * ds))};
     RunPass(pass, dst.rtv[std::min(r.dst_face, dst.faces - 1)].Get(), src.srv.Get(), c, vp, sc);
 }
 

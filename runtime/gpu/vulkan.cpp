@@ -1746,7 +1746,8 @@ VkImageView VulkanBackend::View(Image& img, VkImageViewType type, uint32_t swizz
     vi.components = Mapping(swizzle);
     bool depth = img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
     uint32_t layers = type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_3D ? 1 : img.layer_count;
-    vi.subresourceRange = {depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, img.levels, 0, layers};
+    VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange = {aspect, 0, img.levels, 0, layers};
     if (vkCreateImageView(device_, &vi, nullptr, &it->second) != VK_SUCCESS) it->second = VK_NULL_HANDLE;
     return it->second;
 }

@@ -606,7 +606,6 @@ private:
         uint32_t cb[2][kCbCount][2] = {};  // per stage and slot: offset and size, 0 none
         ID3D11ShaderResourceView* views[2][kPsTextures] = {};
         ID3D11SamplerState* samplers[2][kDxbcSamplers] = {};
-        uint32_t swizzles[2][kPsTextures] = {};
         bool valid = false;
     } binds_;
     // true where now differs from what the last draw set, which keeps it
@@ -1529,11 +1528,8 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
             ctx_->PSSetSamplers(0, kDxbcSamplers, samplers);
         }
     }
-    if (!last.valid || last.cb[side][kCbSwizzles][1] == 0 ||
-        std::memcmp(last.swizzles[side], swizzles, sizeof(swizzles)) != 0) {
-        std::memcpy(last.swizzles[side], swizzles, sizeof(swizzles));
-        BindBuffer(side == 0 ? 1 : 2, kCbSwizzles, swizzles, sizeof(swizzles));
-    }
+    // every draw: a ring discard loses the bytes the bound offset held, and BindBuffer uploads them again
+    BindBuffer(side == 0 ? 1 : 2, kCbSwizzles, swizzles, sizeof(swizzles));
 }
 
 // Draws

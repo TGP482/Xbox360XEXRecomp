@@ -1,6 +1,6 @@
 # Xbox 360 XEX Recomp
 
-A tool for creating unofficial native PC ports of Xbox 360 games. Games are statically recompiled from their PowerPC XEX into native 64 bit Windows executables. The game's PowerPC code is translated to C++ ahead of time. The Xbox 360 kernel, XAM and the XDK libraries are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12 renderer and played through XAudio2. 
+A tool for creating unofficial native PC ports of Xbox 360 games. Games are statically recompiled from their PowerPC XEX into native 64 bit Windows executables. The game's PowerPC code is translated to C++ ahead of time. The Xbox 360 kernel, XAM and the XDK libraries are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12, Direct3D 11 or Vulkan renderer and played through XAudio2. 
 
 For original Xbox games, see [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp).
 
@@ -58,7 +58,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Graphics
 - **Direct3D 9** - Implements the XDK's Direct3D draws, clears, resolves, swaps and queries at the API level, found in each game by signatures.
-- **Native Direct3D 12 Renderer** - Translates the Xenos GPU's shader microcode to HLSL, with rendering on its own thread, reversed depth and the shader and pipeline caches on disk.
+- **Native Direct3D 12, Direct3D 11 and Vulkan Renderers** - Translates the Xenos GPU's shader microcode to HLSL, with rendering on its own thread, reversed depth and the shader and pipeline caches on disk. The `renderer` setting picks one and switches it while the game runs. By default it is the best one for the PC, and one that fails falls back to the others.
 - **Renderer Extensions** - Allows a game to change render targets, add passes and add to the generated shaders through `gpu::Extension`, set with `gpu::SetExtension` from `GameInfo::init`.
 
 ### Audio
@@ -74,7 +74,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Miscellaneous
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
-- **Diagnostics** - Enables the Direct3D 12 debug layer with `XEX_D3D12_DEBUG`.
+- **Diagnostics** - Enables the Direct3D 12 debug layer with `XEX_D3D12_DEBUG` and the Vulkan validation layer with `XEX_VULKAN_DEBUG`.
 - **Headless Harness** - Builds and runs a game on Linux without a window, GPU, audio or controller, for testing.
 - **SDK Sync** - Keeps the `sdk/` copies in game repositories in step with this repository.
 

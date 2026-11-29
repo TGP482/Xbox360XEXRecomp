@@ -436,6 +436,12 @@ public:
 private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
     bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
+    bool Spirv() const { return target_ == ShaderTarget::Spirv; }
+    // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
+    std::string Slot(char kind, uint32_t i) const {
+        if (!Spirv()) return F("%c%u", kind, i);
+        return F("%c%u, space%u", kind, i, Pixel() ? 2u : 1u);
+    }
     void Line(const std::string& s) { body_ += std::string(indent_ * 4, ' ') + s + "\n"; }
     void Open(const std::string& s) {
         Line(s + (s.empty() ? "{" : " {"));
@@ -1013,8 +1019,10 @@ std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
-    // DXBC has no register spaces: the vertex bytes take a texture slot
+    // DXBC has no register spaces: the vertex bytes take a texture slot; SPIR-V's sit in set 0 with the constants
     if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
+    if (Spirv() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, "t0");
+    if (Spirv() && Pixel()) s.replace(s.find("register(b0)"), 12, F("register(b%u)", kSpirvPixelFloats));
     s += stage;
     s += R"(static bool pn;
 static bool pn_set;
@@ -1056,9 +1064,9 @@ void CommitAlu() {
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3;
-        s += F("%s<float4> t%u : register(t%u);\n", kTypes[dim], i, i);
+        s += F("%s<float4> t%u : register(%s);\n", kTypes[dim], i, Slot('t', i).c_str());
         bool slot_owner = !Dxbc() || info_.sampler_slots[i] == i;
-        if (!opt_.sampler_heap && slot_owner) s += F("SamplerState s%u : register(s%u);\n", i, i);
+        if (!opt_.sampler_heap && slot_owner) s += F("SamplerState s%u : register(%s);\n", i, Slot('s', i).c_str());
     }
     return s;
 }

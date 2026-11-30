@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -207,6 +208,9 @@ struct ShaderEntry {
     std::vector<uint8_t> decl_bytes;
     std::vector<int32_t> decl_elements;
 };
+// g_shaders and their entries; taken after g_lock, never before it. Locks taken every draw are shared_mutex,
+// a slim lock, taken whole
+std::shared_mutex g_shader_lock;
 std::unordered_map<uint32_t, ShaderEntry> g_shaders;  // by the library's shader object
 uint32_t g_shader_serial = 0;
 
@@ -263,6 +267,7 @@ void CreateShader(uint32_t container, uint32_t object, bool vertex) {
     if constexpr (kShaderObjects) return;
     if (!object) return;
     std::lock_guard lock(g_lock);
+    std::lock_guard shader_lock(g_shader_lock);
     ShaderEntry e;
     e.serial = ++g_shader_serial;
     if (!ReadContainer(container, 0, vertex, e)) {
@@ -286,6 +291,17 @@ ShaderEntry* ObjectShader(uint32_t object, bool vertex) {
     }
     ShaderEntry& kept = g_shaders[object] = std::move(e);
     return kept.shader ? &kept : nullptr;
+}
+
+// true when the device's shaders were read before, so reading them makes nothing on the renderer
+bool ShadersKnown(uint32_t dev) {
+    if constexpr (!kShaderObjects) return true;
+    auto known = [](uint32_t object, bool vertex) {
+        if (!object) return true;
+        auto it = g_shaders.find(object);
+        return it != g_shaders.end() && it->second.code == R32(object + (vertex ? kVsCode : kPsCode));
+    };
+    return known(R32(dev + kDevVertexShader), true) && known(R32(dev + kDevPixelShader), false);
 }
 
 ShaderEntry* FindShader(uint32_t object, bool vertex) {
@@ -551,7 +567,7 @@ struct GpuLoad {
 };
 // by device; the map under g_loads_lock, a device's list only its own thread touches, so loads never wait on g_lock
 std::unordered_map<uint32_t, std::vector<GpuLoad>> g_loads;
-std::mutex g_loads_lock;
+std::shared_mutex g_loads_lock;
 
 // the device's loads, null for none; only the device's thread changes them
 const std::vector<GpuLoad>* DeviceLoads(uint32_t dev) {
@@ -588,7 +604,7 @@ void ApplyLoads(const std::vector<GpuLoad>& loads, uint8_t* consts) {
     for (const GpuLoad& l : loads) std::memcpy(consts + l.first * kRegBytes, HostPtr(l.address), l.count * kRegBytes);
 }
 
-// a draw's shaders and their link, under g_lock; false when the vertex shader is not known
+// a draw's shaders and their link, under g_shader_lock; false when the vertex shader is not known
 bool ReadShaders(uint32_t dev, gpu::State& s, ShaderEntry*& vs) {
     vs = FindShader(R32(dev + kDevVertexShader), true);
     if (!vs) return false;
@@ -610,13 +626,6 @@ void ReadDevice(uint32_t dev, gpu::State& s, uint32_t* raw, bool tiling) {
     s.bools = static_cast<const uint8_t*>(HostPtr(dev + kDevBools));
     s.loops = static_cast<const uint8_t*>(HostPtr(dev + kDevLoops));
     s.fetch = static_cast<const uint8_t*>(HostPtr(dev + kDevFetch));
-}
-
-// the state of a draw from the device; false when its shaders are not known
-bool ReadState(uint32_t dev, gpu::State& s, uint32_t* raw, ShaderEntry*& vs) {
-    if (!ReadShaders(dev, s, vs)) return false;
-    ReadDevice(dev, s, raw, true);
-    return true;
 }
 
 // Command buffers: the title records them on other threads, each with its own device, and runs them on its own later.
@@ -705,6 +714,18 @@ struct RecordedList {
 };
 
 std::unordered_map<uint32_t, RecordedList> g_buffers;  // by command buffer, under g_lock
+std::atomic<size_t> g_pending_count = 0;                // g_pending's size, read without g_lock
+
+// a command buffer's list as the recording thread keeps it: entries are never erased and the map keeps its nodes
+RecordedList& ListOf(uint32_t buffer) {
+    thread_local std::unordered_map<uint32_t, RecordedList*> kept;
+    auto it = kept.find(buffer);
+    if (it != kept.end()) return *it->second;
+    std::lock_guard lock(g_lock);
+    RecordedList* list = &g_buffers[buffer];
+    kept[buffer] = list;
+    return *list;
+}
 
 uint32_t RecordingTo(uint32_t dev) {
     if constexpr (kDevCommandBuffer == xdk::kUnknown) return 0;
@@ -738,14 +759,12 @@ void PointBanks(Recorded& r) {
     r.state.fetch = from + kConstBytes + kBoolBytes + kLoopBytes;
 }
 
-// a draw's state read whole as the device has it now; false when its shaders are not known. Only what other threads
-// share is read under g_lock, so the title's recording threads draw side by side as on the console
+// a draw's state read whole as the device has it now; false when its shaders are not known. Only the shaders are
+// shared, so the title's recording threads draw side by side as on the console; g_lock only for a shader's first read
 bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes, uint32_t up_stride,
               Recorded& r) {
-    const std::vector<GpuLoad>* loads = nullptr;
     uint64_t read[4] = {};  // vertex then pixel, as ShaderInfo::constants
-    {
-        std::lock_guard lock(g_lock);
+    auto shaders = [&] {
         gpu::Backend* backend = Backend();
         ShaderEntry* vs = nullptr;
         if (!ReadShaders(dev, r.state, vs)) return false;
@@ -758,8 +777,23 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
             read[3] = ps_info.constants[1];
         }
         Streams(dev, *vs, up_data, up_bytes, up_stride, r.streams);
-        loads = DeviceLoads(dev);
+        return true;
+    };
+    bool known = false;
+    bool ok = false;
+    {
+        std::lock_guard shader_lock(g_shader_lock);
+        known = ShadersKnown(dev);
+        if (known) ok = shaders();
     }
+    if (!known) {
+        // a shader read the first time is made on the renderer, which is g_lock's
+        std::lock_guard lock(g_lock);
+        std::lock_guard shader_lock(g_shader_lock);
+        ok = shaders();
+    }
+    if (!ok) return false;
+    const std::vector<GpuLoad>* loads = DeviceLoads(dev);
     ReadDevice(dev, r.state, nullptr, false);
     CopyBanks(r.state, read, r);
     CleanLoads(dev, loads, r.loads);
@@ -788,12 +822,11 @@ void KeepUserData(Recorded& r, uint32_t data, uint32_t bytes) {
 // Built in its list, as a Recorded is 14 KB; the list is the recording thread's until the buffer runs.
 void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes,
                 uint32_t up_stride) {
-    Commands* list = nullptr;
-    {
+    if (g_pending_count.load(std::memory_order_acquire)) {
         std::lock_guard lock(g_lock);
         FlushVertices(dev);
-        list = &g_buffers[buffer].Now();
     }
+    Commands* list = &ListOf(buffer).Now();
     Recorded& r = list->Add();
     if (!Snapshot(dev, a, up_data, up_bytes, up_stride, r)) {
         list->DropLast();
@@ -877,6 +910,7 @@ void FlushVertices(uint32_t dev) {
     if (it == g_pending.end()) return;
     PendingVertices p = std::move(it->second);
     g_pending.erase(it);
+    g_pending_count.store(g_pending.size(), std::memory_order_release);
     const uint8_t* from = static_cast<const uint8_t*>(HostPtr(p.data));
     p.draw.vertices.assign(from, from + p.bytes);
     p.draw.draw.fenced = false;  // reads the copy, which goes with the draw
@@ -946,13 +980,17 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     gpu::Backend* backend = Backend();
     static gpu::State s;  // kept from draw to draw, under g_lock: its 4 KB of registers are cleared once
     static uint32_t raw[gpu::kRegCount];  // s's registers in guest order
-    ShaderEntry* vs = nullptr;
-    if (!ReadState(dev, s, raw, vs)) return;
     static std::vector<GpuLoad> loads;  // kept from draw to draw, under g_lock
+    static std::vector<gpu::StreamFetch> streams;  // kept from draw to draw, under g_lock
+    {
+        std::lock_guard shader_lock(g_shader_lock);
+        ShaderEntry* vs = nullptr;
+        if (!ReadShaders(dev, s, vs)) return;
+        Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
+    }
+    ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
     ApplyLoads(loads, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
-    static std::vector<gpu::StreamFetch> streams;  // kept from draw to draw, under g_lock
-    Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
     a.streams = streams.data();
     a.fenced = kFencesFollowDraws && !up_stride;
     backend->Draw(s, a);
@@ -1319,9 +1357,7 @@ PPC_FUNC(GUEST(D3DDevice_QueryBufferSpace)) {
     uint32_t remaining = uint32_t(ctx.r[5]);
     if (uint32_t buffer = RecordingTo(dev)) {
         GUEST_ORIG(D3DDevice_QueryBufferSpace)(ctx, base);
-        std::lock_guard lock(g_lock);
-        auto it = g_buffers.find(buffer);
-        uint32_t commands = it == g_buffers.end() ? 0 : uint32_t(it->second.Now().size());
+        uint32_t commands = uint32_t(ListOf(buffer).Now().size());
         W32(used, std::max(R32(used), commands * kRecordedBytes));
         return;
     }
@@ -1463,6 +1499,7 @@ HLE_FUNC(D3DDevice_BeginVertices) {
     p.data = room;
     p.bytes = bytes;
     g_pending[dev] = std::move(p);
+    g_pending_count.store(g_pending.size(), std::memory_order_release);
     return room;
 }
 #endif
@@ -1502,6 +1539,7 @@ HLE_FUNC(D3DDevice_BeginIndexedVertices) {
     p.index_data = room + index_at;
     p.index_bytes = index_bytes;
     g_pending[dev] = std::move(p);
+    g_pending_count.store(g_pending.size(), std::memory_order_release);
     return 0;
 }
 #endif

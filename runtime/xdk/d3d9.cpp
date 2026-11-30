@@ -125,6 +125,7 @@ struct Tiling {
 Tiling g_tiling;
 
 void RequireLayout() {
+    // names left at 0 are trap stubs, which need no layout
     XDK_REQUIRE("d3d9", XDK_KEY(Device_FetchConstants), XDK_KEY(Device_VsConstants), XDK_KEY(Device_BoolConstants),
                 XDK_KEY(Device_LoopConstants), XDK_KEY(Device_Reg2000), XDK_KEY(Device_Reg2080),
                 XDK_KEY(Device_Reg2100), XDK_KEY(Device_Reg2180), XDK_KEY(Device_Reg2200), XDK_KEY(Device_Reg2280),
@@ -148,12 +149,12 @@ void RequireLayout() {
     if constexpr (kDevRingBase != xdk::kUnknown) {
         XDK_REQUIRE("d3d9", XDK_KEY(Device_RingSegment), XDK_KEY(Device_RingSegmentEnd), XDK_KEY(Device_RingLimit));
     }
-#ifdef SUB_D3DDevice_BeginTiling
+#if HAS_D3DDevice_BeginTiling
     XDK_REQUIRE("d3d9", XDK_KEY(Device_TilingFlags), XDK_KEY(Device_TilingOn), XDK_KEY(Device_TileCount),
                 XDK_KEY(Device_TileRects), XDK_KEY(Device_TileRectsAligned),
                 XDK_KEY(Device_TileRectsAlignedStride), XDK_KEY(Device_TilingTargets), XDK_KEY(Device_TilingExtent));
 #endif
-#ifdef SUB_D3D_InterruptHandler
+#if HAS_D3D_InterruptHandler
     // a block the vertical blank updates, or a queue of flips
     if constexpr (XDK_Device_FlipQueue != xdk::kUnknown) {
         XDK_REQUIRE("d3d9", XDK_KEY(Device_VblankCallback), XDK_KEY(Device_VblankCount), XDK_KEY(Device_Swaps),
@@ -162,16 +163,16 @@ void RequireLayout() {
         XDK_REQUIRE("d3d9", XDK_KEY(Device_Vblank));
     }
 #endif
-#ifdef SUB_D3D_CreateHardwareThreads
+#if HAS_D3D_CreateHardwareThreads
     XDK_REQUIRE("d3d9", XDK_KEY(Device_CreateFlags), XDK_KEY(Device_NoHardwareThreads));
 #endif
-#if defined(SUB_D3DDevice_BeginVertices) || defined(SUB_D3DDevice_BeginIndexedVertices)
+#if HAS_D3DDevice_BeginVertices || HAS_D3DDevice_BeginIndexedVertices
     XDK_REQUIRE("d3d9", XDK_KEY(Device_VerticesEnd));
 #endif
-#ifdef SUB_D3DDevice_GpuLoadShaderConstantF4
+#if HAS_D3DDevice_GpuLoadShaderConstantF4
     XDK_REQUIRE("d3d9", XDK_KEY(Device_ConstantsDirty));
 #endif
-#ifdef SUB_D3DDevice_QueryBufferSpace
+#if HAS_D3DDevice_QueryBufferSpace
     XDK_REQUIRE("d3d9", XDK_KEY(Device_TilingFlags), XDK_KEY(Device_TilingOn), XDK_KEY(Device_RingBase),
                 XDK_KEY(Device_RingEnd));
 #endif

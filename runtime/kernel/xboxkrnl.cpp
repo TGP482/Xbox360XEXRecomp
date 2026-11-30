@@ -743,6 +743,13 @@ KERNEL_EXPORT(0x199, XexLoadImage) {
     return handle ? kSuccess : kObjectNameNotFound;
 }
 
+// (module): a system library stays loaded
+KERNEL_EXPORT(0x1A1, XexUnloadImage) {
+    if (ModuleLibrary(a[0]) != Library::Unknown) return kSuccess;
+    LOGR("XexUnloadImage %08X: not a system library", a[0]);
+    return kInvalidHandle;
+}
+
 // (module, ordinal, address out)
 KERNEL_EXPORT(0x197, XexGetProcedureAddress) {
     uint32_t address = ExportAddress(ModuleLibrary(a[0]), a[1]);

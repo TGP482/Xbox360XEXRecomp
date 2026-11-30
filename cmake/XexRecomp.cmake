@@ -95,11 +95,11 @@ file(GLOB XEX_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XEX_SDK_DIR}/runtime/*/*.cpp)
 if(NOT XEX_DXC_DIR)
     set(XEX_DXC_DIR ${dxc_SOURCE_DIR}/bin/x64)
 endif()
-# SDL's headers go to the input and voice code alone (it is linked LINK_ONLY), FFmpeg's to the XMA decoder
+# SDL's headers go to the input and voice code alone (it is linked LINK_ONLY), FFmpeg's to the decoders and their loader
 set_source_files_properties(${XEX_SDK_DIR}/runtime/core/input.cpp ${XEX_SDK_DIR}/runtime/xam/voice.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
-set_source_files_properties(${XEX_SDK_DIR}/runtime/audio/xma_decoder.cpp PROPERTIES
-    INCLUDE_DIRECTORIES "${ffmpeg_SOURCE_DIR}/include")
+set_source_files_properties(${XEX_SDK_DIR}/runtime/audio/libav.cpp ${XEX_SDK_DIR}/runtime/audio/xma_decoder.cpp
+    PROPERTIES INCLUDE_DIRECTORIES "${ffmpeg_SOURCE_DIR}/include")
 
 # One executable per recompiled image: the SDK runtime, XEX_HOST_SOURCES shared by every image of the game, and
 # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "audio/xaudio2.h"
+#include "audio/xma_decoder.h"
 #include "core/log.h"
 #include "cpu/dispatch.h"
 #include "kernel/memory.h"
@@ -136,6 +137,12 @@ constexpr uint32_t kBufferContext = 0x20;
 constexpr uint32_t kEndOfStream = 0x40;
 constexpr uint32_t kLoopInfinite = 255;
 constexpr uint32_t kMaxQueued = 64;  // XAUDIO2_MAX_QUEUED_BUFFERS
+constexpr uint32_t kToTheEnd = 0xFFFFFFFF;  // an XMA buffer's play region with no length, until its packets run out
+
+// XMA2: whole packets, decoded to 16 bit; the library refuses a rate times maximum ratio past these
+constexpr uint32_t kXmaPacketBytes = audio::XmaDecoder::kPacketBytes;
+constexpr float kXmaMonoRateLimit = 600000.0f;
+constexpr float kXmaRateLimit = 300000.0f;
 
 // XAUDIO2_VOICE_STATE: current buffer's context, buffers queued, u64 samples played
 constexpr uint32_t kStateContext = 0x0;
@@ -188,6 +195,7 @@ struct Buffer {
     uint32_t loop_end = 0;
     uint32_t loops = 0;
     uint32_t context = 0;
+    uint32_t packets = 0;  // XMA
     bool started = false;
 };
 
@@ -224,6 +232,10 @@ struct Voice {
     std::deque<Buffer> buffers;
     double position = 0;  // in the current buffer, frames
     double played = 0;    // since the last end of stream
+    // XMA: the current buffer decoded from its start, kept for its loops
+    std::unique_ptr<audio::XmaDecoder> xma;
+    std::vector<int16_t> pcm;
+    uint32_t xma_packet = 0;
 };
 
 // a change made with an operation set other than 0, waiting for CommitChanges
@@ -656,7 +668,9 @@ Buffer ReadBuffer(const Voice& v, uint32_t p) {
     b.flags = R32(p + kBufferFlags);
     b.audio = R32(p + kBufferAudio);
     b.context = R32(p + kBufferContext);
-    uint32_t frames = R32(p + kBufferBytes) / v.block_align;
+    uint32_t bytes = R32(p + kBufferBytes);
+    b.packets = v.xma ? bytes / kXmaPacketBytes : 0;
+    uint32_t frames = v.xma ? kToTheEnd : bytes / v.block_align;
     uint32_t length = R32(p + kBufferPlayLength);
     b.play_begin = R32(p + kBufferPlayBegin);
     b.play_end = length ? b.play_begin + length : frames;
@@ -674,10 +688,19 @@ uint64_t SubmitSourceBuffer(PPCContext&, const Args& a) {
         if (!p || v.buffers.size() >= kMaxQueued) return kInvalidCall;
         Buffer b = ReadBuffer(v, p);
         if (!b.audio || b.play_end <= b.play_begin) return kInvalidCall;
+        if (v.xma && (!b.packets || R32(p + kBufferBytes) % kXmaPacketBytes)) return kInvalidCall;
         if (v.buffers.empty()) v.position = b.play_begin;
         v.buffers.push_back(b);
         return kOk;
     });
+}
+
+// the next XMA buffer decodes from its own start
+void ResetXma(Voice& v) {
+    if (!v.xma) return;
+    v.pcm.clear();
+    v.xma_packet = 0;
+    v.xma->Jump();
 }
 
 // a running voice keeps the buffer it plays; the others end at the next pass
@@ -687,6 +710,7 @@ uint64_t FlushSourceBuffers(PPCContext&, const Args& a) {
         for (size_t i = keep; i < v.buffers.size() && v.callback; i++)
             g_flushed.push_back({v.callback, kOnBufferEnd, v.buffers[i].context});
         v.buffers.resize(keep);
+        if (!keep) ResetXma(v);
         return kOk;
     });
 }
@@ -751,6 +775,7 @@ uint64_t SetSourceSampleRate(PPCContext&, const Args& a) {
     return WithSource(a[0], [&](Voice& v) {
         if (!v.buffers.empty() || !rate) return kInvalidCall;
         v.rate = rate;
+        if (v.xma) v.xma = std::make_unique<audio::XmaDecoder>(rate, v.channels);
         return kOk;
     });
 }
@@ -897,7 +922,18 @@ struct SourceArgs {
     uint32_t chain;
 };
 
-// a PCM source voice; nothing is made when the format or sends are not ones it takes
+// XMA2WAVEFORMATEX: the decoder takes the channels and rate, the buffers carry the rest
+bool MakeXma(Voice& v, float max_ratio) {
+    float limit = v.channels == 1 ? kXmaMonoRateLimit : kXmaRateLimit;
+    if (v.rate * max_ratio > limit) return false;
+    v.xma = std::make_unique<audio::XmaDecoder>(v.rate, v.channels);
+    v.sample = Sample::Signed16;
+    v.sample_bytes = 2;
+    v.block_align = v.channels * v.sample_bytes;
+    return true;
+}
+
+// a PCM or XMA2 source voice; nothing is made when the format or sends are not ones it takes
 uint64_t MakeSource(Engine& e, const SourceArgs& s) {
     uint32_t channels = R16(s.format + kFormatChannels);
     uint32_t rate = R32(s.format + kFormatRate);
@@ -905,8 +941,9 @@ uint64_t MakeSource(Engine& e, const SourceArgs& s) {
     if (!channels || channels > kMaxChannels || !rate) return kInvalidCall;
     Voice* v = NewVoice(e, Kind::Source, channels, rate, s.flags);
     if (!v) return kOutOfMemory;
-    if (!ReadPcmFormat(s.format, tag, *v)) {
-        LOGE("xaudio2: source format %04X with %u bits not understood", tag, R16(s.format + kFormatBits));
+    bool taken = tag == kTagXma2 ? MakeXma(*v, s.max_ratio) : ReadPcmFormat(s.format, tag, *v);
+    if (!taken) {
+        LOGE("xaudio2: source format %04X, %u bits at %u Hz not taken", tag, R16(s.format + kFormatBits), rate);
         FreeVoice(*v);
         return kInvalidCall;
     }
@@ -927,7 +964,7 @@ uint64_t CreateSourceVoice(PPCContext&, const Args& a) {
     SourceArgs s{a[1], a[2], a[3], float(a.Float(0)), a[5], a[6], a[7]};
     if (!s.out || !s.format) return kInvalidCall;
     uint16_t tag = R16(s.format + kFormatTag);
-    if (tag == kTagXma2 || tag == kTagWma || tag == kTagWmaPro) {
+    if (tag == kTagWma || tag == kTagWmaPro) {
         LOGE("xaudio2: source format %04X is not played yet", tag);
         return kInvalidCall;
     }
@@ -1078,6 +1115,7 @@ void Route(Voice& v, const std::vector<float>& buf) {
 }
 
 float SampleAt(const Voice& v, const Buffer& b, uint32_t frame, uint32_t channel) {
+    if (v.xma) return v.pcm[size_t(frame) * v.channels + channel] / 32768.0f;
     uint32_t at = b.audio + frame * v.block_align + channel * v.sample_bytes;
     switch (v.sample) {
     case Sample::Unsigned8:
@@ -1098,10 +1136,27 @@ bool Looping(const Buffer& b) { return b.loops != 0 && b.loop_end > b.loop_begin
 
 uint32_t EndOf(const Buffer& b) { return Looping(b) ? b.loop_end : b.play_end; }
 
+uint32_t DecodedFrames(const Voice& v) { return uint32_t(v.pcm.size() / v.channels); }
+
+// the current XMA buffer decoded up to frame f; false past its last packet
+bool Decode(Voice& v, const Buffer& b, uint32_t f) {
+    while (DecodedFrames(v) <= f) {
+        if (v.xma_packet >= b.packets) return false;
+        auto* packet = static_cast<const uint8_t*>(HostPtr(b.audio + v.xma_packet++ * kXmaPacketBytes));
+        v.xma->Packet(packet, v.pcm);
+    }
+    return true;
+}
+
+bool FrameReady(Voice& v, const Buffer& b, uint32_t f) { return f < EndOf(b) && (!v.xma || Decode(v, b, f)); }
+
+// where the current buffer stops giving frames: its region's end, or an XMA buffer's last decoded frame
+uint32_t StopAt(const Voice& v, const Buffer& b) { return v.xma ? std::min(EndOf(b), DecodedFrames(v)) : EndOf(b); }
+
 // past the current buffer's end: back to its loop start, or on to the next buffer; false once none is left
 bool NextBuffer(Voice& v, std::vector<Event>& events) {
     Buffer& b = v.buffers.front();
-    double over = v.position - EndOf(b);
+    double over = std::max(0.0, v.position - StopAt(v, b));
     if (Looping(b)) {
         if (b.loops != kLoopInfinite) b.loops--;
         if (v.callback) events.push_back({v.callback, kOnLoopEnd, b.context});
@@ -1114,6 +1169,7 @@ bool NextBuffer(Voice& v, std::vector<Event>& events) {
         v.played = 0;
     }
     v.buffers.pop_front();
+    ResetXma(v);
     if (v.buffers.empty()) return false;
     v.position = v.buffers.front().play_begin + over;
     return true;
@@ -1130,12 +1186,11 @@ void RenderSource(Voice& v, std::vector<float>& out, std::vector<Event>& events)
         if (!b.started && v.callback) events.push_back({v.callback, kOnBufferStart, b.context});
         b.started = true;
         uint32_t f = uint32_t(v.position);
-        uint32_t end = EndOf(b);
-        if (f >= end) {
+        if (!FrameReady(v, b, f)) {
             if (++turns > kMaxTurns || !NextBuffer(v, events)) break;
             continue;
         }
-        uint32_t g = f + 1 < end ? f + 1 : f;
+        uint32_t g = FrameReady(v, b, f + 1) ? f + 1 : f;
         float t = float(v.position - f);
         for (uint32_t c = 0; c < v.channels; c++) {
             float x = SampleAt(v, b, f, c);

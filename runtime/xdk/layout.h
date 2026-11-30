@@ -180,6 +180,24 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_Device_Vblank
 #define XDK_Device_Vblank 0xFFFFFFFFu
 #endif
+#ifndef XDK_Device_VblankCallback
+#define XDK_Device_VblankCallback 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankCount
+#define XDK_Device_VblankCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_Swaps
+#define XDK_Device_Swaps 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_FlipQueue
+#define XDK_Device_FlipQueue 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankLock
+#define XDK_Device_VblankLock 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankEvent
+#define XDK_Device_VblankEvent 0xFFFFFFFFu
+#endif
 #ifndef XDK_Device_TilingTargets
 #define XDK_Device_TilingTargets 0xFFFFFFFFu
 #endif

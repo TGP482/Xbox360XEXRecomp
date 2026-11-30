@@ -154,7 +154,13 @@ void RequireLayout() {
                 XDK_KEY(Device_TileRectsAlignedStride), XDK_KEY(Device_TilingTargets), XDK_KEY(Device_TilingExtent));
 #endif
 #ifdef SUB_D3D_InterruptHandler
-    XDK_REQUIRE("d3d9", XDK_KEY(Device_Vblank));
+    // a block the vertical blank updates, or a queue of flips
+    if constexpr (XDK_Device_FlipQueue != xdk::kUnknown) {
+        XDK_REQUIRE("d3d9", XDK_KEY(Device_VblankCallback), XDK_KEY(Device_VblankCount), XDK_KEY(Device_Swaps),
+                    XDK_KEY(Device_VblankLock));
+    } else {
+        XDK_REQUIRE("d3d9", XDK_KEY(Device_Vblank));
+    }
 #endif
 #if defined(SUB_D3DDevice_BeginVertices) || defined(SUB_D3DDevice_BeginIndexedVertices)
     XDK_REQUIRE("d3d9", XDK_KEY(Device_VerticesEnd));
@@ -1522,21 +1528,26 @@ HLE_FUNC(D3D_SubmitIndirect) { return 0; }
 #ifdef SUB_D3D_InterruptHandler
 PPC_EXTERN_FUNC(GUEST_ORIG(D3D_InterruptHandler));
 
-// (source, device): the host's interrupt 0 is always a vertical blank, so the display status register is not read
-PPC_FUNC(GUEST(D3D_InterruptHandler)) {
-    constexpr uint32_t kVerticalBlank = 0;
-    constexpr uint32_t kCallback = XDK_Device_Vblank;  // the title's vertical blank callback
-    constexpr uint32_t kCount = kCallback + 4;         // vertical blanks so far
-    constexpr uint32_t kSwapAt = kCallback + 8;        // the count when the presentation wait ran out
-    constexpr uint32_t kWait = kCallback + 12;         // vertical blanks the presentation still waits
+namespace {
+
+constexpr uint32_t kWaitFlag = kDevWriteback + 4;  // a block whose word 1 the presentation wait clears
+
+// the title's vertical blank callback with {vertical blanks, swaps, 0}, one interrupt at a time
+void CallVblank(PPCContext& ctx, uint32_t fn, uint32_t count, uint32_t swaps) {
+    static uint32_t data = mem::AllocSystem(12);
+    W32(data, count);
+    W32(data + 4, swaps);
+    W32(data + 8, 0);
+    CallGuest(ctx, fn, {data});
+}
+
+// a block of callback, count, count at the swap wait's end, swap wait, swaps (2417 to 3529)
+[[maybe_unused]] void BlockVblank(PPCContext& ctx, uint32_t dev) {
+    constexpr uint32_t kCallback = XDK_Device_Vblank;
+    constexpr uint32_t kCount = kCallback + 4;
+    constexpr uint32_t kSwapAt = kCallback + 8;
+    constexpr uint32_t kWait = kCallback + 12;
     constexpr uint32_t kSwaps = kCallback + 16;
-    constexpr uint32_t kWaitFlag = kDevWriteback + 4;  // a block whose word 1 the wait clears
-    if (uint32_t(ctx.r[3]) != kVerticalBlank) {
-        GUEST_ORIG(D3D_InterruptHandler)(ctx, base);
-        return;
-    }
-    static uint32_t data = mem::AllocSystem(12);  // the callback's argument, one interrupt at a time
-    uint32_t dev = uint32_t(ctx.r[4]);
     W32(dev + kCount, R32(dev + kCount) + 1);
     int32_t wait = int32_t(R32(dev + kWait));
     if (wait > 0) {
@@ -1546,11 +1557,65 @@ PPC_FUNC(GUEST(D3D_InterruptHandler)) {
             W32(dev + kSwapAt, R32(dev + kCount));
         }
     }
-    if (uint32_t fn = R32(dev + kCallback)) {
-        W32(data, R32(dev + kCount));
-        W32(data + 4, R32(dev + kSwaps));
-        W32(data + 8, 0);
-        CallGuest(ctx, fn, {data});
+    if (uint32_t fn = R32(dev + kCallback)) CallVblank(ctx, fn, R32(dev + kCount), R32(dev + kSwaps));
+}
+
+// (ordinal, first two arguments): a kernel export as the library calls it, its result
+[[maybe_unused]] uint32_t CallExport(PPCContext& ctx, uint8_t* base, uint32_t ordinal, uint32_t a0, uint32_t a1) {
+    kernel::ExportFn fn = kernel::FindExport(kernel::Library::Kernel, ordinal);
+    if (!fn) return 0;
+    ctx.r[3] = a0;
+    ctx.r[4] = a1;
+    ctx.r[5] = 0;
+    fn(ctx, base);
+    return uint32_t(ctx.r[3]);
+}
+
+// a queue of 16 flips {front address, due count} with its read then write index after it (7978 on): due flips leave
+// it, one of no address ends the presentation wait; the display base the others set is the host's present
+[[maybe_unused]] void QueueVblank(PPCContext& ctx, uint8_t* base, uint32_t dev) {
+    constexpr uint32_t kAcquire = 0xB1;  // KfAcquireSpinLock
+    constexpr uint32_t kRelease = 0xB4;  // KfReleaseSpinLock
+    constexpr uint32_t kSetEvent = 0x9D;  // KeSetEvent
+    constexpr uint32_t kEntries = 16;
+    constexpr uint32_t kQueue = XDK_Device_FlipQueue;
+    constexpr uint32_t kRead = kQueue + kEntries * 8;
+    constexpr uint32_t kWrite = kRead + 4;
+    constexpr uint32_t kCount = XDK_Device_VblankCount;
+    constexpr uint32_t kTime = kCount + 4;  // the time base at the count
+    constexpr uint32_t kSwaps = XDK_Device_Swaps;
+    uint32_t lock = dev + XDK_Device_VblankLock;
+    uint32_t irql = CallExport(ctx, base, kAcquire, lock, 0);
+    uint32_t count = R32(dev + kCount) + 1;
+    W32(dev + kCount, count);
+    W32(dev + kTime, uint32_t(ppc_timebase()));
+    for (uint32_t read = R32(dev + kRead); read != R32(dev + kWrite); W32(dev + kRead, ++read)) {
+        uint32_t entry = dev + kQueue + (read % kEntries) * 8;
+        if (count < R32(entry + 4)) break;
+        W32(dev + kSwaps, R32(dev + kSwaps) + 1);
+        if (!R32(entry)) W32(R32(dev + kWaitFlag) + 4, 0);
+    }
+    if (uint32_t fn = R32(dev + XDK_Device_VblankCallback)) CallVblank(ctx, fn, count, R32(dev + kSwaps));
+    if constexpr (XDK_Device_VblankEvent != xdk::kUnknown) {
+        CallExport(ctx, base, kSetEvent, dev + XDK_Device_VblankEvent, 1);
+    }
+    CallExport(ctx, base, kRelease, lock, irql);
+}
+
+}  // namespace
+
+// (source, device): the host's interrupt 0 is always a vertical blank, so the display status register is not read
+PPC_FUNC(GUEST(D3D_InterruptHandler)) {
+    constexpr uint32_t kVerticalBlank = 0;
+    if (uint32_t(ctx.r[3]) != kVerticalBlank) {
+        GUEST_ORIG(D3D_InterruptHandler)(ctx, base);
+        return;
+    }
+    uint32_t dev = uint32_t(ctx.r[4]);
+    if constexpr (XDK_Device_FlipQueue != xdk::kUnknown) {
+        QueueVblank(ctx, base, dev);
+    } else {
+        BlockVblank(ctx, dev);
     }
 }
 #endif

@@ -162,6 +162,9 @@ void RequireLayout() {
         XDK_REQUIRE("d3d9", XDK_KEY(Device_Vblank));
     }
 #endif
+#ifdef SUB_D3D_CreateHardwareThreads
+    XDK_REQUIRE("d3d9", XDK_KEY(Device_CreateFlags), XDK_KEY(Device_NoHardwareThreads));
+#endif
 #if defined(SUB_D3DDevice_BeginVertices) || defined(SUB_D3DDevice_BeginIndexedVertices)
     XDK_REQUIRE("d3d9", XDK_KEY(Device_VerticesEnd));
 #endif
@@ -1617,6 +1620,16 @@ PPC_FUNC(GUEST(D3D_InterruptHandler)) {
     } else {
         BlockVblank(ctx, dev);
     }
+}
+#endif
+
+#ifdef SUB_D3D_CreateHardwareThreads
+// (device): the device as made without hardware threads, so the library hands them no work and its threads never
+// read the GPU's registers; 1 as the library returns then
+HLE_FUNC(D3D_CreateHardwareThreads) {
+    uint32_t flags = a[0] + XDK_Device_CreateFlags;
+    W32(flags, R32(flags) | XDK_Device_NoHardwareThreads);
+    return 1;
 }
 #endif
 

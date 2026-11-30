@@ -198,6 +198,12 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_Device_VblankEvent
 #define XDK_Device_VblankEvent 0xFFFFFFFFu
 #endif
+#ifndef XDK_Device_CreateFlags
+#define XDK_Device_CreateFlags 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_NoHardwareThreads
+#define XDK_Device_NoHardwareThreads 0xFFFFFFFFu
+#endif
 #ifndef XDK_Device_TilingTargets
 #define XDK_Device_TilingTargets 0xFFFFFFFFu
 #endif

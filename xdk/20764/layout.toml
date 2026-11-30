@@ -48,6 +48,9 @@ Device_Swaps = 0x4240
 Device_FlipQueue = 0x4244
 Device_VblankLock = 0x42D0
 Device_VblankEvent = 0x5F7C
+# the behaviour flags CreateDevice 82678B40 keeps, and the one that leaves out D3D's hardware threads (826843C8)
+Device_CreateFlags = 0x5F38
+Device_NoHardwareThreads = 0x100
 # predicated tiling (BeginTiling 82677558, EndTiling 82677BC0, SetPredication 826773E8): flags byte and its tiling
 # bit, tile count, tile rects (16 bytes each) and their top left aligned to 32 (8 bytes each); SetViewport 826703B8
 # sizes to the extent (x then y) while the targets equal those saved at BeginTiling (the first target, then colour 0

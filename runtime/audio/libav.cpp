@@ -48,6 +48,7 @@ bool Av::Load() {
     AV_LOAD(codec, avcodec_free_context);
     AV_LOAD(codec, avcodec_send_packet);
     AV_LOAD(codec, avcodec_receive_frame);
+    AV_LOAD(codec, avcodec_flush_buffers);
     AV_LOAD(codec, av_packet_alloc);
     AV_LOAD(codec, av_packet_free);
     AV_LOAD(codec, av_new_packet);
@@ -65,7 +66,7 @@ const Av* Libav() {
     static std::once_flag once;
     std::call_once(once, [] {
         loaded = av.Load();
-        if (!loaded) LOGE("XMA: %s or %s is missing, XMA plays as silence", kAvcodec.c_str(), kAvutil.c_str());
+        if (!loaded) LOGE("audio: %s or %s is missing, XMA and WMA play as silence", kAvcodec.c_str(), kAvutil.c_str());
     });
     return loaded ? &av : nullptr;
 }

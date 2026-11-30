@@ -107,7 +107,9 @@ constexpr uint32_t kDetailsRate = 0xC;
 constexpr uint32_t kChainCount = 0x0;
 constexpr uint32_t kChainDescriptors = 0x4;
 constexpr uint32_t kDescriptorBytes = 12;
+constexpr uint32_t kDescriptorEffect = 0x0;
 constexpr uint32_t kDescriptorInitialState = 0x4;
+constexpr uint32_t kDescriptorOutputChannels = 0x8;
 
 // XAUDIO2_VOICE_SENDS {count, descriptors}, a descriptor {flags, voice}
 constexpr uint32_t kSendsCount = 0x0;
@@ -165,6 +167,21 @@ struct Engine;
 
 enum class Kind { Source, Submix, Master };
 
+// a title's XAPO in a chain, locked for passes of 256 float frames in guest buffers
+struct Effect {
+    uint32_t xapo = 0;
+    uint32_t in_channels = 0;
+    uint32_t out_channels = 0;
+    bool in_place = false;
+    uint32_t lock = 0;     // the LockForProcess parameters and formats, kept until the unlock
+    uint32_t buffers = 0;  // the two XAPO_PROCESS_BUFFER_PARAMETERS, then the input and output samples
+};
+
+struct Chain {
+    std::vector<Effect> effects;
+    uint32_t out_channels = 0;
+};
+
 // how a PCM source's samples are stored, big endian
 enum class Sample { Unsigned8, Signed16, Signed24, Signed32, Float32 };
 
@@ -221,8 +238,10 @@ struct Voice {
     uint32_t rate = kRate;
     uint32_t stage = 0;  // submixes mix in stage order
     float volume = 1.0f;
-    std::vector<float> channel_volumes;
-    std::vector<bool> effects;  // enabled, one per effect in its chain
+    std::vector<float> channel_volumes;  // one per output channel
+    std::vector<bool> effects;           // enabled, one per effect in its chain
+    std::shared_ptr<Chain> chain;
+    uint32_t out_channels = 0;  // the chain's output, else the input's
     Filter filter;
     FilterState filter_state;
     std::vector<Send> sends;
@@ -254,6 +273,14 @@ struct Deferred {
     std::function<void(Voice&)> apply;
 };
 
+// SetEffectParameters with an operation set: the parameters copied, set from CommitChanges outside g_lock
+struct DeferredParameters {
+    uint32_t opset;
+    uint32_t voice;
+    uint32_t index;
+    std::vector<uint8_t> bytes;
+};
+
 struct Engine {
     uint32_t object = 0;
     uint32_t refs = 1;
@@ -262,12 +289,14 @@ struct Engine {
     std::vector<Voice*> order;  // creation order
     std::vector<uint32_t> callbacks;
     std::vector<Deferred> deferred;
+    std::vector<DeferredParameters> deferred_parameters;
 };
 
 std::mutex g_lock;
 std::unordered_map<uint32_t, std::unique_ptr<Engine>> g_engines;  // by the guest object
 std::unordered_map<uint32_t, std::unique_ptr<Voice>> g_voices;
 std::vector<Event> g_flushed;  // buffer ends of flushed buffers, run at the next pass
+std::vector<std::shared_ptr<Chain>> g_retired;  // chains of destroyed voices, unlocked and released at the next pass
 std::once_flag g_started;
 
 Engine* FindEngine(uint32_t object) {
@@ -341,29 +370,228 @@ void Apply(Voice& v, uint32_t opset, std::function<void(Voice&)> f) {
     else v.engine->deferred.push_back({opset, v.object, std::move(f)});
 }
 
-// {count, descriptors}: the chain's effects are not run yet, their states are kept for the title
-void ReadEffectChain(Voice& v, uint32_t chain) {
-    v.effects.clear();
-    if (!chain) return;
-    uint32_t n = R32(chain + kChainCount);
-    uint32_t d = R32(chain + kChainDescriptors);
-    for (uint32_t i = 0; i < n && d; i++) v.effects.push_back(R32(d + i * kDescriptorBytes + kDescriptorInitialState));
-    if (n) LOGR("xaudio2: a voice with %u effects plays dry", n);
-}
-
-void WriteDeviceFormat(uint32_t f) {
+// a WAVEFORMATEXTENSIBLE of 32 bit float, the speakers in the console's order
+void WriteFloatFormat(uint32_t f, uint32_t channels, uint32_t rate) {
     constexpr uint32_t kBits = 32;
-    constexpr uint32_t kBlockAlign = kMasterChannels * kBits / 8;
+    uint32_t block_align = channels * kBits / 8;
+    uint32_t mask = channels == kMasterChannels ? kMasterChannelMask : 0;
     W16(f + kFormatTag, kTagExtensible);
-    W16(f + kFormatChannels, kMasterChannels);
-    W32(f + kFormatRate, kRate);
-    W32(f + kFormatBytesPerSecond, kRate * kBlockAlign);
-    W16(f + kFormatBlockAlign, kBlockAlign);
+    W16(f + kFormatChannels, uint16_t(channels));
+    W32(f + kFormatRate, rate);
+    W32(f + kFormatBytesPerSecond, rate * block_align);
+    W16(f + kFormatBlockAlign, uint16_t(block_align));
     W16(f + kFormatBits, kBits);
     W16(f + kFormatExtraBytes, kExtensibleBytes);
     W16(f + kFormatValidBits, kBits);
-    W32(f + kFormatChannelMask, kMasterChannelMask);
+    W32(f + kFormatChannelMask, mask);
     std::memcpy(HostPtr(f + kFormatSubFormat), kSubFormatFloat, sizeof kSubFormatFloat);
+}
+
+void WriteDeviceFormat(uint32_t f) { WriteFloatFormat(f, kMasterChannels, kRate); }
+
+// Effects: the title's XAPOs, run as its own code through IXAPO
+
+// IXAPO
+constexpr uint32_t kQueryInterfaceSlot = 0x00;
+constexpr uint32_t kAddRefSlot = 0x04;
+constexpr uint32_t kReleaseSlot = 0x08;
+constexpr uint32_t kGetRegistrationSlot = 0x0C;
+constexpr uint32_t kLockForProcessSlot = 0x20;
+constexpr uint32_t kUnlockForProcessSlot = 0x24;
+constexpr uint32_t kProcessSlot = 0x28;
+// IXAPOParameters
+constexpr uint32_t kSetParametersSlot = 0x0C;
+constexpr uint32_t kGetParametersSlot = 0x10;
+constexpr uint8_t kIidXapoParameters[16] = {0xA9, 0x0B, 0xC0, 0x01, 0xE8, 0x97, 0xE8, 0x97,
+                                            0x55, 0xE4, 0x9E, 0x47, 0x00, 0x00, 0x00, 0x01};
+// XAPO_REGISTRATION_PROPERTIES: CLSID, name and copyright of 256 wide characters, two versions, then the flags
+constexpr uint32_t kRegistrationFlags = 0x418;
+constexpr uint32_t kInPlaceSupported = 0x10;
+constexpr uint32_t kInPlaceRequired = 0x20;
+constexpr uint32_t kXapoAllocAttributes = 0x20970000;  // what CXAPOBase allocates the properties with (82753ED0)
+// XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS {format, max frames}, then the two formats
+constexpr uint32_t kLockFormat = 0x0;
+constexpr uint32_t kLockMaxFrames = 0x4;
+constexpr uint32_t kLockBytes = 8;
+constexpr uint32_t kFormatBytes = 0x28;
+// XAPO_PROCESS_BUFFER_PARAMETERS {buffer, flags, valid frames}, the pair padded to 32 bytes before the samples
+constexpr uint32_t kProcessBuffer = 0x0;
+constexpr uint32_t kProcessFlags = 0x4;
+constexpr uint32_t kProcessFrames = 0x8;
+constexpr uint32_t kProcessBytes = 12;
+constexpr uint32_t kSamplesAt = 32;
+constexpr uint32_t kBufferSilent = 0;
+constexpr uint32_t kBufferValid = 1;
+
+// a guest COM method: the slot in the object's vtable, the object first
+uint32_t CallMethod(PPCContext& ctx, uint32_t object, uint32_t slot, std::vector<uint32_t> args) {
+    args.insert(args.begin(), object);
+    return uint32_t(CallGuest(ctx, R32(R32(object) + slot), args.data(), args.size()));
+}
+
+// the guest pointer a method writes to out, 0 when it fails
+uint32_t CallForPointer(PPCContext& ctx, uint32_t object, uint32_t slot, std::vector<uint32_t> args) {
+    uint32_t out = mem::AllocSystem(4);
+    W32(out, 0);
+    args.push_back(out);
+    uint32_t hr = CallMethod(ctx, object, slot, std::move(args));
+    uint32_t pointer = R32(out);
+    mem::FreeSystem(out);
+    return hr ? 0 : pointer;
+}
+
+// the XAPO's registration flags; the properties go back to the title's heap when it names XMemFree
+uint32_t RegistrationFlags(PPCContext& ctx, uint32_t xapo) {
+    uint32_t properties = CallForPointer(ctx, xapo, kGetRegistrationSlot, {});
+    if (!properties) return 0;
+    uint32_t flags = R32(properties + kRegistrationFlags);
+#ifdef SUB_XMemFree
+    CallGuest(ctx, SYM(XMemFree), {properties, kXapoAllocAttributes});
+#endif
+    return flags;
+}
+
+// LockForProcess with one input and one output at the voice's rate, a pass at most; the parameters stay until unlock
+uint32_t LockEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
+    fx.lock = mem::AllocSystem(2 * kLockBytes + 2 * kFormatBytes);
+    uint32_t in = fx.lock;
+    uint32_t out = fx.lock + kLockBytes;
+    uint32_t in_format = out + kLockBytes;
+    uint32_t out_format = in_format + kFormatBytes;
+    WriteFloatFormat(in_format, fx.in_channels, rate);
+    WriteFloatFormat(out_format, fx.out_channels, rate);
+    W32(in + kLockFormat, in_format);
+    W32(in + kLockMaxFrames, kPassFrames);
+    W32(out + kLockFormat, out_format);
+    W32(out + kLockMaxFrames, kPassFrames);
+    return CallMethod(ctx, fx.xapo, kLockForProcessSlot, {1, in, 1, out});
+}
+
+void ReleaseEffect(PPCContext& ctx, Effect& fx, bool locked) {
+    if (locked) CallMethod(ctx, fx.xapo, kUnlockForProcessSlot, {});
+    CallMethod(ctx, fx.xapo, kReleaseSlot, {});
+    if (fx.lock) mem::FreeSystem(fx.lock);
+    if (fx.buffers) mem::FreeSystem(fx.buffers);
+}
+
+void ReleaseChain(PPCContext& ctx, Chain& c) {
+    for (Effect& fx : c.effects) ReleaseEffect(ctx, fx, true);
+    c.effects.clear();
+}
+
+// in place when the XAPO takes it and its channels stay, as XAudio2 runs it
+uint32_t OpenEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
+    uint32_t flags = RegistrationFlags(ctx, fx.xapo);
+    bool same = fx.in_channels == fx.out_channels;
+    fx.in_place = (flags & kInPlaceRequired) || ((flags & kInPlaceSupported) && same);
+    if (uint32_t hr = LockEffect(ctx, fx, rate)) return hr;
+    uint32_t in_bytes = kPassFrames * fx.in_channels * 4;
+    uint32_t out_bytes = fx.in_place ? 0 : kPassFrames * fx.out_channels * 4;
+    fx.buffers = mem::AllocSystem(kSamplesAt + in_bytes + out_bytes, 128);
+    uint32_t in = fx.buffers;
+    uint32_t out = fx.buffers + kProcessBytes;
+    uint32_t samples = fx.buffers + kSamplesAt;
+    W32(in + kProcessBuffer, samples);
+    W32(out + kProcessBuffer, fx.in_place ? samples : samples + in_bytes);
+    return kOk;
+}
+
+// {count, descriptors}: each effect AddRef'd and locked at the voice's format, null when the chain is empty; on the
+// first failure its result, nothing kept
+uint32_t PrepareChain(PPCContext& ctx, uint32_t chain, uint32_t channels, uint32_t rate, std::shared_ptr<Chain>& out) {
+    out.reset();
+    uint32_t n = chain ? R32(chain + kChainCount) : 0;
+    uint32_t list = chain ? R32(chain + kChainDescriptors) : 0;
+    if (!n || !list) return kOk;
+    auto c = std::make_shared<Chain>();
+    uint32_t in = channels;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t d = list + i * kDescriptorBytes;
+        Effect fx;
+        fx.xapo = R32(d + kDescriptorEffect);
+        fx.in_channels = in;
+        fx.out_channels = R32(d + kDescriptorOutputChannels) ? R32(d + kDescriptorOutputChannels) : in;
+        if (!fx.xapo || fx.out_channels > kMaxChannels) {
+            ReleaseChain(ctx, *c);
+            return kInvalidCall;
+        }
+        CallMethod(ctx, fx.xapo, kAddRefSlot, {});
+        if (uint32_t hr = OpenEffect(ctx, fx, rate)) {
+            ReleaseEffect(ctx, fx, false);
+            ReleaseChain(ctx, *c);
+            return hr;
+        }
+        c->effects.push_back(fx);
+        in = fx.out_channels;
+    }
+    c->out_channels = in;
+    out = std::move(c);
+    return kOk;
+}
+
+// the chain's initial states with it; the old chain is released at the next pass
+void SetChain(Voice& v, std::shared_ptr<Chain> c, uint32_t chain) {
+    if (v.chain) g_retired.push_back(v.chain);
+    v.chain = std::move(c);
+    v.effects.clear();
+    uint32_t list = chain ? R32(chain + kChainDescriptors) : 0;
+    for (size_t i = 0; v.chain && i < v.chain->effects.size(); i++)
+        v.effects.push_back(R32(list + uint32_t(i) * kDescriptorBytes + kDescriptorInitialState));
+    v.out_channels = v.chain ? v.chain->out_channels : v.channels;
+    v.channel_volumes.resize(v.out_channels, 1.0f);
+}
+
+// a pass through the chain, the XAPOs disabled ones told so; buf comes back at the last one's channels
+void RunChain(PPCContext& ctx, const Chain& c, const std::vector<bool>& enabled, std::vector<float>& buf,
+              uint32_t& channels) {
+    for (size_t i = 0; i < c.effects.size(); i++) {
+        const Effect& fx = c.effects[i];
+        uint32_t in = fx.buffers;
+        uint32_t out = fx.buffers + kProcessBytes;
+        uint32_t in_samples = R32(in + kProcessBuffer);
+        uint32_t out_samples = R32(out + kProcessBuffer);
+        for (uint32_t k = 0; k < kPassFrames * fx.in_channels; k++) PF(in_samples + k * 4, buf[k]);
+        W32(in + kProcessFlags, kBufferValid);
+        W32(in + kProcessFrames, kPassFrames);
+        W32(out + kProcessFlags, kBufferValid);
+        W32(out + kProcessFrames, kPassFrames);
+        bool on = i < enabled.size() ? bool(enabled[i]) : true;
+        CallMethod(ctx, fx.xapo, kProcessSlot, {1, in, 1, out, on});
+        channels = fx.out_channels;
+        buf.assign(size_t(kPassFrames) * channels, 0.0f);
+        if (R32(out + kProcessFlags) == kBufferSilent) continue;
+        for (uint32_t k = 0; k < kPassFrames * channels; k++) buf[k] = GF(out_samples + k * 4);
+    }
+}
+
+// the effect at index in the voice's chain, 0 when there is none
+uint32_t EffectAt(uint32_t voice, uint32_t index) {
+    std::lock_guard lock(g_lock);
+    Voice* v = FindVoice(voice);
+    if (!v || !v->chain || index >= v->chain->effects.size()) return 0;
+    return v->chain->effects[index].xapo;
+}
+
+// IXAPOParameters' SetParameters or GetParameters on the effect, from the title's thread outside g_lock
+uint32_t CallParameters(PPCContext& ctx, uint32_t xapo, uint32_t slot, uint32_t params, uint32_t bytes) {
+    static const uint32_t iid = [] {
+        uint32_t va = mem::AllocSystem(sizeof kIidXapoParameters);
+        std::memcpy(HostPtr(va), kIidXapoParameters, sizeof kIidXapoParameters);
+        return va;
+    }();
+    uint32_t parameters = CallForPointer(ctx, xapo, kQueryInterfaceSlot, {iid});
+    if (!parameters) return kInvalidCall;
+    CallMethod(ctx, parameters, slot, {params, bytes});
+    CallMethod(ctx, parameters, kReleaseSlot, {});
+    return kOk;
+}
+
+// a copy taken for an operation set, set as the title gave it
+void SetCopiedParameters(PPCContext& ctx, uint32_t xapo, const std::vector<uint8_t>& bytes) {
+    uint32_t copy = mem::AllocSystem(uint32_t(bytes.size()));
+    std::memcpy(HostPtr(copy), bytes.data(), bytes.size());
+    CallParameters(ctx, xapo, kSetParametersSlot, copy, uint32_t(bytes.size()));
+    mem::FreeSystem(copy);
 }
 
 uint32_t SnapRate(uint32_t rate) {
@@ -379,6 +607,8 @@ void FreeVoice(Voice& v) {
     std::erase(e.order, &v);
     for (Voice* o : e.order) std::erase_if(o->sends, [&](const Send& s) { return s.voice == v.object; });
     if (e.master == &v) e.master = nullptr;
+    std::erase_if(e.deferred_parameters, [&](const DeferredParameters& d) { return d.voice == v.object; });
+    if (v.chain) g_retired.push_back(v.chain);
     uint32_t object = v.object;
     g_voices.erase(object);
     mem::FreeSystem(object);
@@ -459,12 +689,26 @@ uint64_t SetOutputVoices(PPCContext&, const Args& a) {
     });
 }
 
-uint64_t SetEffectChain(PPCContext&, const Args& a) {
+// (voice, chain): the effects are locked at the voice's input outside g_lock, as their code runs
+uint64_t SetEffectChain(PPCContext& ctx, const Args& a) {
+    uint32_t voice = a[0];
     uint32_t chain = a[1];
-    return WithVoice(a[0], [&](Voice& v) {
-        ReadEffectChain(v, chain);
+    uint32_t channels = 0;
+    uint32_t rate = 0;
+    uint64_t found = WithVoice(voice, [&](Voice& v) {
+        channels = v.channels;
+        rate = v.rate;
         return kOk;
     });
+    if (found != kOk) return found;
+    std::shared_ptr<Chain> c;
+    if (uint32_t hr = PrepareChain(ctx, chain, channels, rate, c)) return hr;
+    uint64_t hr = WithVoice(voice, [&](Voice& v) {
+        SetChain(v, c, chain);
+        return kOk;
+    });
+    if (hr != kOk && c) ReleaseChain(ctx, *c);
+    return hr;
 }
 
 uint64_t SetEffectEnabled(const Args& a, bool enabled) {
@@ -492,16 +736,28 @@ uint64_t GetEffectState(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, index, parameters, bytes, opset)
-uint64_t SetEffectParameters(PPCContext&, const Args& a) {
+// (voice, index, parameters, bytes, opset): with an operation set the bytes wait, copied, for CommitChanges
+uint64_t SetEffectParameters(PPCContext& ctx, const Args& a) {
+    uint32_t voice = a[0];
     uint32_t index = a[1];
-    return WithVoice(a[0], [&](Voice& v) { return index < v.effects.size() ? kOk : kInvalidCall; });
+    uint32_t params = a[2];
+    uint32_t bytes = a[3];
+    uint32_t opset = a[4];
+    uint32_t xapo = EffectAt(voice, index);
+    if (!xapo || !params) return kInvalidCall;
+    if (opset == kCommitNow) return CallParameters(ctx, xapo, kSetParametersSlot, params, bytes);
+    auto* from = static_cast<const uint8_t*>(HostPtr(params));
+    return WithVoice(voice, [&](Voice& v) {
+        v.engine->deferred_parameters.push_back({opset, voice, index, std::vector<uint8_t>(from, from + bytes)});
+        return kOk;
+    });
 }
 
 // (voice, index, parameters out, bytes)
-uint64_t GetEffectParameters(PPCContext&, const Args& a) {
-    uint32_t index = a[1];
-    return WithVoice(a[0], [&](Voice& v) { return index < v.effects.size() ? kOk : kInvalidCall; });
+uint64_t GetEffectParameters(PPCContext& ctx, const Args& a) {
+    uint32_t xapo = EffectAt(a[0], a[1]);
+    if (!xapo || !a[2]) return kInvalidCall;
+    return CallParameters(ctx, xapo, kGetParametersSlot, a[2], a[3]);
 }
 
 Filter ReadFilter(uint32_t p) { return {R32(p + kFilterType), GF(p + kFilterFrequency), GF(p + kFilterOneOverQ)}; }
@@ -581,7 +837,7 @@ uint64_t SetChannelVolumes(PPCContext&, const Args& a) {
     uint32_t volumes = a[2];
     uint32_t opset = a[3];
     return WithVoice(a[0], [&](Voice& v) {
-        if (channels != v.channels || !volumes) return kInvalidCall;
+        if (channels != v.out_channels || !volumes) return kInvalidCall;
         std::vector<float> list(channels);
         for (uint32_t c = 0; c < channels; c++) list[c] = GF(volumes + c * 4);
         Apply(v, opset, [list = std::move(list)](Voice& w) { w.channel_volumes = list; });
@@ -593,7 +849,7 @@ uint64_t GetChannelVolumes(PPCContext&, const Args& a) {
     uint32_t channels = a[1];
     uint32_t out = a[2];
     return WithVoice(a[0], [&](Voice& v) {
-        for (uint32_t c = 0; c < channels && c < v.channels; c++) PF(out + c * 4, v.channel_volumes[c]);
+        for (uint32_t c = 0; c < channels && c < v.out_channels; c++) PF(out + c * 4, v.channel_volumes[c]);
         return kOk;
     });
 }
@@ -608,7 +864,7 @@ uint64_t SetOutputMatrix(PPCContext&, const Args& a) {
     return WithVoice(a[0], [&](Voice& v) {
         Send* s = FindSend(v, dest);
         Voice* to = s ? Destination(v, *s) : nullptr;
-        if (!to || src != v.channels || dst != to->channels || !levels) return kInvalidCall;
+        if (!to || src != v.out_channels || dst != to->channels || !levels) return kInvalidCall;
         std::vector<float> m(size_t(src) * dst);
         for (uint32_t i = 0; i < m.size(); i++) m[i] = GF(levels + i * 4);
         Apply(v, opset, [dest, m = std::move(m)](Voice& w) {
@@ -627,7 +883,7 @@ uint64_t GetOutputMatrix(PPCContext&, const Args& a) {
     return WithVoice(a[0], [&](Voice& v) {
         Send* s = FindSend(v, dest);
         Voice* to = s ? Destination(v, *s) : nullptr;
-        if (!to || src != v.channels || dst != to->channels) return kOk;
+        if (!to || src != v.out_channels || dst != to->channels) return kOk;
         std::vector<float> m = s->matrix.empty() ? DefaultMatrix(src, dst) : s->matrix;
         for (uint32_t i = 0; i < m.size(); i++) PF(out + i * 4, m[i]);
         return kOk;
@@ -852,6 +1108,7 @@ Voice* NewVoice(Engine& e, Kind kind, uint32_t channels, uint32_t rate, uint32_t
     v->flags = flags;
     v->channels = channels;
     v->rate = rate;
+    v->out_channels = channels;
     v->channel_volumes.assign(channels, 1.0f);
     v->mix.assign(size_t(kPassFrames) * channels, 0.0f);
     Voice* made = v.get();
@@ -981,11 +1238,10 @@ bool MakeWma(Voice& v, uint32_t format, uint16_t tag) {
 }
 
 // a PCM, XMA2 or WMA source voice; nothing is made when the format or sends are not ones it takes
-uint64_t MakeSource(Engine& e, const SourceArgs& s) {
+uint64_t MakeSource(Engine& e, const SourceArgs& s, std::shared_ptr<Chain> chain) {
     uint32_t channels = R16(s.format + kFormatChannels);
     uint32_t rate = R32(s.format + kFormatRate);
     uint16_t tag = R16(s.format + kFormatTag);
-    if (!channels || channels > kMaxChannels || !rate) return kInvalidCall;
     Voice* v = NewVoice(e, Kind::Source, channels, rate, s.flags);
     if (!v) return kOutOfMemory;
     bool taken = false;
@@ -1003,21 +1259,36 @@ uint64_t MakeSource(Engine& e, const SourceArgs& s) {
     }
     v->callback = s.callback;
     v->max_ratio = std::max(s.max_ratio, kMinFrequencyRatio);
-    ReadEffectChain(*v, s.chain);
+    SetChain(*v, std::move(chain), s.chain);
     W32(s.out, v->object);
     return kOk;
 }
 
+// a voice made with its effects: the chain is locked first outside g_lock, and released when no voice is made
+template <typename F>
+uint64_t MakeWithChain(PPCContext& ctx, uint32_t engine, uint32_t chain, uint32_t channels, uint32_t rate, F make) {
+    std::shared_ptr<Chain> c;
+    if (uint32_t hr = PrepareChain(ctx, chain, channels, rate, c)) return hr;
+    uint64_t hr = WithEngine(engine, [&](Engine& e) { return make(e, c); });
+    if (hr != kOk && c) ReleaseChain(ctx, *c);
+    return hr;
+}
+
 // (engine, voice out, format, flags, f1 maximum frequency ratio, callback, sends, effect chain); the float takes
 // the fifth register's place, so the callback comes in r8
-uint64_t CreateSourceVoice(PPCContext&, const Args& a) {
+uint64_t CreateSourceVoice(PPCContext& ctx, const Args& a) {
     SourceArgs s{a[1], a[2], a[3], float(a.Float(0)), a[5], a[6], a[7]};
     if (!s.out || !s.format) return kInvalidCall;
-    return WithEngine(a[0], [&](Engine& e) { return MakeSource(e, s); });
+    uint32_t channels = R16(s.format + kFormatChannels);
+    uint32_t rate = R32(s.format + kFormatRate);
+    if (!channels || channels > kMaxChannels || !rate) return kInvalidCall;
+    return MakeWithChain(ctx, a[0], s.chain, channels, rate, [&](Engine& e, std::shared_ptr<Chain>& c) {
+        return MakeSource(e, s, c);
+    });
 }
 
 // (engine, voice out, channels, rate, flags, processing stage, sends, effect chain)
-uint64_t CreateSubmixVoice(PPCContext&, const Args& a) {
+uint64_t CreateSubmixVoice(PPCContext& ctx, const Args& a) {
     uint32_t out = a[1];
     uint32_t channels = a[2];
     uint32_t rate = SnapRate(a[3]);
@@ -1027,7 +1298,7 @@ uint64_t CreateSubmixVoice(PPCContext&, const Args& a) {
     uint32_t chain = a[7];
     if (!out || !channels || channels > kMaxChannels) return kInvalidCall;
     if (rate != kRate) LOGR("xaudio2: submix voice at %u Hz mixes at %u", rate, kRate);
-    return WithEngine(a[0], [&](Engine& e) {
+    return MakeWithChain(ctx, a[0], chain, channels, rate, [&](Engine& e, std::shared_ptr<Chain>& c) {
         Voice* v = NewVoice(e, Kind::Submix, channels, rate, flags);
         if (!v) return kOutOfMemory;
         if (!ReadSends(*v, sends, v->sends)) {
@@ -1035,14 +1306,14 @@ uint64_t CreateSubmixVoice(PPCContext&, const Args& a) {
             return kInvalidCall;
         }
         v->stage = stage;
-        ReadEffectChain(*v, chain);
+        SetChain(*v, std::move(c), chain);
         W32(out, v->object);
         return kOk;
     });
 }
 
 // (engine, voice out, channels, rate, flags, device, effect chain): 0 channels or rate take the device's
-uint64_t CreateMasteringVoice(PPCContext&, const Args& a) {
+uint64_t CreateMasteringVoice(PPCContext& ctx, const Args& a) {
     uint32_t out = a[1];
     uint32_t channels = a[2] ? a[2] : kMasterChannels;
     uint32_t rate = SnapRate(a[3]);
@@ -1051,10 +1322,10 @@ uint64_t CreateMasteringVoice(PPCContext&, const Args& a) {
     uint32_t chain = a[6];
     if (!out || device != 0 || channels > kMaxChannels) return kInvalidCall;
     if (rate != kRate) LOGR("xaudio2: mastering voice at %u Hz mixes at %u", rate, kRate);
-    return WithEngine(a[0], [&](Engine& e) {
+    return MakeWithChain(ctx, a[0], chain, channels, rate, [&](Engine& e, std::shared_ptr<Chain>& c) {
         Voice* v = NewVoice(e, Kind::Master, channels, rate, flags);
         if (!v) return kOutOfMemory;
-        ReadEffectChain(*v, chain);
+        SetChain(*v, std::move(c), chain);
         e.master = v;
         W32(out, v->object);
         return kOk;
@@ -1075,20 +1346,31 @@ uint64_t StopEngine(PPCContext&, const Args& a) {
     });
 }
 
-// (engine, opset): the changes made with it, in the order they were made
-uint64_t CommitChanges(PPCContext&, const Args& a) {
+// (engine, opset): the changes made with it, in the order they were made; effect parameters are set after them,
+// outside g_lock
+uint64_t CommitChanges(PPCContext& ctx, const Args& a) {
     uint32_t opset = a[1];
-    return WithEngine(a[0], [&](Engine& e) {
+    auto due_now = [&](const auto& d) { return opset == kCommitAll || d.opset == opset; };
+    std::vector<DeferredParameters> parameters;
+    uint64_t hr = WithEngine(a[0], [&](Engine& e) {
         std::vector<Deferred> due;
         std::erase_if(e.deferred, [&](Deferred& d) {
-            if (opset != kCommitAll && d.opset != opset) return false;
+            if (!due_now(d)) return false;
             due.push_back(std::move(d));
             return true;
         });
         for (Deferred& d : due)
             if (Voice* v = FindVoice(d.voice)) d.apply(*v);
+        std::erase_if(e.deferred_parameters, [&](DeferredParameters& d) {
+            if (!due_now(d)) return false;
+            parameters.push_back(std::move(d));
+            return true;
+        });
         return kOk;
     });
+    for (const DeferredParameters& d : parameters)
+        if (uint32_t xapo = EffectAt(d.voice, d.index)) SetCopiedParameters(ctx, xapo, d.bytes);
+    return hr;
 }
 
 uint64_t GetPerformanceData(PPCContext&, const Args& a) {
@@ -1129,33 +1411,70 @@ void RunFilter(const Filter& f, FilterState& st, float* buf, uint32_t channels) 
     }
 }
 
-// the voice's filter, volume and channel volumes, as XAudio2 applies them before the sends
-void ApplyGains(Voice& v, std::vector<float>& buf) {
-    if (v.flags & kUseFilter) RunFilter(v.filter, v.filter_state, buf.data(), v.channels);
-    for (uint32_t s = 0; s < kPassFrames; s++)
-        for (uint32_t c = 0; c < v.channels; c++) buf[s * v.channels + c] *= v.volume * v.channel_volumes[c];
+// a voice's pass on its way through its effects, which run outside g_lock
+struct Pending {
+    uint32_t voice;
+    std::shared_ptr<Chain> chain;
+    std::vector<bool> enabled;
+    std::vector<float> buf;
+    uint32_t channels;
+};
+
+// the voice's input this pass after its filter, as XAudio2 filters before the effects
+Pending Take(Voice& v, std::vector<float> buf) {
+    if (v.kind != Kind::Master && (v.flags & kUseFilter)) RunFilter(v.filter, v.filter_state, buf.data(), v.channels);
+    return {v.object, v.chain, v.effects, std::move(buf), v.channels};
 }
 
-// buf through each send's filter and matrix into its destination's input
-void Route(Voice& v, const std::vector<float>& buf) {
+// the effects of every pending voice, g_lock let go around their code
+void RunEffects(PPCContext& ctx, std::unique_lock<std::mutex>& lock, std::vector<Pending>& list) {
+    bool any = std::any_of(list.begin(), list.end(), [](const Pending& p) { return p.chain != nullptr; });
+    if (!any) return;
+    lock.unlock();
+    for (Pending& p : list)
+        if (p.chain) RunChain(ctx, *p.chain, p.enabled, p.buf, p.channels);
+    lock.lock();
+}
+
+// volume and channel volumes, after the effects
+void ApplyVolumes(const Voice& v, Pending& p) {
+    uint32_t channels = std::min(p.channels, uint32_t(v.channel_volumes.size()));
+    for (uint32_t s = 0; s < kPassFrames; s++)
+        for (uint32_t c = 0; c < channels; c++) p.buf[s * p.channels + c] *= v.volume * v.channel_volumes[c];
+}
+
+// the pass through each send's filter and matrix into its destination's input
+void Route(Voice& v, const Pending& p) {
     std::vector<float> filtered;
+    uint32_t channels = p.channels;
     for (Send& s : v.sends) {
         Voice* to = Destination(v, s);
         if (!to) continue;
-        const float* in = buf.data();
+        const float* in = p.buf.data();
         if (s.use_filter) {
-            filtered = buf;
-            RunFilter(s.filter, s.state, filtered.data(), v.channels);
+            filtered = p.buf;
+            RunFilter(s.filter, s.state, filtered.data(), channels);
             in = filtered.data();
         }
-        std::vector<float> m = s.matrix.empty() ? DefaultMatrix(v.channels, to->channels) : s.matrix;
+        bool own = s.matrix.size() == size_t(channels) * to->channels;
+        std::vector<float> m = own ? s.matrix : DefaultMatrix(channels, to->channels);
         for (uint32_t f = 0; f < kPassFrames; f++) {
             for (uint32_t d = 0; d < to->channels; d++) {
                 float sum = 0.0f;
-                for (uint32_t c = 0; c < v.channels; c++) sum += in[f * v.channels + c] * m[d * v.channels + c];
+                for (uint32_t c = 0; c < channels; c++) sum += in[f * channels + c] * m[d * channels + c];
                 to->mix[f * to->channels + d] += sum;
             }
         }
+    }
+}
+
+// volumes and sends of each voice that is still there after its effects
+void Finish(std::vector<Pending>& list) {
+    for (Pending& p : list) {
+        Voice* v = FindVoice(p.voice);
+        if (!v) continue;
+        ApplyVolumes(*v, p);
+        Route(*v, p);
     }
 }
 
@@ -1272,38 +1591,74 @@ uint32_t BytesRequired(const Voice& v) {
     return have >= need ? 0 : uint32_t(std::ceil(need - have)) * v.block_align;
 }
 
-// sources in creation order, then submixes by processing stage, each into the inputs its sends reach
-void ProcessEngine(Engine& e, std::vector<Event>& events) {
-    std::vector<float> buf;
-    for (Voice* v : e.order) {
-        if (v->kind != Kind::Source || !v->started || v->buffers.empty()) continue;
-        buf.assign(size_t(kPassFrames) * v->channels, 0.0f);
-        RenderSource(*v, buf, events);
-        ApplyGains(*v, buf);
-        Route(*v, buf);
-    }
+// submixes by processing stage, then creation order
+std::vector<uint32_t> SubmixOrder(const Engine& e) {
     std::vector<Voice*> submixes;
     for (Voice* v : e.order)
         if (v->kind == Kind::Submix) submixes.push_back(v);
     std::stable_sort(submixes.begin(), submixes.end(), [](Voice* a, Voice* b) { return a->stage < b->stage; });
-    for (Voice* v : submixes) {
-        buf = v->mix;
+    std::vector<uint32_t> objects;
+    for (Voice* v : submixes) objects.push_back(v->object);
+    return objects;
+}
+
+// sources in creation order, then submixes by stage, each through its effects into the inputs its sends reach;
+// voices are found again by their objects after effect code ran
+void ProcessEngine(PPCContext& ctx, std::unique_lock<std::mutex>& lock, uint32_t engine, std::vector<Event>& events) {
+    Engine* e = FindEngine(engine);
+    if (!e) return;
+    std::vector<Pending> sources;
+    for (Voice* v : e->order) {
+        if (v->kind != Kind::Source || !v->started || v->buffers.empty()) continue;
+        std::vector<float> buf(size_t(kPassFrames) * v->channels, 0.0f);
+        RenderSource(*v, buf, events);
+        sources.push_back(Take(*v, std::move(buf)));
+    }
+    std::vector<uint32_t> submixes = SubmixOrder(*e);
+    RunEffects(ctx, lock, sources);
+    Finish(sources);
+    for (uint32_t object : submixes) {
+        Voice* v = FindVoice(object);
+        if (!v) continue;
+        std::vector<Pending> one{Take(*v, v->mix)};
         std::fill(v->mix.begin(), v->mix.end(), 0.0f);
-        ApplyGains(*v, buf);
-        Route(*v, buf);
+        RunEffects(ctx, lock, one);
+        Finish(one);
     }
 }
 
-// each engine's mastering voice lands on the host's 5.1 by channel, channels past it dropped
-void AddMaster(Voice& m, float* out) {
-    uint32_t channels = std::min(m.channels, kMasterChannels);
-    for (uint32_t s = 0; s < kPassFrames; s++) {
-        for (uint32_t c = 0; c < channels; c++) {
-            float gain = m.volume * m.channel_volumes[c];
-            out[s * kMasterChannels + c] += m.mix[s * m.channels + c] * gain;
-        }
-    }
+// the engine's mastering voice through its effects onto the host's 5.1 by channel, channels past it dropped
+void MixMaster(PPCContext& ctx, std::unique_lock<std::mutex>& lock, uint32_t engine, float* out) {
+    Engine* e = FindEngine(engine);
+    if (!e || !e->master) return;
+    Voice& m = *e->master;
+    std::vector<Pending> one{Take(m, m.mix)};
     std::fill(m.mix.begin(), m.mix.end(), 0.0f);
+    RunEffects(ctx, lock, one);
+    Voice* still = FindVoice(one[0].voice);
+    if (!still) return;
+    Pending& p = one[0];
+    ApplyVolumes(*still, p);
+    uint32_t channels = std::min(p.channels, kMasterChannels);
+    for (uint32_t s = 0; s < kPassFrames; s++)
+        for (uint32_t c = 0; c < channels; c++) out[s * kMasterChannels + c] += p.buf[s * p.channels + c];
+}
+
+std::vector<uint32_t> StartedEngines() {
+    std::vector<uint32_t> list;
+    for (auto& [object, e] : g_engines)
+        if (e->started) list.push_back(object);
+    return list;
+}
+
+// chains of voices gone since the last pass, unlocked and released by the mixer, which no longer runs them
+void ReleaseRetired(PPCContext& ctx) {
+    std::vector<std::shared_ptr<Chain>> retired;
+    {
+        std::lock_guard lock(g_lock);
+        retired.swap(g_retired);
+    }
+    for (auto& c : retired) ReleaseChain(ctx, *c);
 }
 
 // the guest callbacks a pass makes before and after it mixes
@@ -1336,20 +1691,20 @@ void Run(PPCContext& ctx, const std::vector<Event>& events) {
     for (const Event& e : events) CallGuest(ctx, R32(R32(e.callback) + e.slot), {e.callback, e.arg});
 }
 
-// a pass of every started engine; callbacks run without g_lock, as titles call the engine in them
+// a pass of every started engine; callbacks and effects run without g_lock, as titles call the engine in them
 void MixPass(PPCContext& ctx, float* out) {
+    ReleaseRetired(ctx);
     PassCalls calls = Calls();
     Notify(ctx, calls.engines, kOnPassStart);
     Run(ctx, calls.voice_start);
     std::vector<Event> events;
     {
-        std::lock_guard lock(g_lock);
+        std::unique_lock lock(g_lock);
         events.swap(g_flushed);
         std::fill(out, out + kPassFrames * kMasterChannels, 0.0f);
-        for (auto& [object, e] : g_engines) {
-            if (!e->started) continue;
-            ProcessEngine(*e, events);
-            if (e->master) AddMaster(*e->master, out);
+        for (uint32_t engine : StartedEngines()) {
+            ProcessEngine(ctx, lock, engine, events);
+            MixMaster(ctx, lock, engine, out);
         }
     }
     Run(ctx, events);

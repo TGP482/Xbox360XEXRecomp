@@ -64,6 +64,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 ### Audio
 - **XMA** - Decodes XMA through the kernel's XMA functions at the API level, with FFmpeg's libavcodec, including multi stream voices and loop regions.
 - **XAudio** - Implements the XDK's XAudio engine at the API level on a host mixer, with PCM and XMA source voices, submix voices, packets and the reverb on XAudio2's own, found in each game by signatures.
+- **XAudio2** - Implements the XDK's XAudio2 engine at the API level on a host mixer, with its mastering voice playing through XAudio2, found in each game by signatures.
 
 ### Input
 - **Controller** - Supports Xbox, PlayStation and Switch controllers through SDL3, with hot plugging and rumble.

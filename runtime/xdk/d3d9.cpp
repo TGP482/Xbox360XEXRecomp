@@ -217,13 +217,13 @@ std::vector<uint32_t> ReadWords(uint32_t at, uint32_t n) {
 }
 
 // a shader container: a virtual block (header, constant table, info) then the physical block holding the microcode,
-// or the microcode at object_code where a shader object keeps it
+// or that block at object_code where a shader object keeps it; the info's code offset counts from the block either way
 bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e) {
     constexpr uint32_t kMaxBytes = 0x100000;
     uint32_t virtual_size = R32(c + 4);
     if (R32(c) >> 8 != XDK_Shader_Magic || virtual_size > kMaxBytes) return false;
     uint32_t info = c + R32(c + XDK_Shader_Info);
-    uint32_t code_at = c + virtual_size;
+    uint32_t code_at = object_code ? object_code : c + virtual_size;
     uint32_t code_bytes = 0;
     if constexpr (XDK_ShaderInfo_Code != xdk::kUnknown) {
         code_at += R32(info + XDK_ShaderInfo_Code);
@@ -231,7 +231,6 @@ bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e
     } else {
         code_bytes = R32(c + XDK_Shader_CodeSize);
     }
-    if (object_code) code_at = object_code;
     if (code_bytes > kMaxBytes) return false;
     std::vector<uint32_t> code = ReadWords(code_at, code_bytes / 4);
     if (vertex) {

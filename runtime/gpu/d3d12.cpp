@@ -909,10 +909,17 @@ private:
         uint32_t unused = 0;  // keeps the hashed bytes defined
         bool operator==(const PreparedKey&) const = default;
     };
-    struct PreparedKeyHash {
-        size_t operator()(const PreparedKey& k) const { return size_t(Hash64(&k, sizeof(k))); }
+    // open addressed and emptied by a new generation per batch, so finding a slot allocates nothing
+    struct PreparedEntry {
+        PreparedKey key;
+        PreparedSlot slot;
+        uint32_t generation = 0;
     };
-    std::unordered_map<PreparedKey, PreparedSlot, PreparedKeyHash> prepared_batch_;
+    static constexpr size_t kPreparedEntries = 1 << 14;  // a power of two, far past a batch's textures
+    std::vector<PreparedEntry> prepared_batch_ = std::vector<PreparedEntry>(kPreparedEntries);
+    uint32_t prepared_generation_ = 1;
+    PreparedEntry* FindPrepared(const PreparedKey& k, bool& added);
+    void ClearPrepared();
     std::ofstream pipeline_cache_;  // each pipeline appended as it is made
     // async shaders: pipelines on the build threads and those they made
     std::unordered_set<uint64_t> building_;
@@ -3032,9 +3039,10 @@ void D3D12Backend::PrepareTextures(const State& s, const ShaderInfo& info, Shade
         std::copy(fetch, fetch + 6, key.fetch);
         key.binding = &b;
         key.slot = (stage == ShaderStage::Vertex ? 0 : kPsTextures) + i;
-        auto [seen, added] = prepared_batch_.try_emplace(key);
-        if (!added && seen->second.heap == sampler_switches_) {
-            p = seen->second;
+        bool added = false;
+        PreparedEntry* seen = FindPrepared(key, added);
+        if (seen && !added && seen->slot.heap == sampler_switches_) {
+            p = seen->slot;
             if (p.res) Transition(p.res, *p.state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
             continue;
         }
@@ -3057,8 +3065,35 @@ void D3D12Backend::PrepareTextures(const State& s, const ShaderInfo& info, Shade
         p.heap = sampler_switches_;
         p.res = res;
         p.state = state;
-        seen->second = p;
+        if (seen) seen->slot = p;
     }
+}
+
+// the batch's entry for k, emptied for it when new; null once the table is full
+D3D12Backend::PreparedEntry* D3D12Backend::FindPrepared(const PreparedKey& k, bool& added) {
+    constexpr size_t kMask = kPreparedEntries - 1;
+    uint64_t h = reinterpret_cast<uintptr_t>(k.binding) ^ k.slot;
+    for (uint32_t f : k.fetch) h = (h ^ f) * 0x9E3779B97F4A7C15ull;
+    size_t at = size_t(h ^ (h >> 29)) & kMask;
+    for (size_t probe = 0; probe < kPreparedEntries; probe++, at = (at + 1) & kMask) {
+        PreparedEntry& e = prepared_batch_[at];
+        if (e.generation != prepared_generation_) {
+            e = {k, {}, prepared_generation_};
+            added = true;
+            return &e;
+        }
+        if (e.key == k) {
+            added = false;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+void D3D12Backend::ClearPrepared() {
+    if (++prepared_generation_ != 0) return;
+    for (PreparedEntry& e : prepared_batch_) e.generation = 0;
+    prepared_generation_ = 1;
 }
 
 // on a pool thread: draws first to end of batch_ into the lane's own list
@@ -3082,7 +3117,7 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get) {
     batch_.resize(count);
     // textures and resolves may have changed since the last batch
     for (auto& stage : prepared_) std::fill(std::begin(stage), std::end(stage), PreparedSlot{});
-    prepared_batch_.clear();
+    ClearPrepared();
     for (size_t i = 0; i < count; i++) {
         get(i, batch_[i].first, batch_[i].second);
         Prepare(*batch_[i].first);

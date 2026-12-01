@@ -653,10 +653,11 @@ struct KeptRegisters {
     gpu::State state;
     uint32_t raw[gpu::kRegCount] = {};
 };
+thread_local KeptRegisters t_kept;
 
 // ReadDevice for a recorded draw, whose state starts from another draw's: every kept block counts as read anew
 void ReadRecordedDevice(uint32_t dev, gpu::State& s) {
-    thread_local KeptRegisters kept;
+    KeptRegisters& kept = t_kept;
     constexpr uint32_t kBlockRegs = 8;  // a bit of State::kept_regs
     ReadDevice(dev, kept.state, kept.raw, false);
     // registers outside the kept blocks are never written, so they stay 0 in every state
@@ -737,6 +738,8 @@ struct Commands {
     }
     void DropLast() { used--; }
     void Clear() { used = 0; }
+    // a slot later Adds hand out, null when not made yet
+    Recorded* Ahead(size_t n) { return used + n < slots.size() ? &slots[used + n] : nullptr; }
     size_t size() const { return used; }
     Recorded& operator[](size_t i) { return slots[i]; }
 };
@@ -797,6 +800,44 @@ void CopyBanks(const gpu::State& s, const uint64_t (&read)[4], Recorded& r) {
     r.banks = true;
 }
 
+// Slots are cold, last written a frame ago, so the lines a draw touches are fetched a few draws ahead
+constexpr size_t kLine = 64;
+constexpr uint64_t kNoBlocks[4] = {};
+thread_local uint64_t t_read[4] = {};  // the recording thread's last draw's constant blocks, the next ones' guess
+
+void PrefetchRange(const void* from, const void* to) {
+    for (const char* p = static_cast<const char*>(from); p < to; p += kLine) __builtin_prefetch(p, 1);
+}
+
+// a slot's fields around its banks, its kept register blocks and the constant blocks read
+void PrefetchSlot(const Recorded& r, const uint64_t (&kept)[2], const uint64_t (&read)[4]) {
+    constexpr uint32_t kBlockRegs = 8;
+    constexpr uint32_t kBlockBytes = 32;
+    const uint8_t* consts = r.bank_bytes.data();
+    __builtin_prefetch(&r, 1);
+    PrefetchRange(std::end(r.state.regs), consts);
+    PrefetchRange(consts + kConstBytes, &r + 1);
+    for (uint32_t w = 0; w < 2; w++) {
+        for (uint64_t m = kept[w]; m; m &= m - 1) {
+            __builtin_prefetch(r.state.regs + (w * 64 + std::countr_zero(m)) * kBlockRegs, 1);
+        }
+    }
+    for (uint32_t w = 0; w < 4; w++) {
+        for (uint64_t m = read[w]; m; m &= m - 1) {
+            __builtin_prefetch(consts + (w * 64 + std::countr_zero(m)) * kBlockBytes, 1);
+        }
+    }
+}
+
+// the next slot's vectors, whose headers came with the slot, and the slot after
+void PrefetchAhead(Commands& list) {
+    if (Recorded* next = list.Ahead(0)) {
+        __builtin_prefetch(next->streams.data(), 1);
+        __builtin_prefetch(next->loads.data(), 1);
+    }
+    if (Recorded* later = list.Ahead(1)) PrefetchSlot(*later, t_kept.state.kept_regs, t_read);
+}
+
 void PointBanks(Recorded& r) {
     const uint8_t* from = r.bank_bytes.data();
     r.state.consts = from;
@@ -842,6 +883,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     const std::vector<GpuLoad>* loads = DeviceLoads(dev);
     ReadRecordedDevice(dev, r.state);
     CopyBanks(r.state, read, r);
+    std::copy(std::begin(read), std::end(read), t_read);
     CleanLoads(dev, loads, r.loads);
     r.draw = a;
     // read where the title keeps it until a fence passes the run, as the GPU reads it; user pointer data is copied
@@ -874,6 +916,7 @@ void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t 
     }
     Commands* list = &ListOf(buffer).Now();
     Recorded& r = list->Add();
+    PrefetchAhead(*list);
     if (!Snapshot(dev, a, up_data, up_bytes, up_stride, r)) {
         list->DropLast();
         return;
@@ -1006,7 +1049,11 @@ void Replay(uint32_t dev, uint32_t buffer) {
                 continue;
             }
             renderer.DrawBatch(end - i, [&, first = i](size_t k, const gpu::State*& s, const gpu::DrawArgs*& a) {
+                constexpr size_t kReadAhead = 4;
                 Recorded& r = (*list)[first + k];
+                if (first + k + kReadAhead < end) {
+                    PrefetchSlot((*list)[first + k + kReadAhead], r.state.kept_regs, kNoBlocks);
+                }
                 Ready(r, tiling, fences);
                 s = &r.state;
                 a = &r.draw;

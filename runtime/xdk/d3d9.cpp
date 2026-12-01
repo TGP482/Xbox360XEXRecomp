@@ -628,6 +628,32 @@ void ReadDevice(uint32_t dev, gpu::State& s, uint32_t* raw, bool tiling) {
     s.fetch = static_cast<const uint8_t*>(HostPtr(dev + kDevFetch));
 }
 
+// a recording thread's registers as last read with their guest bytes, so a draw reads only the blocks that changed
+struct KeptRegisters {
+    gpu::State state;
+    uint32_t raw[gpu::kRegCount] = {};
+};
+
+// ReadDevice for a recorded draw, whose state starts from another draw's: every kept block counts as read anew
+void ReadRecordedDevice(uint32_t dev, gpu::State& s) {
+    thread_local KeptRegisters kept;
+    constexpr uint32_t kBlockRegs = 8;  // a bit of State::kept_regs
+    ReadDevice(dev, kept.state, kept.raw, false);
+    // registers outside the kept blocks are never written, so they stay 0 in every state
+    for (uint32_t w = 0; w < 2; w++) {
+        for (uint64_t m = kept.state.kept_regs[w]; m; m &= m - 1) {
+            uint32_t at = (w * 64 + uint32_t(std::countr_zero(m))) * kBlockRegs;
+            std::memcpy(s.regs + at, kept.state.regs + at, kBlockRegs * 4);
+        }
+    }
+    std::copy(std::begin(kept.state.kept_regs), std::end(kept.state.kept_regs), s.kept_regs);
+    std::copy(std::begin(kept.state.kept_regs), std::end(kept.state.kept_regs), s.changed_regs);
+    s.consts = kept.state.consts;
+    s.bools = kept.state.bools;
+    s.loops = kept.state.loops;
+    s.fetch = kept.state.fetch;
+}
+
 // Command buffers: the title records them on other threads, each with its own device, and runs them on its own later.
 // A recording device's draws, clears and resolves wait in the buffer's list until it runs, as the GPU runs them then.
 constexpr uint32_t kDevCommandBuffer = XDK_Device_CommandBuffer;  // the buffer being recorded, 0 for none
@@ -794,7 +820,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     }
     if (!ok) return false;
     const std::vector<GpuLoad>* loads = DeviceLoads(dev);
-    ReadDevice(dev, r.state, nullptr, false);
+    ReadRecordedDevice(dev, r.state);
     CopyBanks(r.state, read, r);
     CleanLoads(dev, loads, r.loads);
     r.draw = a;

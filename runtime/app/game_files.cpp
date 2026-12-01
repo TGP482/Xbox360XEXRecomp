@@ -51,6 +51,8 @@ bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
 void AddUpdate(const fs::path& assets, GameFiles& game) {
     if (!*IMAGE_UPDATES) return;
     for (const fs::path& path : xex::PackagesIn(assets)) {
+        xex::PackageInfo info;
+        if (!xex::ReadPackageInfo(path, info) || info.content_type != xex::kInstallerContent) continue;
         std::vector<uint8_t> file;
         if (!ReadHostFile(path, file)) continue;
         std::string sha = Sha1(file);

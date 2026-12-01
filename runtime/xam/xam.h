@@ -59,6 +59,9 @@ bool InNetSession();
 
 // a content type's packages kept in a host folder of the game's, for every user
 void MountContent(uint32_t type, const std::string& host);
+// downloadable content packages in dir installed on the hard disk as the console downloads them, where every
+// profile lists them; one already installed is kept
+void InstallContent(const std::string& dir);
 // those of its new packages whose file name starts with prefix kept in another; both are listed and opened;
 // set again, that prefix moves to the new host
 void SplitContent(uint32_t type, const std::string& prefix, const std::string& host);

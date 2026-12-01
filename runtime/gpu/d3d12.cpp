@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -44,6 +45,8 @@ struct Variant {
     std::vector<uint8_t> dxil;
     uint64_t key = 0;  // of the DXIL, so a cached pipeline of other DXIL never matches
     std::atomic<bool> building{false};  // compiling on a build thread; dxil and key are read once it is done
+    const Shader* source = nullptr;
+    ShaderOptions opt;
 };
 
 // the variants this renderer built for a shader
@@ -740,6 +743,7 @@ private:
     void TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]);
     Shown FillTextureView(const TextureBinding& b, const uint32_t fetch[6], D3D12_CPU_DESCRIPTOR_HANDLE at,
                           ShaderStage stage, uint32_t slot);
+    uint32_t MakeTextureView(const ViewKey& key, const D3D12_SHADER_RESOURCE_VIEW_DESC& v);
     Texture* EnsureTexture(const xenos::TextureFetch& t);
     ComPtr<ID3D12Resource> PlaceTexture(const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_STATES state);
     Texture* FrameTexture(const uint32_t fetch[6], const xenos::TextureFetch& t);
@@ -833,6 +837,7 @@ private:
     ComPtr<ID3D12DescriptorHeap> copy_heap_;  // copied into tables: kPsTextures null views, then each frame's raw ring
     ComPtr<ID3D12DescriptorHeap> texture_view_heap_;
     std::unordered_map<ViewKey, uint32_t, ViewKeyHash> texture_views_;  // to their slot in texture_view_heap_
+    uint32_t texture_view_resets_ = 0;  // times texture_views_ started over
     std::vector<uint32_t> free_rtv_, free_dsv_;
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12Fence> fence_;
@@ -956,6 +961,14 @@ private:
         uint64_t const_held[kRootCount][2] = {};  // the float constant blocks const_gpu holds, as ShaderInfo::constants
         PipelineKey last_key;  // the last draw's, found again without a hash
         ID3D12PipelineState* last_pso = nullptr;
+        // pipelines and sampler sets found before, so draws skip shared_lock_; the sets until the heap switches
+        std::unordered_map<uint64_t, ID3D12PipelineState*> pipelines;
+        std::unordered_map<uint64_t, uint32_t> sampler_sets;
+        uint32_t sampler_switches = 0;
+        // variants by options and shader hash and texture views by slot, found before; the views until texture_views_ starts over
+        std::unordered_map<uint64_t, Variant*> kept_variants;
+        std::unordered_map<ViewKey, uint32_t, ViewKeyHash> texture_views;
+        uint32_t view_resets = 0;
         // each stage's last variant, found again without a hash, vertex then pixel
         struct LastVariant {
             Shader* shader = nullptr;
@@ -979,7 +992,7 @@ private:
     std::vector<std::unique_ptr<Lane>> lanes_ = MakeLanes();
     uint64_t unbinds_ = 0;  // the render thread's Unbinds, which lanes follow at their next batch
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
-    std::mutex shared_lock_;  // variants, pipelines, samplers and texture views, which lanes find or make
+    std::shared_mutex shared_lock_;  // variants, pipelines, samplers and texture views, which lanes find or make
     WorkPool lane_pool_;  // after what its jobs use, so it stops first
     Lane& L() const { return t_lane_ ? *t_lane_ : *lanes_[0]; }
     bool OnRenderThread() const { return !t_lane_; }
@@ -1652,10 +1665,19 @@ void D3D12Backend::Adopt(Shader& s, const std::string&) {
 }
 
 Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
-    Lane::LastVariant& last = L().variants[s->stage == ShaderStage::Vertex ? 0 : 1];
+    Lane& lane = L();
+    Lane::LastVariant& last = lane.variants[s->stage == ShaderStage::Vertex ? 0 : 1];
     if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0) {
-        std::lock_guard lock(shared_lock_);
-        last.variant = FindVariant(s, opt);
+        uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
+        auto kept = lane.kept_variants.find(key);
+        bool same = kept != lane.kept_variants.end() && kept->second->source == s &&
+                    std::memcmp(&kept->second->opt, &opt, sizeof(opt)) == 0;
+        last.variant = same ? kept->second : nullptr;
+        if (!last.variant) {
+            std::lock_guard lock(shared_lock_);
+            last.variant = FindVariant(s, opt);
+            lane.kept_variants[key] = last.variant;
+        }
         last.shader = s;
         last.opt = opt;
     }
@@ -1677,6 +1699,8 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
+    v->source = s;
+    v->opt = opt;
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_6_0" : L"ps_6_0";
     g_perf.shaders++;
@@ -1763,11 +1787,20 @@ void D3D12Backend::FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELIN
 }
 
 ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps) {
-    if (L().last_pso && std::memcmp(&k, &L().last_key, sizeof(k)) == 0) return L().last_pso;
-    L().last_key = k;
+    Lane& lane = L();
+    if (lane.last_pso && std::memcmp(&k, &lane.last_key, sizeof(k)) == 0) return lane.last_pso;
+    lane.last_key = k;
+    uint64_t key = Hash64(&k, sizeof(k));
+    auto kept = lane.pipelines.find(key);
+    if (kept != lane.pipelines.end()) {
+        lane.last_pso = kept->second;
+        return lane.last_pso;
+    }
     std::lock_guard lock(shared_lock_);
-    L().last_pso = FindPipeline(k, vs, ps);
-    return L().last_pso;
+    lane.last_pso = FindPipeline(k, vs, ps);
+    // a pipeline still building comes back null, so it is looked for again
+    if (lane.last_pso) lane.pipelines.emplace(key, lane.last_pso);
+    return lane.last_pso;
 }
 
 ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps) {
@@ -2051,6 +2084,7 @@ void D3D12Backend::ReleasePackTextures() {
     for (auto& [key, pack] : pack_textures_) CurrentFrame().garbage.push_back(pack.res);
     pack_textures_.clear();
     texture_views_.clear();
+    texture_view_resets_++;
 }
 
 // the bytes hashed again and uploaded when they changed; bytes that held long enough get their pages watched first, so
@@ -2230,6 +2264,29 @@ void D3D12Backend::TexFlags(const State& s, const ShaderInfo& info, ShaderStage 
     }
 }
 
+// a texture view's slot in texture_view_heap_, made the first time any lane wants it
+uint32_t D3D12Backend::MakeTextureView(const ViewKey& key, const D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    std::lock_guard lock(shared_lock_);
+    if (texture_views_.size() >= kTextureViews) {
+        static bool logged = false;
+        if (!std::exchange(logged, true)) LOGR("D3D12: %u texture views made, starting over", kTextureViews);
+        texture_views_.clear();
+        texture_view_resets_++;
+    }
+    Lane& lane = L();
+    if (lane.view_resets != texture_view_resets_) {
+        lane.texture_views.clear();
+        lane.view_resets = texture_view_resets_;
+    }
+    auto [view, added] = texture_views_.try_emplace(key, uint32_t(texture_views_.size()));
+    if (added) {
+        ID3D12Resource* res = key.fits ? key.tex->res.Get() : nullptr;
+        dev_->CreateShaderResourceView(res, &v, TextureView(view->second));
+    }
+    lane.texture_views.emplace(key, view->second);
+    return view->second;
+}
+
 Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetch[6], D3D12_CPU_DESCRIPTOR_HANDLE at,
                                     ShaderStage stage, uint32_t slot) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
@@ -2271,16 +2328,15 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
                 (b.dimension != 2 || t.dimension == xenos::Dimension::D3 || flat);
     if (fits) Transition(tex->res.Get(), tex->state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     // made once, copied after
-    std::lock_guard lock(shared_lock_);
-    if (texture_views_.size() >= kTextureViews) {
-        static bool logged = false;
-        if (!std::exchange(logged, true)) LOGR("D3D12: %u texture views made, starting over", kTextureViews);
-        texture_views_.clear();
-    }
     ViewKey key{tex, uint32_t(b.dimension), v.Shader4ComponentMapping, fits};
-    auto [view, added] = texture_views_.try_emplace(key, uint32_t(texture_views_.size()));
-    if (added) dev_->CreateShaderResourceView(fits ? tex->res.Get() : nullptr, &v, TextureView(view->second));
-    dev_->CopyDescriptorsSimple(1, at, TextureView(view->second), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    Lane& lane = L();
+    if (lane.view_resets != texture_view_resets_) {
+        lane.texture_views.clear();
+        lane.view_resets = texture_view_resets_;
+    }
+    auto kept = lane.texture_views.find(key);
+    uint32_t view = kept != lane.texture_views.end() ? kept->second : MakeTextureView(key, v);
+    dev_->CopyDescriptorsSimple(1, at, TextureView(view), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if (!fits) return {};
     return {tex->res.Get(), &tex->state};
 }
@@ -2339,21 +2395,32 @@ void D3D12Backend::NextSamplerHeap() {
 // the first of n samplers made for descs in a row, found again for the same descs
 uint32_t D3D12Backend::SamplerRun(const D3D12_SAMPLER_DESC* descs, uint32_t n) {
     uint64_t key = Hash64(descs, n * sizeof(D3D12_SAMPLER_DESC), n);
+    Lane& lane = L();
+    if (lane.sampler_switches != sampler_switches_) {
+        lane.sampler_sets.clear();
+        lane.sampler_switches = sampler_switches_;
+    }
+    auto kept = lane.sampler_sets.find(key);
+    if (kept != lane.sampler_sets.end()) return kept->second;
     std::lock_guard lock(shared_lock_);
     auto it = sampler_sets_.find(key);
-    if (it != sampler_sets_.end()) return it->second;
-    if (samplers_used_ + n > kSamplerCount) {
-        // a batch draws with the heap bound before it, which Prepare filled
-        if (!OnRenderThread()) return 0;
-        NextSamplerHeap();
+    if (it == sampler_sets_.end()) {
+        if (samplers_used_ + n > kSamplerCount) {
+            // a batch draws with the heap bound before it, which Prepare filled
+            if (!OnRenderThread()) return 0;
+            NextSamplerHeap();
+            lane.sampler_sets.clear();
+            lane.sampler_switches = sampler_switches_;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = sampler_heap_->GetCPUDescriptorHandleForHeapStart();
+        for (uint32_t i = 0; i < n; i++) {
+            dev_->CreateSampler(&descs[i], {cpu.ptr + SIZE_T(samplers_used_ + i) * sampler_inc_});
+        }
+        it = sampler_sets_.emplace(key, samplers_used_).first;
+        samplers_used_ += n;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = sampler_heap_->GetCPUDescriptorHandleForHeapStart();
-    for (uint32_t i = 0; i < n; i++) {
-        dev_->CreateSampler(&descs[i], {cpu.ptr + SIZE_T(samplers_used_ + i) * sampler_inc_});
-    }
-    sampler_sets_.emplace(key, samplers_used_);
-    samplers_used_ += n;
-    return samplers_used_ - n;
+    lane.sampler_sets.emplace(key, it->second);
+    return it->second;
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::SamplerTable(uint32_t first) const {

@@ -576,26 +576,46 @@ const std::vector<GpuLoad>* DeviceLoads(uint32_t dev) {
     return it != g_loads.end() ? &it->second : nullptr;
 }
 
+// each register run of l the device has clean, joined to the run before when it carries on from it
+void AddCleanRuns(const GpuLoad& l, const uint64_t dirty[2], std::vector<GpuLoad>& out) {
+    constexpr uint32_t kGroup = 4;
+    uint32_t end = l.first + l.count;
+    for (uint32_t r = l.first; r < end;) {
+        uint32_t stage = r / kStageRegs;
+        uint32_t stage_end = std::min(end, (stage + 1) * kStageRegs);
+        uint32_t stage_first = stage * kStageRegs;
+        // the dirty bits run from group 0 at the top bit; reversed, bit g is group g
+        uint64_t clean = ~__builtin_bitreverse64(dirty[stage]);
+        uint32_t last = (stage_end - 1 - stage_first) / kGroup;
+        for (uint32_t g = (r - stage_first) / kGroup; g <= last;) {
+            uint64_t rest = clean >> g;
+            if (!(rest & 1)) {
+                g += rest ? uint32_t(std::countr_zero(rest)) : 64;
+                continue;
+            }
+            uint32_t run = uint32_t(std::countr_one(rest));
+            uint32_t from = std::max(r, stage_first + g * kGroup);
+            uint32_t to = std::min(stage_end, stage_first + (g + run) * kGroup);
+            uint32_t address = l.address + (from - l.first) * kRegBytes;
+            bool joins = !out.empty() && out.back().first + out.back().count == from &&
+                         out.back().address + out.back().count * kRegBytes == address;
+            if (joins) {
+                out.back().count += to - from;
+            } else {
+                out.push_back({from, to - from, address});
+            }
+            g += run;
+        }
+        r = stage_end;
+    }
+}
+
 // the loads cut to the registers the device still has clean, in load order
 void CleanLoads(uint32_t dev, const std::vector<GpuLoad>* loads, std::vector<GpuLoad>& out) {
-    constexpr uint32_t kGroup = 4;
     out.clear();
     if (!loads) return;
     const uint64_t dirty[2] = {R64(dev + kDevConstDirty), R64(dev + kDevConstDirty + 8)};
-    for (const GpuLoad& l : *loads) {
-        uint32_t end = l.first + l.count;
-        for (uint32_t r = l.first; r < end;) {
-            uint32_t next = std::min((r / kGroup + 1) * kGroup, end);
-            uint32_t group = r % kStageRegs / kGroup;
-            bool clean = !(dirty[r / kStageRegs] >> (63 - group) & 1);
-            uint32_t from = l.address + (r - l.first) * kRegBytes;
-            bool joins = !out.empty() && out.back().first + out.back().count == r &&
-                         out.back().address + out.back().count * kRegBytes == from;
-            if (clean && joins) out.back().count += next - r;
-            if (clean && !joins) out.push_back({r, next - r, from});
-            r = next;
-        }
-    }
+    for (const GpuLoad& l : *loads) AddCleanRuns(l, dirty, out);
 }
 
 void LoadsFor(uint32_t dev, std::vector<GpuLoad>& out) { CleanLoads(dev, DeviceLoads(dev), out); }

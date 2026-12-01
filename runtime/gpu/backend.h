@@ -32,6 +32,8 @@ public:
     // finish, when given, completes draw i's own state on whichever thread draws it, right before it
     using DrawSource = std::function<void(size_t, const State*&, const DrawArgs*&)>;
     using DrawFinish = std::function<void(size_t)>;
+    // whether DrawBatch records on several threads now, so gathering draws for it pays
+    virtual bool BatchesDraws() const { return false; }
     virtual void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish = {}) {
         for (size_t i = 0; i < count; i++) {
             const State* s = nullptr;

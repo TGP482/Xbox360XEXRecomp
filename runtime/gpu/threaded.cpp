@@ -67,6 +67,7 @@ struct Change {
 // draws, clears and signals go to the render thread this many at a time; every other command at once
 constexpr size_t kWakeBatch = 32;
 constexpr size_t kRunBatch = 32;  // commands the render thread takes per lock
+constexpr size_t kBatchDraws = 512;  // draws in a row it takes past that for a renderer recording them side by side
 constexpr uint32_t kSpins = 4096;  // pauses before a fence wait yields, about what a batch takes
 
 enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job };
@@ -293,6 +294,19 @@ void CopyDraw(const DrawArgs& a, size_t stream_count, bool whole, Command& c) {
         sf.data = to;
         sf.first = span.first;
         sf.size = span.end;
+    }
+}
+
+// the 32 byte blocks of mask, a bit each, from one bank into another
+void CopyBlocks(const uint8_t* from, uint8_t* to, const uint64_t (&mask)[4]) {
+    for (uint32_t w = 0; w < 4; w++) {
+        for (uint64_t m = mask[w]; m;) {
+            uint32_t first = uint32_t(std::countr_zero(m));
+            uint32_t run = uint32_t(std::countr_one(m >> first));
+            uint32_t at = (w * 64 + first) * kBlock;
+            std::memcpy(to + at, from + at, run * kBlock);
+            m = first + run < 64 ? m & (~0ull << (first + run)) : 0;
+        }
     }
 }
 
@@ -641,6 +655,47 @@ private:
         }
     }
 
+    // a draw with the state it runs in, kept for the renderer to record with the draws around it; of the float
+    // constants only the blocks its shaders read
+    void Keep(Command& c) {
+        Kept& k = kept_[kept_count_++];
+        std::memcpy(&k.state, &state_, sizeof(State));
+        const ShaderInfo& vs = inner_->Info(state_.vs);
+        uint64_t read[4] = {vs.constants[0], vs.constants[1]};
+        if (state_.ps) {
+            const ShaderInfo& ps = inner_->Info(state_.ps);
+            read[2] = ps.constants[0];
+            read[3] = ps.constants[1];
+        }
+        uint8_t* banks = k.banks;
+        if (state_.consts) {
+            CopyBlocks(state_.consts, banks, read);
+            k.state.consts = banks;
+        }
+        auto keep = [&](const uint8_t* from, const uint8_t*& to, uint32_t bank) {
+            if (!from) return;
+            uint8_t* at = banks + kBankAt[bank] - kRegBytes;
+            std::memcpy(at, from, kBankBytes[bank]);
+            to = at;
+        };
+        keep(state_.bools, k.state.bools, kBools);
+        keep(state_.loops, k.state.loops, kLoops);
+        keep(state_.fetch, k.state.fetch, kFetch);
+        k.draw = &c.draw;
+        kept_last_ = c.seq;
+    }
+
+    // the kept draws recorded, then counted as run
+    void DrawKept() {
+        if (!kept_count_) return;
+        inner_->DrawBatch(kept_count_, [&](size_t i, const State*& s, const DrawArgs*& a) {
+            s = &kept_[i].state;
+            a = kept_[i].draw;
+        });
+        kept_count_ = 0;
+        ran_.store(kept_last_, std::memory_order_release);
+    }
+
     // the renderer's result of a poll, kept for the title unless the query began again since
     void Answer(const Command& c) {
         uint32_t samples = 0;
@@ -657,25 +712,43 @@ private:
     // one lock per batch: the last one finished, the next one taken
     void Run() {
         std::vector<std::unique_ptr<Command>> batch;
+        bool gather = inner_->BatchesDraws();
         for (;;) {
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
                 ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
                 if (queue_.empty()) return;
-                Take(batch);
+                Take(batch, gather);
             }
+            // draws in a row go to the renderer together, the rest in order between them
             for (std::unique_ptr<Command>& c : batch) {
+                if (c->op == Op::Draw && gather && kept_count_ < kBatchDraws) {
+                    if (c->banks) ran_banks_.Apply(*c, state_);
+                    c->draw.fences = fences_.load(std::memory_order_acquire);
+                    Keep(*c);
+                    continue;
+                }
+                DrawKept();
                 Execute(*c);
                 ran_.store(c->seq, std::memory_order_release);
+                gather = inner_->BatchesDraws();
             }
+            DrawKept();
+            gather = inner_->BatchesDraws();
         }
     }
 
-    // under queue_lock_; a present ends the batch, the title waits on it
-    void Take(std::vector<std::unique_ptr<Command>>& batch) {
+    // under queue_lock_; a present ends the batch, the title waits on it; with gather draws in a row run on past
+    // kRunBatch
+    void Take(std::vector<std::unique_ptr<Command>>& batch, bool gather) {
         reading_ = 0;
-        while (batch.size() < kRunBatch && !queue_.empty()) {
+        auto more = [&] {
+            if (queue_.empty()) return false;
+            if (batch.size() < kRunBatch) return true;
+            return gather && batch.size() < kBatchDraws && queue_.front()->op == Op::Draw;
+        };
+        while (more()) {
             std::unique_ptr<Command>& c = batch.emplace_back(std::move(queue_.front()));
             queue_.pop_front();
             if ((c->op == Op::Draw && c->draw.fenced) || c->op == Op::Job) reading_ = c->seq;
@@ -702,6 +775,15 @@ private:
     Banks recorded_banks_;  // as the title last recorded them
     Banks ran_banks_;       // as the render thread last ran them, for state_
     State state_;           // the command running
+    // draws in a row kept with their state for DrawBatch, each its own banks as kBankAt lays them out past regs
+    struct Kept {
+        State state;
+        alignas(64) uint8_t banks[kBankTotal - kRegBytes];
+        const DrawArgs* draw = nullptr;
+    };
+    std::vector<Kept> kept_ = std::vector<Kept>(kBatchDraws);
+    size_t kept_count_ = 0;
+    uint64_t kept_last_ = 0;  // seq of the last kept draw
     std::thread thread_;
     std::mutex queue_lock_;  // the rest below
     std::condition_variable ready_;

@@ -657,6 +657,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override;
     void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
+    bool BatchesDraws() const override { return !ext_ && !cap_ && !open_queries_; }
     void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
@@ -3113,7 +3114,7 @@ void D3D12Backend::RecordLane(Lane& lane, size_t first, size_t end, const DrawFi
 
 void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) {
     size_t lanes = std::min<size_t>(kLanes - 1, count / kLaneDraws);
-    if (lanes < 2 || ext_ || cap_ || open_queries_) {
+    if (lanes < 2 || !BatchesDraws()) {
         Backend::DrawBatch(count, get, finish);
         return;
     }

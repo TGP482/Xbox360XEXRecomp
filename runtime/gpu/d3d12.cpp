@@ -80,9 +80,12 @@ constexpr uint64_t kUploadSize = 96ull << 20;  // per frame, more chunks while a
 constexpr uint64_t kDrawUploads = 16ull << 20;  // a draw's indices, vertices and constants, at most
 constexpr uint64_t kTexelChunk = 32ull << 20;  // texture data per frame, more chunks while a burst lasts
 constexpr uint32_t kViewsPerFrame = 1u << 18;
-constexpr uint32_t kLanes = 4;  // the render thread's and three that record batches of draws (DrawBatch)
-constexpr uint32_t kLaneViews = kViewsPerFrame / kLanes;  // each lane's slice of a frame's descriptors
-constexpr uint64_t kLaneChunk = kUploadSize / 2;          // a batch lane's upload ring chunks
+constexpr uint32_t kLanes = 8;  // the render thread's and seven that record batches of draws (DrawBatch)
+// the render thread's lane takes half of a frame's descriptors, the batch lanes share the rest
+constexpr uint32_t kRenderLaneViews = kViewsPerFrame / 2;
+constexpr uint32_t kBatchLaneViews = (kViewsPerFrame - kRenderLaneViews) / (kLanes - 1);
+// a batch lane's upload ring chunks; above kDrawUploads, the room each draw makes, or every draw takes a new one
+constexpr uint64_t kLaneChunk = kDrawUploads * 2;
 constexpr size_t kLaneDraws = 128;  // fewest draws a lane takes; smaller batches stay on the render thread
 constexpr uint32_t kSamplerCount = kSamplerHeapSlots;
 constexpr uint32_t kSamplerHeaps = 8;  // a full heap is used again once the GPU is past its draws
@@ -950,6 +953,7 @@ private:
         UploadChunks rings[kFrames];
         uint32_t views[kFrames] = {};  // used of its slice of each frame's descriptors
         uint32_t view_base = 0;
+        uint32_t view_count = kRenderLaneViews;
         uint64_t chunk_size = kUploadSize;
         uint64_t unbinds = 0;  // unbinds_ as of its last batch
         Binds binds;
@@ -1395,11 +1399,11 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::HeldConstants(uint32_t root, const void*
 
 uint32_t D3D12Backend::AllocViews(uint32_t n) {
     uint32_t& used = L().views[frame_ % kFrames];
-    if (used + n > kLaneViews && OnRenderThread()) {
+    if (used + n > L().view_count && OnRenderThread()) {
         static bool logged = false;
         if (!std::exchange(logged, true)) LOGR("D3D12: descriptor ring full within a frame, waiting for the GPU");
         Submit(true);
-    } else if (used + n > kLaneViews) {
+    } else if (used + n > L().view_count) {
         // a lane starts its slice over; tables it made early in the frame may still be read
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) LOGR("D3D12: a draw batch ran out of descriptors");
@@ -2967,8 +2971,11 @@ std::vector<std::unique_ptr<D3D12Backend::Lane>> D3D12Backend::MakeLanes() {
     std::vector<std::unique_ptr<Lane>> lanes;
     for (uint32_t i = 0; i < kLanes; i++) {
         lanes.push_back(std::make_unique<Lane>());
-        lanes.back()->view_base = i * kLaneViews;
-        lanes.back()->chunk_size = i ? kLaneChunk : kUploadSize;
+        if (i) {
+            lanes.back()->view_base = kRenderLaneViews + (i - 1) * kBatchLaneViews;
+            lanes.back()->view_count = kBatchLaneViews;
+            lanes.back()->chunk_size = kLaneChunk;
+        }
     }
     return lanes;
 }

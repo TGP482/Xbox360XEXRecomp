@@ -551,7 +551,8 @@ void WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const s
     f.write(reinterpret_cast<const char*>(bgra.data()), std::streamsize(bgra.size()));
 }
 
-// runs a job over an index range on the workers, with the caller (Run) or in the background (Start, then Wait)
+// runs a job over an index range on the workers, with the caller (Run) or in the background (Start, then Wait).
+// Start wakes a worker per index, up to their count; Wait runs what none took yet and waits only for those awake
 class WorkPool {
 public:
     WorkPool() {
@@ -569,26 +570,30 @@ public:
 
     void Run(size_t count, const std::function<void(size_t)>& job) {
         Start(count, job);
-        Take();
         Wait();
     }
     // job lives until Wait returns
     void Start(size_t count, const std::function<void(size_t)>& job) {
         Wait();
         if (!count) return;
+        size_t wake = std::min(count, threads_.size());
         {
             std::lock_guard lock(lock_);
             job_ = &job;
             count_ = count;
             next_ = 0;
-            busy_ = threads_.size();
-            generation_++;
+            tickets_ = wake;
+            busy_ = wake;
         }
-        wake_.notify_all();
+        for (size_t i = 0; i < wake; i++) wake_.notify_one();
     }
     void Wait() {
+        if (job_) Take();
         std::unique_lock lock(lock_);
+        busy_ -= tickets_;
+        tickets_ = 0;
         done_.wait(lock, [&] { return busy_ == 0; });
+        job_ = nullptr;
     }
 
 private:
@@ -597,13 +602,12 @@ private:
     }
 
     void Work() {
-        uint64_t seen = 0;
         for (;;) {
             {
                 std::unique_lock lock(lock_);
-                wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
+                wake_.wait(lock, [&] { return stop_ || tickets_ > 0; });
                 if (stop_) return;
-                seen = generation_;
+                tickets_--;
             }
             Take();
             std::lock_guard lock(lock_);
@@ -618,8 +622,8 @@ private:
     const std::function<void(size_t)>* job_ = nullptr;
     size_t count_ = 0;
     std::atomic<size_t> next_ = 0;
+    size_t tickets_ = 0;  // wakes Start gave that no worker took yet
     size_t busy_ = 0;
-    uint64_t generation_ = 0;
     bool stop_ = false;
 };
 

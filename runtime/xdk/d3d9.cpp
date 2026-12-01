@@ -936,10 +936,8 @@ RunTiling TilingNow() {
     return {uint32_t(g_tiling.extent.x2), uint32_t(g_tiling.extent.y2), SelectedTiles()};
 }
 
-// a recorded command on the renderer
-// a recorded command's constant loads, banks, tiling and fences as it runs
-void Ready(Recorded& r, const RunTiling& tiling, uint64_t fences) {
-    ApplyLoads(r.loads, r.bank_bytes.data());
+// a recorded command's banks, tiling and fences as it runs; its constant loads apart, as a batch's lanes apply them
+void ReadyState(Recorded& r, const RunTiling& tiling, uint64_t fences) {
     if (r.banks) PointBanks(r);
     r.state.tiled_width = tiling.width;
     r.state.tiled_height = tiling.height;
@@ -947,6 +945,11 @@ void Ready(Recorded& r, const RunTiling& tiling, uint64_t fences) {
     if (r.op != RecordedOp::Draw) return;
     r.draw.streams = r.streams.empty() ? nullptr : r.streams.data();
     r.draw.fences = fences;
+}
+
+void Ready(Recorded& r, const RunTiling& tiling, uint64_t fences) {
+    ApplyLoads(r.loads, r.bank_bytes.data());
+    ReadyState(r, tiling, fences);
 }
 
 void RunRecorded(gpu::Backend* backend, Recorded& r, const RunTiling& tiling, uint64_t fences) {
@@ -1048,16 +1051,21 @@ void Replay(uint32_t dev, uint32_t buffer) {
                 RunRecorded(&renderer, (*list)[i++], tiling, fences);
                 continue;
             }
-            renderer.DrawBatch(end - i, [&, first = i](size_t k, const gpu::State*& s, const gpu::DrawArgs*& a) {
+            auto get = [&, first = i](size_t k, const gpu::State*& s, const gpu::DrawArgs*& a) {
                 constexpr size_t kReadAhead = 4;
                 Recorded& r = (*list)[first + k];
                 if (first + k + kReadAhead < end) {
                     PrefetchSlot((*list)[first + k + kReadAhead], r.state.kept_regs, kNoBlocks);
                 }
-                Ready(r, tiling, fences);
+                ReadyState(r, tiling, fences);
                 s = &r.state;
                 a = &r.draw;
-            });
+            };
+            auto finish = [&, first = i](size_t k) {
+                Recorded& r = (*list)[first + k];
+                ApplyLoads(r.loads, r.bank_bytes.data());
+            };
+            renderer.DrawBatch(end - i, get, finish);
             i = end;
         }
     });

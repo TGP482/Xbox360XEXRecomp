@@ -657,7 +657,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override;
     void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
-    void DrawBatch(size_t count, const DrawSource& get) override;
+    void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
     void Resolve(const State& s, const ResolveArgs& r) override;
@@ -1024,7 +1024,7 @@ private:
     void RecycleLanes();
     void Prepare(const State& s);
     void PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
-    void RecordLane(Lane& lane, size_t first, size_t end);
+    void RecordLane(Lane& lane, size_t first, size_t end, const DrawFinish& finish);
 
 
     ComPtr<ID3D12QueryHeap> query_heap_;
@@ -3097,21 +3097,24 @@ void D3D12Backend::ClearPrepared() {
 }
 
 // on a pool thread: draws first to end of batch_ into the lane's own list
-void D3D12Backend::RecordLane(Lane& lane, size_t first, size_t end) {
+void D3D12Backend::RecordLane(Lane& lane, size_t first, size_t end, const DrawFinish& finish) {
     t_lane_ = &lane;
     lane.cl->Reset(lane.allocs[frame_ % kFrames].Get(), nullptr);
     Rebind();
     if (lane.unbinds != unbinds_) Unbind();
     lane.unbinds = unbinds_;
-    for (size_t i = first; i < end; i++) Draw(*batch_[i].first, *batch_[i].second);
+    for (size_t i = first; i < end; i++) {
+        if (finish) finish(i);
+        Draw(*batch_[i].first, *batch_[i].second);
+    }
     lane.cl->Close();
     t_lane_ = nullptr;
 }
 
-void D3D12Backend::DrawBatch(size_t count, const DrawSource& get) {
+void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) {
     size_t lanes = std::min<size_t>(kLanes - 1, count / kLaneDraws);
     if (lanes < 2 || ext_ || cap_ || open_queries_) {
-        Backend::DrawBatch(count, get);
+        Backend::DrawBatch(count, get, finish);
         return;
     }
     batch_.resize(count);
@@ -3122,7 +3125,9 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get) {
         get(i, batch_[i].first, batch_[i].second);
         Prepare(*batch_[i].first);
     }
-    lane_pool_.Run(lanes, [&](size_t i) { RecordLane(*lanes_[i + 1], i * count / lanes, (i + 1) * count / lanes); });
+    lane_pool_.Run(lanes, [&](size_t i) {
+        RecordLane(*lanes_[i + 1], i * count / lanes, (i + 1) * count / lanes, finish);
+    });
     // the render thread's list so far runs first, then each lane's share in draw order
     ID3D12CommandList* lists[kLanes] = {};
     L().cl->Close();

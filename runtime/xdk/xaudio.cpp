@@ -104,6 +104,7 @@ constexpr uint32_t kMaxLoops = 0xFF;
 constexpr uint8_t kStatePlaying = 0x01;
 constexpr uint8_t kStateStarted = 0x40;
 constexpr uint32_t kStartDeferred = 0x1;  // Start waits for XAudioStartDeferredVoices
+constexpr uint32_t kSubmitLast = 0x1;     // Submit: no packets follow this one
 
 struct Voice;
 
@@ -763,6 +764,7 @@ void GetFormatMethod(PPCContext& ctx, uint8_t*) {
 // (source part, {buffer, bytes, loops, loop start, loop end, ...}, flags)
 void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
     uint32_t p = uint32_t(ctx.r[4]);
+    uint32_t flags = uint32_t(ctx.r[5]);
     ctx.r[3] = WithVoice(uint32_t(ctx.r[3]), [&](Voice& v) {
         Packet k;
         k.buffer = Virtual(R32(p + kPacketBuffer));
@@ -774,6 +776,7 @@ void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
         k.context = R32(p + kBufferPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);
+        v.ending = (flags & kSubmitLast) != 0;
         return kOk;
     });
 }
@@ -1031,12 +1034,12 @@ HLE_FUNC(XAudioVoice_SetVoiceOutputVolume) {
 #endif
 
 #ifdef SUB_XAudioVoice_GetVoiceState
-// (voice, u8 state out)
+// (voice, u8 state out): a started voice that ran dry still plays, as the console's waits for more packets
 HLE_FUNC(XAudioVoice_GetVoiceState) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
         uint8_t state = v.pending ? kStateStarted : 0;
-        if (v.started && !v.packets.empty()) state = kStatePlaying | kStateStarted;
+        if (v.started) state = kStatePlaying | kStateStarted;
         W8(out, state);
         return kOk;
     });
@@ -1089,10 +1092,10 @@ HLE_FUNC(XAudioSourceVoice_StartInner) { return Start(a[0], a[1]); }
 #endif
 
 #ifdef SUB_XAudioSourceVoice_Discontinuity
-// no more packets follow: the voice stops when the queued ones are played
+// no more packets follow: the voice stops when the queued ones are played; an empty queue leaves it as it is
 HLE_FUNC(XAudioSourceVoice_Discontinuity) {
     return WithVoice(a[0], [](Voice& v) {
-        v.ending = true;
+        if (!v.packets.empty()) v.ending = true;
         return kOk;
     });
 }
@@ -1102,6 +1105,7 @@ HLE_FUNC(XAudioSourceVoice_Discontinuity) {
 // (voice, packet, flags)
 HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
     uint32_t p = a[1];
+    uint32_t flags = a[2];
     return WithVoice(a[0], [&](Voice& v) {
         Packet k;
         k.buffer = Virtual(R32(p + kPacketBuffer));
@@ -1115,6 +1119,7 @@ HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
         if (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);
+        v.ending = (flags & kSubmitLast) != 0;
         return kOk;
     });
 }

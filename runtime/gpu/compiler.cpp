@@ -14,7 +14,6 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -320,14 +319,11 @@ bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target)
 
 bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
     if (FindHlsl(hlsl, profile, code, target)) return true;
-    auto start = std::chrono::steady_clock::now();  // diag
     bool made = false;
     if (target == ShaderTarget::Dxbc) made = CompileFxc(hlsl, profile, code);
     if (target == ShaderTarget::Dxil) made = Compile(hlsl, profile, code);
     if (target == ShaderTarget::Spirv) made = CompileSpirv(hlsl, profile, code);
     if (!made) return false;
-    auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();  // diag
-    LOGR("shader compile %ls: %.0f ms, %zu bytes", profile, took, code.size());  // diag
     Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
     return true;
 }

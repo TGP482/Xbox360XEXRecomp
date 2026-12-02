@@ -202,7 +202,9 @@ XAM_EXPORT(0x259, XamContentCreateEx) { return CreateContent(a, a[8]); }
 
 // (root name, overlapped)
 XAM_EXPORT(0x25A, XamContentClose) {
-    DeleteSymbolicLink(RootLink(ReadCString(a[0])));
+    std::string root = RootLink(ReadCString(a[0]));
+    if (std::string host = ResolvePath(root, 0); !host.empty()) CloseFilesIn(host);
+    DeleteSymbolicLink(root);
     return Complete(a[1], kErrorSuccess);
 }
 
@@ -210,7 +212,7 @@ XAM_EXPORT(0x25A, XamContentClose) {
 XAM_EXPORT(0x25B, XamContentDelete) {
     fs::path folder = PackageFolder(a[0], a[1], false);
     std::error_code ec;
-    if (folder.empty() || !fs::remove_all(folder, ec)) return Complete(a[2], kErrorPathNotFound);
+    if (folder.empty() || !fs::remove_all(folder, ec) || ec) return Complete(a[2], kErrorPathNotFound);
     fs::remove(LegacyName(folder), ec);
     return Complete(a[2], kErrorSuccess);
 }

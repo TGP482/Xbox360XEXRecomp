@@ -33,6 +33,7 @@ This tool was originally created for porting [Far Cry Instincts: Predator](https
 4. Fill in `app::kGame` in `src/common/game_info.cpp`: title, window name, log and settings file names, splash, the xex to exe table, game options, the hooks for loading, the window, drawing and the pads, and the compiler window's colours.
 5. Game hooks go in `src/game`. Define `PPC_FUNC(sub_XXXXXXXX)` to replace a recompiled function, and call `__imp__sub_XXXXXXXX` to reach the original. `xex_symbols --image assets\default.xex --out image.bin` then `python sdk/tools/symbols/xex2pe.py config/game.toml image.bin game.exe` writes a flat PE with the recompiled functions as exports for Ghidra.
 6. Run `build.bat`. One game repo can build several images, one config and `add_xex_image` each; `--name` sets the config's `generated/<name>`, which is the folder argument of `add_xex_image`.
+7. Another release of the same game (a demo, another region) runs on the same executable. List its config in the main one's `[xex] releases`, give it `release_of = "game.toml"` and the same `library`, and write its own addresses under the main config's names; a name it lacks reads 0. Add `{xex, sha1, config}` to `app::kGame.releases`. The first start finds that XEX in `assets` and builds the DLL from its config, the layout of its own XDK build read at run time.
 
 A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles whose configs are complete: `xex_symbols --sign config/a.toml [config/b.toml] --out sdk/xdk/<build>/signatures.toml`. Signatures are lengths and hashes of the functions with addresses masked, never library code.
 
@@ -51,6 +52,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### CPU and Kernel
 - **XEX Loading** - Reads retail XEX2 files, decrypted and decompressed by the tool's own code, with imports by ordinal and TLS.
+- **Other Releases** - Runs another release of the game, such as a demo, on the same executable, its code built from its own XEX and config with its own XDK layout and named after the main release's functions.
 - **Title Updates** - Applies a title update's delta patch to the XEX as the console's loader does, from its package in the `assets` folder, and mounts its files as `update:`. The game code is rebuilt patched by the update, the config's addresses moved by matching the base and updated code, and rebuilt without it when it is removed, so the game plays with or without it.
 - **Downloadable Content** - Installs DLC packages from the `assets` folder on the hard disk when the game starts, as the console downloads them, where every profile lists them.
 - **Kernel and XAM** - Implements threads, waits, objects, files, memory, crypto, content and the signed in profile, with game files read from host folders or a disc image.

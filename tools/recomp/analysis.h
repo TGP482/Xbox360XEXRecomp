@@ -54,6 +54,7 @@ struct Config {
     // layout is read from the DLL by key, every key of the SDK's layouts in this order
     std::vector<std::string> releases;
     std::vector<std::string> layout_keys;
+    std::string release_of;  // a release's base config, whose names it takes
     std::vector<std::pair<uint32_t, uint32_t>> data_ranges;  // data inside code sections, end exclusive
     bool gap_fill = true;
     bool pointer_seeds = true;

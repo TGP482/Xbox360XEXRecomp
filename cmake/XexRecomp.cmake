@@ -128,11 +128,14 @@ function(add_xex_image target xex config partitions game_dir)
         OUTPUT ${GEN}/codegen.stamp
         BYPRODUCTS ${GEN_SOURCES} ${GEN}/host_bodies.cpp ${GEN}/ppc_recomp_shared.h ${GEN}/image_symbols.h
                    ${GEN}/hook_exports.h ${GEN}/exports.def ${GEN}/imports.def ${GEN}/code.lib ${GEN}/overrides.txt
+                   ${GEN}/stubs.txt
         COMMAND xex_recomp config/${config} --xdk ${XEX_SDK_DIR}/xdk ${update_arg}
         # the executable's own recompile has no src to find overrides in
         COMMAND ${CMAKE_COMMAND} -E make_directory ${XEX_COMPILER_DIR}/config
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/overrides.txt
                 ${XEX_COMPILER_DIR}/config/${config_name}.overrides
+        # and the base functions a release's build names its own after
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/stubs.txt ${XEX_COMPILER_DIR}/config/${config_name}.stubs
         COMMAND ${XEX_LLVM_BIN}/lld-link.exe /lib /machine:x64 /def:${GEN}/imports.def /out:${GEN}/code.lib
         COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/codegen.stamp
         DEPENDS xex_recomp ${configs} ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${update_file}

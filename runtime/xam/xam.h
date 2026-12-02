@@ -21,6 +21,7 @@ enum : uint32_t {
     kErrorNotFound = 1168,
     kErrorNoSuchUser = 1317,
     kErrorFunctionFailed = 1627,
+    kErrorEmpty = 4306,
 };
 
 // XNotify ids of the system area

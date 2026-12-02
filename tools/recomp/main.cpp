@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <tuple>
 
 #include "analysis.h"
 #include "codegen.h"
@@ -57,6 +58,7 @@ static bool LoadXex(const toml::table& t, Config& cfg) {
     if (auto a = x["code_sections"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.code_sections.push_back(*s);
+    if (auto v = x["release_of"].value<std::string>()) cfg.release_of = *v;
     if (auto a = x["releases"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.releases.push_back(*s);
@@ -186,6 +188,7 @@ static bool LoadOverrides(const toml::table& t, Config& cfg) {
 //   [[switch]] at, targets  the targets of a bctr, replacing table detection
 //   [xex] xdk = build  includes <--xdk folder>/<build>/layout.toml
 //   [xex] releases = ["<config>", ...]  other releases the executable runs; XDK_ values come from the DLL
+//   [xex] release_of = "<config>"  this config is a release of that one: its names, at this image's addresses
 //   [[update]] sha1, [update.addresses], [update.data]  a title update package the image may be built patched with
 //     (--update); [update.data] replaces [data] values the update changed, which addresses cannot show
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
@@ -363,8 +366,87 @@ static bool BuildUpdated(const Analysis& base, const Update& update, const std::
     Analysis an(updated, cfg);
     an.Run();
     if (!CheckOverrides(an)) return false;
-    Canonical canon{&base, update.sha1, {}};
+    Canonical canon{&base.cfg, {}, update.sha1, {}};
+    for (auto& [va, f] : base.functions) canon.stubs.push_back(va);
     if (!NameFunctions(base, an, map, canon.names)) return false;
+    return CodeGen(an, out_dir, &canon).Run();
+}
+
+// A release takes the base config's names: each function named in both is called by its base address, every base
+// name has a slot, 0 where the release has none. The executable binds to it by those names only.
+static bool MatchNames(const Config& base, Config& cfg, std::unordered_map<uint32_t, uint32_t>& names) {
+    bool ok = true;
+    for (auto [mine, theirs, what] : {std::tuple{&cfg.symbols, &base.symbols, "[symbols]"},
+                                      std::tuple{&cfg.data, &base.data, "[data]"}}) {
+        for (auto& [name, va] : *mine)
+            if (!theirs->count(name)) {
+                std::fprintf(stderr, "%s %s: not in the base config\n", what, name.c_str());
+                ok = false;
+            }
+        for (auto& [name, va] : *theirs)
+            if (mine->emplace(name, 0).second) std::fprintf(stderr, "%s %s: not in this release\n", what, name.c_str());
+    }
+    if (!ok) return false;
+    for (auto& [name, va] : cfg.symbols) {
+        uint32_t to = base.symbols.at(name);
+        if (!va || !to) continue;
+        auto [at, fresh] = names.emplace(va, to);
+        if (!fresh && at->second != to) {
+            std::fprintf(stderr, "[symbols] %s: %08X already has another base function's name\n", name.c_str(), va);
+            ok = false;
+        }
+    }
+    std::set<std::string> calls;
+    for (auto& [at, h] : base.hooks) calls.insert(h.call);
+    for (auto& [at, h] : cfg.hooks)
+        if (!calls.count(h.call)) {
+            std::fprintf(stderr, "[[hook]] %s: the executable has no such hook, the base config names none\n",
+                         h.call.c_str());
+            ok = false;
+        }
+    std::set<uint32_t> named;
+    for (auto& [name, va] : base.symbols) named.insert(va);
+    for (uint32_t va : base.overridden)
+        if (!named.count(va)) {
+            std::fprintf(stderr, "host override sub_%08X: a release needs it named in [symbols]\n", va);
+            ok = false;
+        }
+    return ok;
+}
+
+// [xex] release_of: another release of the game, built as the executable made from the base config sees it. The base
+// image's functions come from the list its build left beside the config.
+static bool BuildRelease(Config& cfg, const fs::path& cfg_path, const fs::path& xdk_dir, const fs::path& src,
+                         const xex::Image& img, const fs::path& out_dir) {
+    Config base;
+    fs::path base_path = cfg_path.parent_path() / cfg.release_of;
+    if (!LoadConfig(base_path, base, xdk_dir)) return false;
+    for (auto& [name, va] : base.symbols)
+        if (va) base.overridden.insert(va);
+    fs::path beside = base_path.parent_path() / base_path.stem();
+    FindOverrides(src, beside.string() + ".overrides", base);
+    Canonical canon{&base, {}, "", {}};
+    std::ifstream stubs(beside.string() + ".stubs");
+    for (uint32_t va; stubs >> std::hex >> va;) canon.stubs.push_back(va);
+    if (canon.stubs.empty()) {
+        std::fprintf(stderr, "%s.stubs: missing, the base image's build writes it\n", beside.string().c_str());
+        return false;
+    }
+    // the sources' PPC_FUNC(sub_X) that name no base function, such as one in a comment
+    std::set<uint32_t> functions(canon.stubs.begin(), canon.stubs.end());
+    std::erase_if(base.overridden, [&](uint32_t va) { return !functions.count(va); });
+    if (!MatchNames(base, cfg, canon.names)) return false;
+    if (xdk_dir.empty()) {
+        std::fprintf(stderr, "%s: [xex] release_of needs --xdk <the SDK's xdk folder>\n", cfg_path.string().c_str());
+        return false;
+    }
+    base.layout_keys = cfg.layout_keys = LayoutKeys(xdk_dir, base);
+    for (auto& [name, va] : cfg.symbols)
+        if (va) cfg.overridden.insert(va);
+    Analysis an(img, cfg);
+    an.Run();
+    if (!CheckOverrides(an)) return false;
+    fs::create_directories(out_dir);
     return CodeGen(an, out_dir, &canon).Run();
 }
 
@@ -411,10 +493,11 @@ int main(int argc, char** argv) {
                      args[0].c_str(), cfg.title, cfg.entry);
         return 1;
     }
+    fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
+    if (!cfg.release_of.empty()) return BuildRelease(cfg, cfg_path, xdk_dir, root / "src", img, out_dir) ? 0 : 1;
     for (auto& [name, va] : cfg.symbols)
         if (va) cfg.overridden.insert(va);
     FindOverrides(root / "src", cfg_path.parent_path() / (cfg_path.stem().string() + ".overrides"), cfg);
-    fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return 1;

@@ -135,6 +135,13 @@ bool FindGame(GameFiles& game) {
         return true;
     }
 
+    for (const Release& release : kGame.releases) {
+        if (assets.empty() || !ReadHostFile(assets / release.xex, xex) || Sha1(xex) != release.sha1) continue;
+        LOGR("Game: %s in %s, the release %s builds", release.xex, assets.string().c_str(), release.config);
+        game = {assets, std::move(xex), {}, release.config};
+        return true;
+    }
+
     if (other_name.empty()) {
         MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);
         return false;

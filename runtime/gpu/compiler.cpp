@@ -340,8 +340,8 @@ void Post(std::function<void()> job, bool first) {
         else p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;
-            // the title's threads, the render thread and audio keep theirs
-            int n = std::clamp(int(std::thread::hardware_concurrency()) - 3, 1, 4);
+            // a core in two, past the title's busiest threads; more made the game stutter at full CPU
+            int n = std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6);
             for (int i = 0; i < n; i++) std::thread(Run).detach();
             LOGR("shader build threads: %d", n);
         }

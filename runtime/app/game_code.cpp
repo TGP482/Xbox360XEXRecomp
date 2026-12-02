@@ -28,7 +28,7 @@
 #include "image_symbols.h"
 #include "kernel/disc.h"
 
-extern const char kImageSha1[];  // the xex recompiled into this executable, written by CMake
+extern const char kImageSha1[];  // the xex recompiled into this executable, written by xex_recomp
 
 namespace app {
 

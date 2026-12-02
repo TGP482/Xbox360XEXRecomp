@@ -510,6 +510,10 @@ int main(int argc, char** argv) {
     fs::create_directories(out_dir);
     std::ofstream list(out_dir / "overrides.txt");
     for (uint32_t va : cfg.overridden) list << std::hex << va << "\n";
+    // the executable checks the game it finds is this image
+    std::vector<uint8_t> xex_bytes;
+    if (!ReadFile(xex_path, xex_bytes)) return 1;
+    std::ofstream(out_dir / "image_sha1.cpp") << "extern const char kImageSha1[] = \"" << Sha1(xex_bytes) << "\";\n";
     std::vector<uint8_t> package;
     if (!update_path.empty() && !ReadFile(update_path, package)) return 1;
     const Update* update = package.empty() ? nullptr : FindUpdate(package, cfg);

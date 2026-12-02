@@ -128,7 +128,7 @@ function(add_xex_image target xex config partitions game_dir)
         OUTPUT ${GEN}/codegen.stamp
         BYPRODUCTS ${GEN_SOURCES} ${GEN}/host_bodies.cpp ${GEN}/ppc_recomp_shared.h ${GEN}/image_symbols.h
                    ${GEN}/hook_exports.h ${GEN}/exports.def ${GEN}/imports.def ${GEN}/code.lib ${GEN}/overrides.txt
-                   ${GEN}/stubs.txt
+                   ${GEN}/stubs.txt ${GEN}/image_sha1.cpp
         COMMAND xex_recomp config/${config} --xdk ${XEX_SDK_DIR}/xdk ${update_arg}
         # the executable's own recompile has no src to find overrides in
         COMMAND ${CMAKE_COMMAND} -E make_directory ${XEX_COMPILER_DIR}/config
@@ -144,16 +144,10 @@ function(add_xex_image target xex config partitions game_dir)
         VERBATIM)
     add_custom_target(recompile_${target} DEPENDS ${GEN}/codegen.stamp)
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
-    # the xex's SHA-1: the executable checks the game it finds is the release it was made from
-    set(xex_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex})
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${xex_file})
-    file(SHA1 ${xex_file} xex_sha1)
-    set(XEX_HASH ${CMAKE_CURRENT_BINARY_DIR}/${target}_xex.cpp)
-    file(CONFIGURE OUTPUT ${XEX_HASH} CONTENT "extern const char kImageSha1[] = \"${xex_sha1}\";\n")
-    # the recompiled bodies the executable calls, through the DLL's PPCBodies
-    set_source_files_properties(${GEN}/host_bodies.cpp PROPERTIES GENERATED TRUE)
+    # the recompiled bodies the executable calls, through the DLL's PPCBodies, and the SHA-1 of the xex they came from
+    set_source_files_properties(${GEN}/host_bodies.cpp ${GEN}/image_sha1.cpp PROPERTIES GENERATED TRUE)
     add_executable(${target} WIN32 ${XEX_RUNTIME_SOURCES} ${XEX_HOST_SOURCES} ${GAME_SOURCES} ${XEX_IMGUI_SOURCES}
-        ${XEX_HASH} ${GEN}/host_bodies.cpp)
+        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp)
     add_dependencies(${target} recompile_${target} compiler_files)
     # the import library of what the executable exports to its DLL goes to the compiler folder
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON ARCHIVE_OUTPUT_DIRECTORY ${XEX_COMPILER_DIR})

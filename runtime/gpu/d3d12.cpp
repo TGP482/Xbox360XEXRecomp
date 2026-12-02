@@ -86,7 +86,7 @@ constexpr uint32_t kRenderLaneViews = kViewsPerFrame / 2;
 constexpr uint32_t kBatchLaneViews = (kViewsPerFrame - kRenderLaneViews) / (kLanes - 1);
 // a batch lane's upload ring chunks; above kDrawUploads, the room each draw makes, or every draw takes a new one
 constexpr uint64_t kLaneChunk = kDrawUploads * 2;
-constexpr size_t kLaneDraws = 128;  // fewest draws a lane takes; smaller batches stay on the render thread
+constexpr size_t kLaneDraws = 64;  // fewest draws a lane takes; smaller batches stay on the render thread
 constexpr uint32_t kSamplerCount = kSamplerHeapSlots;
 constexpr uint32_t kSamplerHeaps = 8;  // a full heap is used again once the GPU is past its draws
 constexpr uint32_t kRtvCount = 1024;
@@ -950,6 +950,9 @@ private:
         D3D12_RESOURCE_STATES* state = nullptr;
     };
     PreparedSlot prepared_[2][kPsTextures];
+    // the target registers the last prepared draw readied its targets for, all of them false at a batch's start
+    std::array<uint32_t, 11> prepared_targets_{};
+    bool targets_prepared_ = false;
     // every texture slot a batch prepared, so a draw sharing an earlier draw's texture skips finding it again
     struct PreparedKey {
         uint32_t fetch[6] = {};
@@ -3100,9 +3103,23 @@ void D3D12Backend::RecycleLanes() {
 void D3D12Backend::Prepare(const State& s) {
     if (!s.vs || !s.consts || !s.fetch) return;
     static const ShaderInfo kNoPixelShader;
-    PipelineKey k;
-    Bound b;
-    BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, b);
+    // surface, colour and depth infos, then what else picks and sizes the targets
+    constexpr uint32_t kTargetInfos = 6;
+    std::array<uint32_t, 11> regs;
+    for (uint32_t i = 0; i < kTargetInfos; i++) regs[i] = s.Reg(kRbSurfaceInfo + i);
+    regs[6] = s.Reg(kPaScWindowScissorBr);
+    regs[7] = s.Reg(kRbColorMask);
+    regs[8] = s.Reg(kRbDepthControl);
+    regs[9] = s.ps ? s.ps->info.exports : 0;
+    regs[10] = std::bit_cast<uint32_t>(scale_);
+    // the draw before readied the same targets
+    if (!targets_prepared_ || regs != prepared_targets_) {
+        PipelineKey k;
+        Bound b;
+        BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, b);
+        prepared_targets_ = regs;
+        targets_prepared_ = true;
+    }
     PrepareTextures(s, s.vs->info, ShaderStage::Vertex, kVsTextures);
     if (s.ps) PrepareTextures(s, s.ps->info, ShaderStage::Pixel, kPsTextures);
 }
@@ -3204,6 +3221,7 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
     batch_.resize(count);
     // textures and resolves may have changed since the last batch
     for (auto& stage : prepared_) std::fill(std::begin(stage), std::end(stage), PreparedSlot{});
+    targets_prepared_ = false;
     ClearPrepared();
     for (size_t i = 0; i < count; i++) {
         get(i, batch_[i].first, batch_[i].second);

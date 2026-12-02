@@ -125,12 +125,13 @@ struct Option {  // a setting in the settings file, flag or value
     bool* flag;
     uint32_t* value;
 };
-// another release of the game the executable runs: its xex in assets, that xex's SHA-1, and the config it builds
-// from, one with [xex] release_of
+// another release of the game the executable runs: its xex in assets, that xex's SHA-1, the config it builds
+// from (one with [xex] release_of), and its name when the player picks between it and the game
 struct Release {
     const char* xex;
     const char* sha1;
     const char* config;
+    const wchar_t* name;
 };
 struct GameInfo {
     const wchar_t* title;        // window and splash

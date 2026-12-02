@@ -114,10 +114,40 @@ bool FindGame(GameFiles& game) {
         return false;
     };
 
-    std::vector<uint8_t> xex;
-    if (!assets.empty() && ReadHostFile(assets / IMAGE_XEX, xex) && consider(assets, std::move(xex), nullptr)) {
-        AddUpdate(assets, game);
+    // a release in assets or a folder down, as a demo disc's game sits
+    const Release* release = nullptr;
+    fs::path release_dir;
+    std::vector<uint8_t> release_xex;
+    std::vector<fs::path> dirs;
+    if (!assets.empty()) {
+        dirs.push_back(assets);
+        for (auto& e : fs::directory_iterator(assets, ec))
+            if (e.is_directory(ec)) dirs.push_back(e.path());
+    }
+    for (const Release& r : kGame.releases)
+        for (const fs::path& dir : dirs)
+            if (!release && ReadHostFile(dir / r.xex, release_xex) && Sha1(release_xex) == r.sha1) {
+                release = &r;
+                release_dir = dir;
+            }
+    auto start_release = [&] {
+        LOGR("Game: %s in %s, the release %s builds", release->xex, release_dir.string().c_str(), release->config);
+        game = {release_dir, std::move(release_xex), {}, release->config};
         return true;
+    };
+
+    std::vector<uint8_t> xex;
+    if (!assets.empty() && ReadHostFile(assets / IMAGE_XEX, xex)) {
+        // both in assets: the player picks
+        if (release && Sha1(xex) == kImageSha1) {
+            int pick = Choose(L"Which game do you want to start?", {kGame.short_title, release->name});
+            if (pick < 0) return false;
+            if (pick == 1) return start_release();
+        }
+        if (consider(assets, std::move(xex), nullptr)) {
+            AddUpdate(assets, game);
+            return true;
+        }
     }
     for (const fs::path& iso : isos) {
         auto disc = std::make_unique<kernel::Disc>();
@@ -135,20 +165,7 @@ bool FindGame(GameFiles& game) {
         return true;
     }
 
-    // a release may sit a folder down, as a demo disc's game does
-    std::vector<fs::path> dirs;
-    if (!assets.empty()) {
-        dirs.push_back(assets);
-        for (auto& e : fs::directory_iterator(assets, ec))
-            if (e.is_directory(ec)) dirs.push_back(e.path());
-    }
-    for (const Release& release : kGame.releases)
-        for (const fs::path& dir : dirs) {
-            if (!ReadHostFile(dir / release.xex, xex) || Sha1(xex) != release.sha1) continue;
-            LOGR("Game: %s in %s, the release %s builds", release.xex, dir.string().c_str(), release.config);
-            game = {dir, std::move(xex), {}, release.config};
-            return true;
-        }
+    if (release) return start_release();
 
     if (other_name.empty()) {
         MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);

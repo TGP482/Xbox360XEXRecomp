@@ -336,7 +336,11 @@ struct UploadChunk {
     uint8_t* map = nullptr;
     uint64_t size = 0;
     uint64_t used = 0;
+    uint32_t idle = 0;  // the ring's turns since a frame last reached it
 };
+
+// a chunk the ring stopped reaching stays this many turns: making one again zeroes it and maps it, milliseconds
+constexpr uint32_t kChunkIdleTurns = 600;
 
 struct UploadChunks {
     std::vector<UploadChunk> list;
@@ -394,8 +398,12 @@ Alloc Take(UploadChunks& chunks, uint64_t offset, uint64_t size) {
 // once the frame's GPU work is done; chunks it did not reach last time go
 void Recycle(UploadChunks& chunks) {
     if (chunks.list.empty()) return;
-    chunks.list.resize(chunks.at + 1);
-    for (UploadChunk& c : chunks.list) c.used = 0;
+    for (size_t i = 0; i < chunks.list.size(); i++) {
+        UploadChunk& c = chunks.list[i];
+        c.idle = i <= chunks.at ? 0 : c.idle + 1;
+        c.used = 0;
+    }
+    while (chunks.list.size() > chunks.at + 1 && chunks.list.back().idle > kChunkIdleTurns) chunks.list.pop_back();
     chunks.at = 0;
 }
 

@@ -332,11 +332,12 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
     return true;
 }
 
-void Post(std::function<void()> job) {
+void Post(std::function<void()> job, bool first) {
     Pool& p = P();
     {
         std::lock_guard lock(p.lock);
-        p.jobs.push_back(std::move(job));
+        if (first) p.jobs.push_front(std::move(job));
+        else p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;
             // the title's threads, the render thread and audio keep theirs

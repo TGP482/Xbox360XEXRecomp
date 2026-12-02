@@ -14,6 +14,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -167,11 +168,12 @@ bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<u
     return true;
 }
 
-// FXC at shader model 5; IEEE strict as DXC's -Gis
+// FXC at shader model 5 and its default optimization, as level 3 takes far longer on the translated shaders; IEEE
+// strict as DXC's -Gis
 bool CompileFxc(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxbc) {
     char target[16] = {};
     for (size_t i = 0; i + 1 < std::size(target) && profile[i]; i++) target[i] = char(profile[i]);
-    UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
+    UINT flags = D3DCOMPILE_IEEE_STRICTNESS;
     ComPtr<ID3DBlob> obj;
     ComPtr<ID3DBlob> err;
     HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr, "main", target, flags, 0, &obj, &err);
@@ -318,11 +320,14 @@ bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target)
 
 bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
     if (FindHlsl(hlsl, profile, code, target)) return true;
+    auto start = std::chrono::steady_clock::now();  // diag
     bool made = false;
     if (target == ShaderTarget::Dxbc) made = CompileFxc(hlsl, profile, code);
     if (target == ShaderTarget::Dxil) made = Compile(hlsl, profile, code);
     if (target == ShaderTarget::Spirv) made = CompileSpirv(hlsl, profile, code);
     if (!made) return false;
+    auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();  // diag
+    LOGR("shader compile %ls: %.0f ms, %zu bytes", profile, took, code.size());  // diag
     Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
     return true;
 }
@@ -334,8 +339,8 @@ void Post(std::function<void()> job) {
         p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;
-            // the title's threads, the render thread and audio keep theirs
-            int n = std::clamp(int(std::thread::hardware_concurrency()) - 3, 1, 4);
+            // below normal priority, so every core the game leaves idle takes a build
+            int n = std::max(int(std::thread::hardware_concurrency()) - 2, 1);
             for (int i = 0; i < n; i++) std::thread(Run).detach();
             LOGR("shader build threads: %d", n);
         }

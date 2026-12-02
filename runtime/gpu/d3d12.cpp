@@ -855,6 +855,7 @@ private:
     uint64_t frame_ = 0;
     uint64_t presents_ = 0;
     bool tearing_ = false;
+    bool coarse_shading_ = false;  // variable rate shading tier 1
     uint32_t swap_w_ = 0, swap_h_ = 0;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
@@ -938,6 +939,7 @@ private:
         uint32_t stencil_ref = 0;
         ID3D12PipelineState* pso = nullptr;
         D3D12_PRIMITIVE_TOPOLOGY topology{};
+        bool coarse = false;  // shading per 2x2 pixels
         UINT64 roots[kRootCount] = {};  // constant buffers, view and sampler tables
         // the textures a stage's last draw bound, vertex then pixel
         struct Stage {
@@ -969,6 +971,7 @@ private:
     // lanes_[0] is the render thread's; the others record a batch's draws side by side (DrawBatch)
     struct Lane {
         ComPtr<ID3D12GraphicsCommandList> cl;
+        ComPtr<ID3D12GraphicsCommandList5> shading;  // cl's shading rate, null when the GPU has none
         ComPtr<ID3D12CommandAllocator> allocs[kFrames];  // lanes_[0] records with Frame::alloc
         UploadChunks rings[kFrames];
         uint32_t views[kFrames] = {};  // used of its slice of each frame's descriptors
@@ -1098,6 +1101,10 @@ bool D3D12Backend::CreateDevice() {
     BOOL tear = FALSE;
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
     tearing_ = tear;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6{};
+    dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof(o6));
+    coarse_shading_ = o6.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_1;
+    LOGR("D3D12: coarse shading %s", coarse_shading_ ? "available" : "unavailable");
     return true;
 }
 
@@ -1233,6 +1240,7 @@ void D3D12Backend::CreateFrames() {
     latency_fence_ = std::make_shared<FenceWaiter>(fence_);
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&L().cl));
+    if (coarse_shading_) L().cl.As(&L().shading);
     for (size_t l = 1; l < lanes_.size(); l++) {
         Lane& lane = *lanes_[l];
         for (auto& alloc : lane.allocs) {
@@ -1240,6 +1248,7 @@ void D3D12Backend::CreateFrames() {
         }
         ID3D12CommandAllocator* first = lane.allocs[0].Get();
         dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, first, nullptr, IID_PPV_ARGS(&lane.cl));
+        if (coarse_shading_) lane.cl.As(&lane.shading);
         lane.cl->Close();
     }
 
@@ -1737,6 +1746,17 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
         BuildVariant(*v, hlsl, profile);
     }
     return v.get();
+}
+
+// a blended draw tested against depth it leaves alone (smoke, fire, glass) at a scale of 2 or more shades per 2x2
+// host pixels, still finer than the console's own; blending, depth and coverage stay per pixel
+bool CoarseDraw(const PipelineKey& k, float scale) {
+    constexpr uint32_t kZEnable = 1u << 1;
+    constexpr uint32_t kZWrite = 1u << 2;
+    bool blended = (k.blend[0] & 0x1FFF1FFF) != 0x00010001;
+    bool tested = k.depth_control & kZEnable;
+    bool writes = k.depth_control & kZWrite;
+    return scale >= 2 && k.ds_format && blended && tested && !writes;
 }
 
 void FillBlend(const PipelineKey& k, D3D12_BLEND_DESC& d) {
@@ -3210,6 +3230,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
 
     DrawConstants c{};
     FillDrawConstants(s, bound, c);
+    // the input shift steps by the shading's own pixels, two host pixels across when coarse
+    if (L().shading && CoarseDraw(k, bound.scale)) c.input_shift /= 2;
     c.base_vertex = a.base_vertex;
     std::copy(std::begin(L().draw_samplers[0]), std::end(L().draw_samplers[0]), c.vs_samplers);
     std::copy(std::begin(L().draw_samplers[1]), std::end(L().draw_samplers[1]), c.ps_samplers);
@@ -3228,6 +3250,11 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(L().binds.stencil_ref, stencil_ref)) L().cl->OMSetStencilRef(stencil_ref);
     if (Latch(L().binds.pso, pso)) L().cl->SetPipelineState(pso);
     if (Latch(L().binds.topology, topo)) L().cl->IASetPrimitiveTopology(topo);
+    if (L().shading) {
+        bool coarse = CoarseDraw(k, bound.scale);
+        D3D12_SHADING_RATE rate = coarse ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1;
+        if (Latch(L().binds.coarse, coarse)) L().shading->RSSetShadingRate(rate, nullptr);
+    }
     L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
     L().binds.valid = true;
     if (cap_) {

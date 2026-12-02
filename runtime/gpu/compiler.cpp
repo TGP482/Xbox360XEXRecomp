@@ -339,8 +339,8 @@ void Post(std::function<void()> job) {
         p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;
-            // below normal priority, so every core the game leaves idle takes a build
-            int n = std::max(int(std::thread::hardware_concurrency()) - 2, 1);
+            // the title's threads, the render thread and audio keep theirs
+            int n = std::clamp(int(std::thread::hardware_concurrency()) - 3, 1, 4);
             for (int i = 0; i < n; i++) std::thread(Run).detach();
             LOGR("shader build threads: %d", n);
         }

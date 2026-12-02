@@ -428,7 +428,46 @@ struct KeptVertices {
     uint64_t end = 0;
     uint64_t epoch = 0;
     uint64_t offset = 0;  // in the upload ring
+    // a stream read at computed indices is copied to the end of its buffer, so draws starting further in share it
+    const uint8_t* tail = nullptr;
+    // a big one stays kept past passing fences while its watched pages go unwritten
+    const ID3D12Resource* chunk = nullptr;
+    uint64_t frame = 0;
+    bool watched = false;
+    uint32_t pa = 0;
+    uint32_t bytes = 0;
+    uint64_t write_sum = 0;
+    uint64_t writes_seen = 0;
+    uint32_t rewrites = 0;  // times in a row the title wrote it between draws: past kRewritesWatched no longer watched
 };
+
+constexpr uint64_t kWatchedStream = 256 << 10;
+constexpr uint32_t kRewritesWatched = 4;
+
+// nothing wrote the kept stream's pages since its copy
+bool Unwritten(KeptVertices& k) {
+    if (!k.watched) return false;
+    uint64_t writes = mem::Writes();
+    if (writes == k.writes_seen) return true;
+    if (mem::WriteSum(k.pa, k.bytes) != k.write_sum) {
+        k.watched = false;
+        k.rewrites++;
+        return false;
+    }
+    k.writes_seen = writes;
+    return true;
+}
+
+// counts before protection, the copy after: a write landing between them is in the copy
+void WatchKept(KeptVertices& k, const uint8_t* bytes, uint64_t size) {
+    uint32_t va = uint32_t(bytes - mem::Base());
+    if (!mem::InPhysical(va)) return;
+    k.pa = va & (mem::kPhysicalSize - 1);
+    k.bytes = uint32_t(size);
+    k.writes_seen = mem::Writes();
+    k.write_sum = mem::WriteSum(k.pa, k.bytes);
+    k.watched = mem::Watch(k.pa, k.bytes);
+}
 
 struct KeptIndices {
     const uint8_t* data = nullptr;
@@ -2853,26 +2892,42 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::UploadStreams(const DrawArgs& a, const S
         auto key = std::make_pair(sf.data, stride);
         auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
         if (it == copied.end()) {
-            // a shader computing its fetch indices may read any vertex of a stream
-            int64_t low = vs.fetch_anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
-            int64_t high = vs.fetch_anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
+            // a fetch at an index the shader computed may read any vertex of its stream; the rest read the draw's
+            bool anywhere = false;
+            for (size_t j = 0; j < vs.fetches.size(); j++) {
+                anywhere = anywhere || (vs.fetches[j].anywhere && a.streams[j].data == sf.data);
+            }
+            int64_t low = anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
+            int64_t high = anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
             uint64_t first = std::max<uint64_t>(uint64_t(low) * stride, sf.first);
             uint64_t end = std::min<uint64_t>(uint64_t(high) * stride, sf.size);
             uint64_t bytes = end > first ? end - first : 0;
-            KeptVertices& kept = L().kept_vertices[KeptSlot(sf.data, first, end)];
-            bool same = kept.epoch == L().upload_epoch && kept.data == sf.data && kept.first == first &&
-                        kept.end == end;
-            if (a.fenced && same) {
-                copied.emplace_back(key, uint32_t(kept.offset - first));
+            const uint8_t* from = sf.data + (first - sf.first);
+            const uint8_t* tail = sf.data + (std::max(end, first) - sf.first);
+            KeptVertices& kept = anywhere ? L().kept_vertices[KeptSlot(tail, 0, 0)]
+                                          : L().kept_vertices[KeptSlot(sf.data, first, end)];
+            bool range = anywhere ? kept.tail == tail && kept.data <= from
+                                  : !kept.tail && kept.data == sf.data && kept.first == first && kept.end == end;
+            bool same = range && kept.epoch == L().upload_epoch;
+            bool held = range && kept.chunk == L().vertex_chunk && kept.frame == frame_ && Unwritten(kept);
+            if (a.fenced && (same || held)) {
+                if (held) kept.rewrites = 0;
+                // ring offset of this draw's first byte, less first
+                uint64_t at = kept.offset + uint64_t(from - (anywhere ? kept.data : from));
+                copied.emplace_back(key, uint32_t(at - first));
             } else {
                 Alloc v = Upload(std::max<uint64_t>(bytes, 16), 16);
                 if (v.res != L().vertex_chunk) {
                     static bool logged = false;
                     if (!std::exchange(logged, true)) LOGR("D3D12: vertex data past its upload chunk reads as zero");
                 } else if (a.fenced) {
-                    kept = {sf.data, first, end, L().upload_epoch, v.offset};
+                    uint32_t rewrites = range ? kept.rewrites : 0;
+                    kept = {anywhere ? from : sf.data, first, end, L().upload_epoch, v.offset, anywhere ? tail : nullptr,
+                            v.res, frame_};
+                    kept.rewrites = rewrites;
+                    if (anywhere && bytes >= kWatchedStream && rewrites < kRewritesWatched) WatchKept(kept, from, bytes);
                 }
-                if (bytes) std::memcpy(v.cpu, sf.data + (first - sf.first), size_t(bytes));
+                if (bytes) std::memcpy(v.cpu, from, size_t(bytes));
                 copied.emplace_back(key, uint32_t(v.offset - first));
             }
             it = copied.end() - 1;

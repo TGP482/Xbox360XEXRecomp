@@ -489,6 +489,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%s: title %08X entry %08X base %08X\n", xex_path.filename().string().c_str(), img.title_id,
                  img.entry, img.base);
     if ((cfg.title && cfg.title != img.title_id) || (cfg.entry && cfg.entry != img.entry)) {
+        if (!cfg.releases.empty()) {
+            std::fprintf(stderr, "%s builds from title %08X entry %08X: put that release in assets to build, the "
+                                 "executable compiles the other releases when it first starts them\n",
+                         args[0].c_str(), cfg.title, cfg.entry);
+            return 1;
+        }
         std::fprintf(stderr, "%s was written for title %08X entry %08X, not this image: delete it so build.bat writes a new one\n",
                      args[0].c_str(), cfg.title, cfg.entry);
         return 1;

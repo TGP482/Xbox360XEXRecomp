@@ -135,12 +135,20 @@ bool FindGame(GameFiles& game) {
         return true;
     }
 
-    for (const Release& release : kGame.releases) {
-        if (assets.empty() || !ReadHostFile(assets / release.xex, xex) || Sha1(xex) != release.sha1) continue;
-        LOGR("Game: %s in %s, the release %s builds", release.xex, assets.string().c_str(), release.config);
-        game = {assets, std::move(xex), {}, release.config};
-        return true;
+    // a release may sit a folder down, as a demo disc's game does
+    std::vector<fs::path> dirs;
+    if (!assets.empty()) {
+        dirs.push_back(assets);
+        for (auto& e : fs::directory_iterator(assets, ec))
+            if (e.is_directory(ec)) dirs.push_back(e.path());
     }
+    for (const Release& release : kGame.releases)
+        for (const fs::path& dir : dirs) {
+            if (!ReadHostFile(dir / release.xex, xex) || Sha1(xex) != release.sha1) continue;
+            LOGR("Game: %s in %s, the release %s builds", release.xex, dir.string().c_str(), release.config);
+            game = {dir, std::move(xex), {}, release.config};
+            return true;
+        }
 
     if (other_name.empty()) {
         MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);

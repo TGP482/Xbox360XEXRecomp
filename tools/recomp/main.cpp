@@ -57,6 +57,9 @@ static bool LoadXex(const toml::table& t, Config& cfg) {
     if (auto a = x["code_sections"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.code_sections.push_back(*s);
+    if (auto a = x["releases"].as_array())
+        for (auto& i : *a)
+            if (auto s = i.value<std::string>()) cfg.releases.push_back(*s);
     if (auto a = x["data_ranges"].as_array())
         for (auto& i : *a)
             if (auto r = i.as_array(); r && r->size() == 2)
@@ -182,6 +185,7 @@ static bool LoadOverrides(const toml::table& t, Config& cfg) {
 //   [[function]] at, end  an entry decoded no further than end (exclusive)
 //   [[switch]] at, targets  the targets of a bctr, replacing table detection
 //   [xex] xdk = build  includes <--xdk folder>/<build>/layout.toml
+//   [xex] releases = ["<config>", ...]  other releases the executable runs; XDK_ values come from the DLL
 //   [[update]] sha1, [update.addresses], [update.data]  a title update package the image may be built patched with
 //     (--update); [update.data] replaces [data] values the update changed, which addresses cannot show
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
@@ -214,6 +218,22 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     for (auto& [name, va] : cfg.symbols)
         if (va) cfg.functions.emplace(va, name);
     return true;
+}
+
+// every key of the SDK's XDK layouts and the config's own, sorted: the order of the DLL's PPCLayout
+static std::vector<std::string> LayoutKeys(const fs::path& xdk_dir, const Config& cfg) {
+    std::set<std::string> keys;
+    for (auto& [name, v] : cfg.layout) keys.insert(name);
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(xdk_dir, ec)) {
+        try {
+            toml::table t = toml::parse_file((e.path() / "layout.toml").string());
+            if (auto f = t["layout"].as_table())
+                for (auto& [k, v] : *f) keys.insert(std::string(k.str()));
+        } catch (const toml::parse_error&) {
+        }
+    }
+    return {keys.begin(), keys.end()};
 }
 
 // overrides that analysis could not apply are config mistakes
@@ -368,6 +388,13 @@ int main(int argc, char** argv) {
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    if (!cfg.releases.empty()) {
+        if (xdk_dir.empty()) {
+            std::fprintf(stderr, "%s: [xex] releases needs --xdk <the SDK's xdk folder>\n", args[0].c_str());
+            return 1;
+        }
+        cfg.layout_keys = LayoutKeys(xdk_dir, cfg);
+    }
     if (cfg.library.empty()) {
         std::fprintf(stderr, "%s: [xex] needs library = \"<exe>.dll\", the game code DLL the executable loads\n",
                      args[0].c_str());

@@ -149,7 +149,13 @@ void CodeGen::WriteSymbols(std::vector<uint32_t>& absent) const {
     for (auto& [name, va] : cfg.data)
         s += Fmt("#define SYM_%s dispatch::Symbol(%u)\n#define HAS_%s %d\n", name.c_str(), index++, name.c_str(),
                  va ? 1 : 0);
-    for (auto& [name, v] : cfg.layout) s += Fmt("#define XDK_%s 0x%X\n", name.c_str(), v);
+    if (cfg.layout_keys.empty()) {
+        for (auto& [name, v] : cfg.layout) s += Fmt("#define XDK_%s 0x%X\n", name.c_str(), v);
+    } else {
+        s += Fmt("#define IMAGE_LAYOUT_KEYS %zu\n", cfg.layout_keys.size());
+        for (size_t i = 0; i < cfg.layout_keys.size(); i++)
+            s += Fmt("#define XDK_%s (::dispatch::Layout(%zu))\n", cfg.layout_keys[i].c_str(), i);
+    }
     WriteIfChanged(out_ / "image_symbols.h", s);
 }
 
@@ -163,6 +169,15 @@ std::string CodeGen::SymbolTable(const std::vector<uint32_t>& absent) const {
     for (auto& [name, va] : an_.cfg.data) add(va);
     s += "\n\t0,\n};\n";
     s += Fmt("const char PPCUpdate[] = \"%s\";\n", canon_ ? canon_->sha1.c_str() : "");
+    if (an_.cfg.layout_keys.empty()) return s;
+    // the key count, then each key's value in this image, unknown ones 0xFFFFFFFF
+    s += Fmt("const uint32_t PPCLayout[] = {%zuu,", an_.cfg.layout_keys.size());
+    count = 0;
+    for (const std::string& key : an_.cfg.layout_keys) {
+        auto v = an_.cfg.layout.find(key);
+        add(v != an_.cfg.layout.end() ? v->second : 0xFFFFFFFFu);
+    }
+    s += "\n};\n";
     return s;
 }
 
@@ -279,6 +294,7 @@ void CodeGen::WriteDefs() const {
                               "PPCImageEnd", "PPCEntryPoint", "PPCBodies", "PPCExactCallees", "PPCSymbols",
                               "PPCUpdate"})
         exports += Fmt("    %s DATA\n", table);
+    if (!an_.cfg.layout_keys.empty()) exports += "    PPCLayout DATA\n";
     WriteIfChanged(out_ / "exports.def", library + exports);
     WriteIfChanged(out_ / "imports.def", library + exports);
 }

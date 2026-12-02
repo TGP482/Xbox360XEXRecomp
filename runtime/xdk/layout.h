@@ -29,11 +29,22 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 }  // namespace xdk
 
 #define XDK_KEY(name) ::xdk::LayoutKey{#name, XDK_##name}
+#ifdef IMAGE_LAYOUT_KEYS
+// [xex] releases: the loaded image's layout, known at run time only
+#define XDK_VALUE const uint32_t&
+#define XDK_REQUIRE(lib, ...)                                                               \
+    do {                                                                                    \
+        const ::xdk::LayoutKey keys_[] = {__VA_ARGS__};                                     \
+        if (!::xdk::AllKnown(keys_)) ::xdk::LayoutMissing(lib, keys_, std::size(keys_));    \
+    } while (0)
+#else
+#define XDK_VALUE constexpr uint32_t
 #define XDK_REQUIRE(lib, ...)                                                                      \
     do {                                                                                           \
         static constexpr ::xdk::LayoutKey keys_[] = {__VA_ARGS__};                                 \
         if constexpr (!::xdk::AllKnown(keys_)) ::xdk::LayoutMissing(lib, keys_, std::size(keys_)); \
     } while (0)
+#endif
 
 // keys a config may lack
 #ifndef XDK_Device_FetchConstants

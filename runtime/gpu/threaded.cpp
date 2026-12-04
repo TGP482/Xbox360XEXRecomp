@@ -412,6 +412,11 @@ public:
             Swap();
         }
     }
+    void SetGamma(const uint16_t* ramp) override {
+        constexpr size_t kEntries = 3 * 256;
+        ramp_.assign(ramp, ramp + kEntries);
+        Run([ramp = ramp_](Backend& b, uint64_t) { b.SetGamma(ramp.data()); });
+    }
     void BeginQuery(uint32_t query) override {
         {
             std::lock_guard lock(queue_lock_);
@@ -514,6 +519,7 @@ private:
         renderer_ = r;
         LOGR("Renderer: %s", app::RendererName(r));
         ForEachShader([&](Shader& s, const std::string& hlsl) { inner_->Adopt(s, hlsl); });
+        if (!ramp_.empty()) inner_->SetGamma(ramp_.data());
         std::lock_guard lock(queue_lock_);
         for (uint32_t slot = 0; slot < kQuerySlots; slot++)
             if (open_[slot]) inner_->BeginQuery(queries_[slot]);
@@ -772,6 +778,7 @@ private:
     app::Renderer renderer_;  // inner_'s
     uint32_t width_ = 0;      // the title's back buffer, for a renderer started later
     uint32_t height_ = 0;
+    std::vector<uint16_t> ramp_;  // the title's gamma ramp, given again to each renderer started
     Banks recorded_banks_;  // as the title last recorded them
     Banks ran_banks_;       // as the render thread last ran them, for state_
     State state_;           // the command running

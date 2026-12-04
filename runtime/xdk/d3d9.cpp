@@ -1488,6 +1488,19 @@ PPC_FUNC(GUEST(D3DDevice_SetPredication)) {
 }
 #endif
 
+#ifdef SUB_D3DDevice_SetGammaRamp
+// (device, flags, ramp): the library writes the ramp to the display's lookup through the ring, which nothing reads;
+// the renderer applies it as the frame is shown
+HLE_FUNC(D3DDevice_SetGammaRamp) {
+    constexpr uint32_t kEntries = 3 * 256;
+    std::array<uint16_t, kEntries> ramp;
+    for (uint32_t i = 0; i < kEntries; i++) ramp[i] = R16(a[2] + i * 2);
+    std::lock_guard lock(g_lock);
+    Backend()->SetGamma(ramp.data());
+    return 0;
+}
+#endif
+
 // (device, front buffer texture, parameters)
 HLE_FUNC(D3DDevice_Swap) {
     app::WaitWhileUnfocused();

@@ -77,13 +77,15 @@ constexpr uint32_t kMotionTarget = 4;  // past the title's four
 
 
 // a pixel shader's set greater (or equal) of one value against a register its last 2D fetches from a flagged texture
-// wrote, after a getWeights of a flagged texture: a percentage closer filter's compare, as ShaderHooks::Compare sees it
+// wrote, or of that register against the value, after a getWeights of a flagged texture: a percentage closer filter's
+// compare, as ShaderHooks::Compare sees it
 struct CompareSite {
     uint32_t texture = 0;  // ShaderInfo::textures index of the fetches
     uint8_t flags = 0;     // ShaderOptions::tex_flags
     std::string sampler;
     std::string coords;  // float3, the last of those fetches' coordinates
     std::string value;   // float, what the fetched values are compared against
+    bool flipped = false;  // lit where a fetched value is above value, not at or below it
 };
 
 // what a renderer extension adds to every translated shader

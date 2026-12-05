@@ -465,6 +465,7 @@ private:
 
     std::string Source(const Alu& a, int n, bool force_const);
     std::string VectorExpr(const Alu& a);
+    bool FetchedSource(const Alu& a, int n) const;
     std::string CompareHook(const Alu& a);
     std::string Sampler(uint32_t t) const;
     std::string ScalarExpr(const Alu& a);
@@ -524,17 +525,30 @@ std::string Translator::Sampler(uint32_t t) const {
     return F("g_samplers[g_%s_samplers[%u].%c]", Pixel() ? "ps" : "vs", (t & 31) / 4, "xyzw"[t % 4]);
 }
 
-// a CompareSite handed to ShaderHooks::Compare, empty when it is none: s1 one value, s2 the fetches' register as read
+// source n is a register the fetches of a flagged texture wrote, as read
+bool Translator::FetchedSource(const Alu& a, int n) const {
+    return a.IsReg(n) && !(a.Reg(n) & 0xC0) && !a.Negate(n) && fetched_[a.Reg(n) & 63];
+}
+
+// source n reads one component in all four
+bool OneComponent(const Alu& a, int n) {
+    uint32_t swizzle = a.Swizzle(n);
+    for (int i = 1; i < 4; i++) {
+        if (((Bits(swizzle, 2 * i, 2) + i) & 3) != Bits(swizzle, 0, 2)) return false;
+    }
+    return true;
+}
+
+// a CompareSite handed to ShaderHooks::Compare, empty when it is none: s1 one value and s2 the fetches' register as
+// read, or flipped, s1 the fetches and s2 the value
 std::string Translator::CompareHook(const Alu& a) {
     uint32_t op = a.VectorOp();
     if (!Pixel() || !weighted_ || (op != kSetGt && op != kSetGte)) return {};
-    if (!a.IsReg(2) || (a.Reg(2) & 0xC0) || a.Negate(2) || !fetched_[a.Reg(2) & 63]) return {};
-    uint32_t swizzle = a.Swizzle(1);
-    for (int i = 1; i < 4; i++) {
-        if (((Bits(swizzle, 2 * i, 2) + i) & 3) != Bits(swizzle, 0, 2)) return {};
-    }
-    uint32_t t = fetched_[a.Reg(2) & 63] - 1u;
-    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), "s1.x"};
+    bool flipped = FetchedSource(a, 1) && OneComponent(a, 2);
+    if (!flipped && !(FetchedSource(a, 2) && OneComponent(a, 1))) return {};
+    int fetches = flipped ? 1 : 2;
+    uint32_t t = fetched_[a.Reg(fetches) & 63] - 1u;
+    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), flipped ? "s2.x" : "s1.x", flipped};
     std::string hooked = Hooks().Compare(site);
     hooked_ = hooked_ || !hooked.empty();
     return hooked;
@@ -851,7 +865,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         }
         Line("float4 ft = " + fetch + ";");
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
-        bool flagged = Pixel() && dim == kDim2D && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
+        bool plane = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
+        bool flagged = Pixel() && plane && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;
         if (flagged && op == kTextureFetch) {

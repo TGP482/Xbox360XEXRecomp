@@ -14,6 +14,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "app/app.h"
 #include "core/log.h"
@@ -66,11 +68,26 @@ struct Shaders {
     ShaderTarget target = ShaderTarget::Dxil;
 };
 
+using Clock = std::chrono::steady_clock;
+
+struct Job {
+    std::function<void()> run;
+    const Wanted* wanted = nullptr;  // a shader build's
+    bool later = false;
+    Clock::time_point posted = Clock::now();  // diag
+};
+
 struct Pool {
     std::mutex lock;
     std::condition_variable wake;
-    std::deque<std::function<void()>> jobs;
+    std::deque<Job> first;
+    std::deque<Job> jobs;
     bool started = false;
+    // diag
+    Clock::time_point logged = Clock::now();
+    uint32_t taken[2] = {};
+    double waited[2] = {};
+    double longest[2] = {};
 };
 
 // never freed: build threads may still run at exit
@@ -264,6 +281,47 @@ void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<ui
     if (s.file != INVALID_HANDLE_VALUE) Append(s.file, &s.data[at], sizeof(r) + r.size);
 }
 
+// shaders before plain jobs, motion variants after the other shaders, then the one a draw asked for last
+std::pair<int, uint64_t> Rank(const Job& j) {
+    if (!j.wanted) return {0, 0};
+    return {j.later ? 1 : 2, j.wanted->load(std::memory_order_relaxed)};
+}
+
+// diag: how long jobs waited in the queue, shaders and the first ones (pipelines) apart
+void NoteWait(Pool& p, const Job& j, bool first) {
+    double ms = std::chrono::duration<double, std::milli>(Clock::now() - j.posted).count();
+    p.taken[first]++;
+    p.waited[first] += ms;
+    p.longest[first] = std::max(p.longest[first], ms);
+    if (Clock::now() - p.logged < std::chrono::seconds(1)) return;
+    p.logged = Clock::now();
+    double shaders = p.taken[0] ? p.waited[0] / p.taken[0] : 0.0;
+    double pipelines = p.taken[1] ? p.waited[1] / p.taken[1] : 0.0;
+    LOGR("async: %u shaders waited %.0f ms (longest %.0f), %u pipelines %.0f ms (longest %.0f), %zu queued",
+         p.taken[0], shaders, p.longest[0], p.taken[1], pipelines, p.longest[1], p.jobs.size());
+    for (int i = 0; i < 2; i++) {
+        p.taken[i] = 0;
+        p.waited[i] = 0;
+        p.longest[i] = 0;
+    }
+}
+
+// under p.lock
+std::function<void()> Take(Pool& p) {
+    bool first = !p.first.empty();
+    std::deque<Job>& from = first ? p.first : p.jobs;
+    auto best = from.begin();
+    if (!first) {
+        for (auto it = from.begin(); it != from.end(); ++it) {
+            if (Rank(*it) > Rank(*best)) best = it;
+        }
+    }
+    NoteWait(p, *best, first);
+    std::function<void()> job = std::move(best->run);
+    from.erase(best);
+    return job;
+}
+
 void Run() {
     SetThreadDescription(GetCurrentThread(), L"shader build");
     // the game's threads come first: builds only take what they leave
@@ -273,12 +331,28 @@ void Run() {
         std::function<void()> job;
         {
             std::unique_lock lock(p.lock);
-            p.wake.wait(lock, [&] { return !p.jobs.empty(); });
-            job = std::move(p.jobs.front());
-            p.jobs.pop_front();
+            p.wake.wait(lock, [&] { return !p.first.empty() || !p.jobs.empty(); });
+            job = Take(p);
         }
         job();
     }
+}
+
+void Queue(Job job, bool first) {
+    Pool& p = P();
+    {
+        std::lock_guard lock(p.lock);
+        if (first) p.first.push_front(std::move(job));
+        else p.jobs.push_back(std::move(job));
+        if (!p.started) {
+            p.started = true;
+            // a core in two, past the title's busiest threads; more made the game stutter at full CPU
+            int n = std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6);
+            for (int i = 0; i < n; i++) std::thread(Run).detach();
+            LOGR("shader build threads: %d", n);
+        }
+    }
+    p.wake.notify_one();
 }
 
 }  // namespace
@@ -328,21 +402,15 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
     return true;
 }
 
-void Post(std::function<void()> job, bool first) {
-    Pool& p = P();
-    {
-        std::lock_guard lock(p.lock);
-        if (first) p.jobs.push_front(std::move(job));
-        else p.jobs.push_back(std::move(job));
-        if (!p.started) {
-            p.started = true;
-            // a core in two, past the title's busiest threads; more made the game stutter at full CPU
-            int n = std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6);
-            for (int i = 0; i < n; i++) std::thread(Run).detach();
-            LOGR("shader build threads: %d", n);
-        }
-    }
-    p.wake.notify_one();
+void Post(std::function<void()> job, bool first) { Queue(Job{std::move(job)}, first); }
+
+void Want(Wanted& wanted) {
+    uint64_t now = GetTickCount64();
+    if (wanted.load(std::memory_order_relaxed) != now) wanted.store(now, std::memory_order_relaxed);
+}
+
+void PostShader(std::function<void()> job, const Wanted& wanted, bool later) {
+    Queue(Job{std::move(job), &wanted, later}, false);
 }
 
 }  // namespace gpu

@@ -149,6 +149,18 @@ void AnswerMusicStatus(uint32_t block) {
     }
 }
 
+// music player state (XMPGetStatus), block (client, state out): idle, else a title mutes its radio for the player
+constexpr uint32_t kMsgMusicState = 0x70009;
+// music player flag, block (client, 0, flag out): 0 with no player, else a title mutes its own music
+constexpr uint32_t kMsgMusicFlag = 0x7000E;
+
+bool MusicFlagMessage(uint32_t message, uint32_t block) {
+    if (message != kMsgMusicFlag) return false;
+    uint32_t out = R32(block + 8);
+    if (out) W32(out, 0);
+    return true;
+}
+
 }  // namespace
 
 // the invite app's accepted invite query (XInviteGetAcceptedInfo): none is ever accepted, which the console answers with
@@ -162,6 +174,11 @@ XAM_EXPORT(0x1F4, XMsgInProcessCall) {
         AnswerMusicStatus(a[2]);
         return kErrorSuccess;
     }
+    if (a[1] == kMsgMusicState) {
+        uint32_t out = R32(a[2] + 4);
+        if (out) W32(out, 0);
+        return kErrorSuccess;
+    }
     ReportMessage(a[0], a[1]);
     return kErrorSuccess;
 }
@@ -171,6 +188,7 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
     uint32_t result = kErrorSuccess;
     if (StatsMessage(a[1], a[3], result)) return Complete(a[2], result);
     if (AchievementsMessage(a[1], a[3], result)) return Complete(a[2], result);
+    if (MusicFlagMessage(a[1], a[3])) return Complete(a[2], kErrorSuccess);
     ReportMessage(a[0], a[1]);
     if (a[3]) std::memset(HostPtr(a[3]), 0, a[4]);
     return Complete(a[2], kErrorSuccess);
@@ -179,6 +197,7 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
 XAM_EXPORT(0x1F8, XMsgCancelIORequest) { return kErrorSuccess; }
 
 XAM_EXPORT(0x1FC, XMsgStartIORequestEx) {
+    if (MusicFlagMessage(a[1], a[3])) return Complete(a[2], kErrorSuccess);
     ReportMessage(a[0], a[1]);
     if (a[3]) std::memset(HostPtr(a[3]), 0, a[4]);
     return Complete(a[2], kErrorSuccess);

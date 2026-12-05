@@ -67,6 +67,12 @@ void InstallContent(const std::string& dir);
 // set again, that prefix moves to the new host
 void SplitContent(uint32_t type, const std::string& prefix, const std::string& host);
 
+// the music player app's messages (XMP), false for any other message
+constexpr uint32_t kAppMusicPlayer = 0xFA;
+bool MusicMessage(uint32_t message, uint32_t block, uint32_t& result);
+// the player's playlists for the music player's enumerator, as many a call as count
+void ListUserPlaylists(Enumerator& e, uint32_t count);
+
 // the stats messages of XMsgStartIORequest, false for any other message
 bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result);
 // the file the signed in player's stats are kept in, empty for stats.bin beside the profile; read on next use

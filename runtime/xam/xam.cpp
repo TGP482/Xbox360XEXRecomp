@@ -72,6 +72,7 @@ struct AppEnumerator : Enumerator {
 }  // namespace
 
 // (user, app, open message, close message, extra size, item count, flags, handle out): an app's enumerator, empty
+// but for the music player's playlists
 XAM_EXPORT(0x24E, XamCreateEnumeratorHandle) {
     LOGR("XamCreateEnumeratorHandle app %08X message %08X", a[1], a[2]);
     auto e = std::make_shared<AppEnumerator>();
@@ -79,6 +80,7 @@ XAM_EXPORT(0x24E, XamCreateEnumeratorHandle) {
     e->block = mem::AllocSystem(kPrivateHeader + a[4]);
     if (!e->block) return kNoMemory;
     std::memset(HostPtr(e->block), 0, kPrivateHeader + a[4]);
+    if (a[1] == kAppMusicPlayer) ListUserPlaylists(*e, a[5]);
     W32(a[7], NewEnumerator(e));
     return kErrorSuccess;
 }
@@ -128,7 +130,8 @@ XAM_EXPORT(0x1EC, XamFree) {
     return kErrorSuccess;
 }
 
-// app messages: system apps (the music player, Live) are not there, so each request ends at once with no data
+// app messages: the music player's are answered by music.cpp; other system apps (Live) are not there, so each request
+// ends at once with no data
 
 namespace {
 
@@ -140,27 +143,6 @@ void ReportMessage(uint32_t app, uint32_t message) {
     if (first) LOGR("XMsg app %08X message %08X answered empty", app, message);
 }
 
-// music player status, block (user, state out, override out): no player, both 0, else the title mutes its sound
-constexpr uint32_t kMsgMusicStatus = 0x7001B;
-
-void AnswerMusicStatus(uint32_t block) {
-    for (uint32_t out : {R32(block + 4), R32(block + 8)}) {
-        if (out) W32(out, 0);
-    }
-}
-
-// music player state (XMPGetStatus), block (client, state out): idle, else a title mutes its radio for the player
-constexpr uint32_t kMsgMusicState = 0x70009;
-// music player flag, block (client, 0, flag out): 0 with no player, else a title mutes its own music
-constexpr uint32_t kMsgMusicFlag = 0x7000E;
-
-bool MusicFlagMessage(uint32_t message, uint32_t block) {
-    if (message != kMsgMusicFlag) return false;
-    uint32_t out = R32(block + 8);
-    if (out) W32(out, 0);
-    return true;
-}
-
 }  // namespace
 
 // the invite app's accepted invite query (XInviteGetAcceptedInfo): none is ever accepted, which the console answers with
@@ -170,15 +152,8 @@ constexpr uint32_t kHresultFail = 0x80004005;
 
 XAM_EXPORT(0x1F4, XMsgInProcessCall) {
     if (a[1] == kMsgInviteAccepted) return kHresultFail;
-    if (a[1] == kMsgMusicStatus) {
-        AnswerMusicStatus(a[2]);
-        return kErrorSuccess;
-    }
-    if (a[1] == kMsgMusicState) {
-        uint32_t out = R32(a[2] + 4);
-        if (out) W32(out, 0);
-        return kErrorSuccess;
-    }
+    uint32_t result = kErrorSuccess;
+    if (MusicMessage(a[1], a[2], result)) return result;
     ReportMessage(a[0], a[1]);
     return kErrorSuccess;
 }
@@ -188,7 +163,7 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
     uint32_t result = kErrorSuccess;
     if (StatsMessage(a[1], a[3], result)) return Complete(a[2], result);
     if (AchievementsMessage(a[1], a[3], result)) return Complete(a[2], result);
-    if (MusicFlagMessage(a[1], a[3])) return Complete(a[2], kErrorSuccess);
+    if (MusicMessage(a[1], a[3], result)) return Complete(a[2], result);
     ReportMessage(a[0], a[1]);
     if (a[3]) std::memset(HostPtr(a[3]), 0, a[4]);
     return Complete(a[2], kErrorSuccess);
@@ -197,7 +172,8 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
 XAM_EXPORT(0x1F8, XMsgCancelIORequest) { return kErrorSuccess; }
 
 XAM_EXPORT(0x1FC, XMsgStartIORequestEx) {
-    if (MusicFlagMessage(a[1], a[3])) return Complete(a[2], kErrorSuccess);
+    uint32_t result = kErrorSuccess;
+    if (MusicMessage(a[1], a[3], result)) return Complete(a[2], result);
     ReportMessage(a[0], a[1]);
     if (a[3]) std::memset(HostPtr(a[3]), 0, a[4]);
     return Complete(a[2], kErrorSuccess);

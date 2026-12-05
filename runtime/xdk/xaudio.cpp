@@ -95,8 +95,10 @@ constexpr uint32_t kPacketLoops = 0x08;
 constexpr uint32_t kPacketLoopStart = 0x0C;
 constexpr uint32_t kPacketLoopLength = 0x10;
 XDK_VALUE kPacketContext = XDK_XAudio_PacketContext;
-// the source part's 8 word packet: loop start and end in frames
+// the source part's 8 word packet: loop start and end, then where play starts and ends, in frames
 constexpr uint32_t kBufferLoopEnd = 0x10;
+constexpr uint32_t kBufferPlayBegin = 0x14;  // XACT seeks a stream here, the frames into its first buffer
+constexpr uint32_t kBufferPlayEnd = 0x18;    // 0 to the end
 constexpr uint32_t kBufferPacketContext = 0x1C;
 constexpr uint32_t kLoopForever = 0xFFFFFFFF;
 constexpr uint32_t kMaxLoops = 0xFF;
@@ -125,6 +127,8 @@ struct Packet {
     uint32_t loops = 0;
     uint32_t loop_start = 0;  // frames
     uint32_t loop_end = 0;
+    uint32_t play_begin = 0;  // frames
+    uint32_t play_end = 0;
     uint32_t context = 0;
 };
 
@@ -383,7 +387,7 @@ bool NextPacket(Voice& v) {
     } else {
         if (v.done_callback) g_done.push_back({v.done_callback, v.done_context, p.context, kOk});
         v.packets.pop_front();
-        v.frame = 0;
+        v.frame = v.packets.empty() ? 0 : v.packets.front().play_begin;
     }
     v.xma_packet = 0;
     v.pcm.clear();
@@ -403,6 +407,7 @@ float SourceSample(Voice& v, uint32_t f, uint32_t c) {
 bool XmaReady(Voice& v, uint32_t f) {
     const Packet& p = v.packets.front();
     uint32_t packets = p.bytes / kXmaPacketBytes;
+    if (p.play_end && f >= p.play_end) return false;
     while (v.pcm.size() / v.channels <= f) {
         if (v.xma_packet >= packets || !v.xma_budget) return false;
         v.xma_budget--;
@@ -416,6 +421,7 @@ uint32_t PacketEnd(Voice& v) {
     const Packet& p = v.packets.front();
     if (v.type == kTypeXma) return ~0u;
     uint32_t end = p.bytes / BlockAlign(v);
+    if (p.play_end) end = std::min(end, p.play_end);
     return p.loops && p.loop_end ? std::min(p.loop_end, end) : end;
 }
 
@@ -773,8 +779,11 @@ void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
         if (k.loops > kMaxLoops) k.loops = kLoopForever;
         k.loop_start = R32(p + kPacketLoopStart);
         k.loop_end = R32(p + kBufferLoopEnd);
+        k.play_begin = R32(p + kBufferPlayBegin);
+        k.play_end = R32(p + kBufferPlayEnd);
         k.context = R32(p + kBufferPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
+        if (v.packets.empty()) v.frame = k.play_begin;
         v.packets.push_back(k);
         v.ending = (flags & kSubmitLast) != 0;
         return kOk;

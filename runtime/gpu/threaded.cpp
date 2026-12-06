@@ -53,7 +53,7 @@ constexpr uint32_t kBankTotal = kBankAt[kFetch] + kFetchBytes;
 constexpr uint32_t kBlock = 32;
 static_assert(kBankTotal <= UINT16_MAX && kBoolBytes % kBlock == 0 && kRegBytes == 128 * kBlock);
 static_assert(kConstBytes == 256 * kBlock && kFetchBytes <= 64 * kBlock);
-static_assert(std::is_trivially_copyable_v<State> && offsetof(State, regs) == 0);
+static_assert(std::is_trivially_copyable_v<State>);
 
 constexpr uint64_t kNoConstants[4] = {};  // clears and resolves read none
 constexpr uint64_t kNoFetches[1] = {};
@@ -75,7 +75,7 @@ enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll,
 struct Command {
     Op op = Op::Draw;
     uint64_t seq = 0;
-    State state;                  // all but regs and the banks
+    StateRest state;              // all but regs and the banks
     uint32_t banks = 0;           // bit per bank the state has
     std::vector<Change> changes;  // the banks' blocks that differ from the command before
     DrawArgs draw;
@@ -97,13 +97,6 @@ struct Command {
     std::function<void(Backend&, uint64_t)> job;
 };
 
-// State's fields after regs
-void CopyRest(const State& from, State& to) {
-    constexpr size_t kAt = sizeof(State::regs);
-    const uint8_t* rest = reinterpret_cast<const uint8_t*>(&from) + kAt;
-    std::memcpy(reinterpret_cast<uint8_t*>(&to) + kAt, rest, sizeof(State) - kAt);
-}
-
 const uint8_t* Bank(const State& s, uint32_t b) {
     const uint8_t* regs = reinterpret_cast<const uint8_t*>(s.regs);
     const uint8_t* from[kBankCount] = {regs, s.consts, s.bools, s.loops, s.fetch};
@@ -117,7 +110,7 @@ public:
     // and fetch constants only the blocks in consts (a bit each, vertex then pixel) and fetches, as the renderer reads
     // only what the shaders read
     void Record(const State& s, Command& c, const uint64_t (&consts)[4], const uint64_t (&fetches)[1]) {
-        CopyRest(s, c.state);
+        c.state = s;
         c.banks |= 1u << kRegs;
         // recorded last, s left its unchanged blocks as they are here
         const uint64_t(&regs)[2] = &s == last_ ? s.changed_regs : s.kept_regs;
@@ -147,7 +140,7 @@ public:
             std::memcpy(bytes_ + ch.at, ch.bytes, kBlock);
             if (ch.at < sizeof(s.regs)) std::memcpy(regs + ch.at, ch.bytes, kBlock);
         }
-        CopyRest(c.state, s);
+        static_cast<StateRest&>(s) = c.state;
         const uint8_t** to[kBankCount] = {nullptr, &s.consts, &s.bools, &s.loops, &s.fetch};
         for (uint32_t b = kConsts; b < kBankCount; b++) {
             bool carried = c.banks >> b & 1;

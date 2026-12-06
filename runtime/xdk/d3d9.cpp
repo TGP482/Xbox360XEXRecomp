@@ -628,9 +628,16 @@ std::shared_mutex g_loads_lock;
 
 // the device's loads, null for none; only the device's thread changes them
 const std::vector<GpuLoad>* DeviceLoads(uint32_t dev) {
+    // lists are never erased, so one found stays where it is
+    thread_local uint32_t found_dev = 0;
+    thread_local const std::vector<GpuLoad>* found = nullptr;
+    if (found && dev == found_dev) return found;
     std::lock_guard lock(g_loads_lock);
     auto it = g_loads.find(dev);
-    return it != g_loads.end() ? &it->second : nullptr;
+    if (it == g_loads.end()) return nullptr;
+    found_dev = dev;
+    found = &it->second;
+    return found;
 }
 
 // each register run of l the device has clean, joined to the run before when it carries on from it

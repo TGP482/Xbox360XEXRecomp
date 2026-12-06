@@ -438,20 +438,27 @@ public:
         ended_[query % kQuerySlots] = seq;
         open_[query % kQuerySlots] = false;
     }
-    // pending until the render thread answered a poll of the ended query, which the title queues and never waits on
+    // pending until the render thread answered a poll of the ended query, which the title queues and never waits on;
+    // a title polling again without drawing still gets its end and poll run
     bool QueryResult(uint32_t query, uint32_t& samples) override {
         uint32_t slot = query % kQuerySlots;
         uint64_t ended;
+        bool queued;
         {
             std::lock_guard lock(queue_lock_);
             ended = ended_[slot];
-            if (ended > ran_) return false;
-            if (answered_[slot] == ended) {
-                samples = answers_[slot];
-                return true;
+            queued = ended > ran_ || polled_[slot] == ended;
+            if (!queued) {
+                if (answered_[slot] == ended) {
+                    samples = answers_[slot];
+                    return true;
+                }
+                polled_[slot] = ended;
             }
-            if (polled_[slot] == ended) return false;
-            polled_[slot] = ended;
+        }
+        if (queued) {
+            Flush();
+            return false;
         }
         std::unique_ptr<Command> c = New(Op::Poll);
         c->query = query;
@@ -615,9 +622,10 @@ private:
     }
 
     // a lock and a wake per draw cost the title more than the render thread waits for a batch; whatever the title
-    // may wait on next (present, resolve, copy, query) goes at once
+    // may wait on next (present, resolve, copy, job) goes at once, a query's result only when polled again
     uint64_t Push(std::unique_ptr<Command> c) {
-        bool now = c->op != Op::Draw && c->op != Op::Clear && c->op != Op::Signal;
+        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::Signal, Op::BeginQuery, Op::EndQuery, Op::Poll};
+        bool now = std::find(std::begin(kBatched), std::end(kBatched), c->op) == std::end(kBatched);
         uint64_t seq = c->seq = ++recorded_;
         pending_.push_back(std::move(c));
         if (now || pending_.size() >= kWakeBatch) Flush();

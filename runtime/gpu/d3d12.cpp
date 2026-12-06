@@ -759,6 +759,7 @@ private:
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
     void Begin();
     void Submit(bool wait);
+    void Kick();
     void WaitFence(uint64_t value);
     uint64_t RingRoom(uint64_t size, uint64_t align);
     Alloc Upload(uint64_t size, uint64_t align);
@@ -1444,6 +1445,18 @@ void D3D12Backend::Submit(bool wait) {
     Recycle(f.texels);
     L().cl->Reset(f.alloc.Get(), nullptr);
     Begin();
+}
+
+// what the render thread recorded so far goes to the GPU, recording goes on in the same frame
+void D3D12Backend::Kick() {
+    L().cl->Close();
+    ID3D12CommandList* lists[] = {L().cl.Get()};
+    latency::Executed();
+    queue_->ExecuteCommandLists(1, lists);
+    queue_->Signal(fence_.Get(), ++fence_value_);
+    CurrentFrame().fence = fence_value_;
+    L().cl->Reset(CurrentFrame().alloc.Get(), nullptr);
+    Rebind();
 }
 
 void D3D12Backend::WaitFence(uint64_t value) {
@@ -4247,8 +4260,8 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     q %= kQueryCount;
     const Query& query = queries_[q];
     if (query.open || !query.fence) return false;
-    // the title waits on a result of the frame still being recorded: hand that much to the GPU
-    if (query.fence > fence_value_) Submit(true);
+    // a result of the frame still being recorded: the GPU gets that much, the title polls again as on the console
+    if (query.fence > fence_value_) Kick();
     if (fence_->GetCompletedValue() < query.fence) return false;
     D3D12_RANGE range{q * 8ull, q * 8ull + 8};
     uint64_t* p = nullptr;

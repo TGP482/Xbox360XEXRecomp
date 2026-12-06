@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -180,11 +181,34 @@ void RequireLayout() {
 #endif
 }
 
+// red, green and blue, 256 entries each
+constexpr uint32_t kRampEntries = 3 * 256;
+
+// a ramp value as the console sends it to an HD set: the library's conversion (3215 825DCCD8) reads it as sRGB and
+// encodes it as BT.709, VdGetCurrentDisplayGamma's type 2
+uint16_t DisplayCurve(uint16_t v) {
+    float x = float(v >> 6) / 1023.0f;
+    float linear = x > 0.04045f ? std::pow((x + 0.055f) / 1.055f, 2.4f) : x / 12.92f;
+    float tv = linear >= 0.018f ? 1.099f * std::pow(linear, 0.45f) - 0.099f : 4.5f * linear;
+    int q = std::clamp(int(tv * 1023.0f + 0.5f), 0, 1023);
+    // the display's lookup is 10 bit, 1023 is white
+    return uint16_t(q * 0xFFFF / 0x3FF);
+}
+
+void SendRamp(gpu::Backend* backend, std::array<uint16_t, kRampEntries> ramp) {
+    for (uint16_t& v : ramp) v = DisplayCurve(v);
+    backend->SetGamma(ramp.data());
+}
+
 gpu::Backend* Backend() {
     if (g_backend) return g_backend.get();
     RequireLayout();
     g_backend = gpu::Threaded(app::Get().renderer);
     if (!g_backend->Init(kTitleWidth, kTitleHeight)) gpu::NoRenderer();
+    // device creation (3215 825E2370) loads an identity ramp until the title sets its own
+    std::array<uint16_t, kRampEntries> identity;
+    for (uint32_t i = 0; i < kRampEntries; i++) identity[i] = uint16_t((i % 256 * 0x3FF / 0xFF) << 6);
+    SendRamp(g_backend.get(), identity);
     return g_backend.get();
 }
 
@@ -1490,13 +1514,12 @@ PPC_FUNC(GUEST(D3DDevice_SetPredication)) {
 
 #ifdef SUB_D3DDevice_SetGammaRamp
 // (device, flags, ramp): the library writes the ramp to the display's lookup through the ring, which nothing reads;
-// the renderer applies it as the frame is shown
+// the renderer applies it, through the display curve, as the frame is shown
 HLE_FUNC(D3DDevice_SetGammaRamp) {
-    constexpr uint32_t kEntries = 3 * 256;
-    std::array<uint16_t, kEntries> ramp;
-    for (uint32_t i = 0; i < kEntries; i++) ramp[i] = R16(a[2] + i * 2);
+    std::array<uint16_t, kRampEntries> ramp;
+    for (uint32_t i = 0; i < kRampEntries; i++) ramp[i] = R16(a[2] + i * 2);
     std::lock_guard lock(g_lock);
-    Backend()->SetGamma(ramp.data());
+    SendRamp(Backend(), ramp);
     return 0;
 }
 #endif

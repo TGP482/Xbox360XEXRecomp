@@ -287,11 +287,25 @@ cbuffer Draw : register(b2) {
     float g_vpos_scale;
     uint g_vtx_fmt;
 )";
+// a point sampled resolve of s host texels per title texel: the texel the console picks for this pixel's title pixel,
+// then the host texel in it this pixel sits at, so point filtered passes stay exact at any scale
+const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
+    float2 at = floor(g_pixel);
+    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
+    float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
+    float2 title = floor((uv - back) * size / s);
+    return (title * s + 0.5) / size + back;
+}
+)";
+
 const char* kPreludeEnd = R"(    float4 g_clip[6];
     int g_base_vertex;
     float g_input_shift;
+    uint g_resolved_ps;
+    float g_resolve_shift;
     uint4 g_vs_samplers[8];
     uint4 g_ps_samplers[8];
+    uint g_point_ps;
 };
 
 static float4 r[64];
@@ -489,6 +503,7 @@ private:
     uint32_t coords_kept_ = 0;  // textures whose fetches keep their coordinates in g_tc<i>
     bool weighted_ = false;     // a getWeights of a flagged texture came before
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
+    bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
 };
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
@@ -833,13 +848,24 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (cube) Line("float2 uv = tc.xy;");
         else if (dim == kDim1D) Line("float2 uv = float2(tc.x, 0.5);");
         else Line(F("%s uv = tc.%s;", uvt, volume ? "xyz" : "xy"));
-        if (f.Unnormalized() && !cube) Line("uv /= size;");
         int32_t ox = f.Offset(0);
         int32_t oy = f.Offset(1);
         int32_t oz = f.Offset(2);
-        if (!cube && (ox || oy || oz)) {
-            Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
-                        : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+        // a resolve holds s host texels per title texel: coordinates and offsets in title texels, and its texel i
+        // read (s - 1) / 2 back, where the console's texel i would be
+        bool planar = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
+        if (Pixel() && planar && t < 32) {
+            resolve_fetches_ = true;
+            Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
+            if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
+            if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
+            Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+        } else {
+            if (f.Unnormalized() && !cube) Line("uv /= size;");
+            if (!cube && (ox || oy || oz)) {
+                Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
+                            : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+            }
         }
         std::string at = cube ? "CubeDir(tc)" : "uv";
         std::string smp = Sampler(t);
@@ -1075,7 +1101,9 @@ void CommitAlu() {
     for (uint32_t i = 0; i < 32; i++) {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);
     }
-    if (hooked_) s += "static float2 g_pixel;\n" + Hooks().Helpers();
+    if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
+    if (hooked_) s += Hooks().Helpers();
+    if (resolve_fetches_) s += kPointTexel;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3;
@@ -1146,7 +1174,7 @@ POut main(PIn i) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n", opt_.vpos_reg & 63);
     }
-    if (hooked_) s += "    g_pixel = i.pos.xy;\n";
+    if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
     s += "    Run();\n";
     s += Hooks().Output();
     if (opt_.alpha_test) {

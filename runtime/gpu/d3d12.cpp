@@ -227,6 +227,14 @@ D3D12_TEXTURE_ADDRESS_MODE AddressMode(uint32_t clamp) {
 struct Shown {
     ID3D12Resource* res;
     D3D12_RESOURCE_STATES* state;
+    float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
+};
+
+// a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
+    float shift = 0;
 };
 
 // what a texture fetch constant points at, uploaded once per change of its guest bytes
@@ -998,6 +1006,7 @@ private:
             uint32_t fetch[kPsTextures][6] = {};
             uint32_t table = 0;
             uint32_t samplers[kPsTextures] = {};
+            ResolveShift resolves;
         } stages[2];
     };
     // a stage's texture tables made since Unbind, by shader and fetch constants; the upload chunk stays the same
@@ -1008,6 +1017,7 @@ private:
         uint32_t table;
         uint32_t samplers[kPsTextures];
         Shown shown[kPsTextures];
+        ResolveShift resolves;
     };
     // true where now differs from what the last draw set, which keeps it
     template <class T>
@@ -1052,6 +1062,7 @@ private:
             Variant* variant = nullptr;
         } variants[2];
         uint32_t draw_samplers[2][kPsTextures] = {};  // BindViews' sampler slots, vertex then pixel
+        ResolveShift draw_resolves[2];  // BindViews' resolves, vertex then pixel
         // per draw scratch, kept to save allocations
         std::vector<uint32_t> index_src;
         std::vector<uint32_t> index_out;
@@ -2397,7 +2408,9 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
             v.Texture2D.MipLevels = 1;
         }
         dev_->CreateShaderResourceView(r.res.Get(), &v, at);
-        return {r.res.Get(), &r.state};
+        // host texel i holds title position i / s, the console's texel i title position i
+        float shift = r.faces > 1 ? 0 : (r.scale - 1) / 2;
+        return {r.res.Get(), &r.state, shift};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -2542,6 +2555,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     bool same = !ext_ && kept.info == &info && kept.aniso == t.aniso;
     if (same && std::memcmp(kept.fetch, t.fetch, fetch_bytes) == 0) {
         std::copy_n(kept.samplers, used, samplers);
+        L().draw_resolves[side] = kept.resolves;
         return kept.table;
     }
     // or the tables an earlier draw made for them
@@ -2556,6 +2570,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
         }
         t.table = found->second.table;
         std::copy_n(found->second.samplers, used, t.samplers);
+        t.resolves = found->second.resolves;
     } else {
         made = true;
         t.table = AllocViews(first + slots);
@@ -2564,6 +2579,13 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
             t.shown[i] = FillTextureView(b, t.fetch[i], ViewCpu(t.table + first + i), stage, i);
             D3D12_SAMPLER_DESC d = SamplerDesc(b, t.fetch[i]);
             t.samplers[i] = SamplerRun(&d, 1);
+            if (t.shown[i].shift > 0) {
+                bool point = D3D12_DECODE_MIN_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT &&
+                             D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT;
+                t.resolves.slots |= 1u << i;
+                if (point) t.resolves.point |= 1u << i;
+                t.resolves.shift = t.shown[i].shift;
+            }
         }
         NullViews(t.table + first + used, slots - used);
         if (!ext_) L().tables[side][key] = t;
@@ -2573,6 +2595,8 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     std::memcpy(kept.fetch, t.fetch, fetch_bytes);
     kept.table = t.table;
     std::copy_n(t.samplers, used, kept.samplers);
+    kept.resolves = t.resolves;
+    L().draw_resolves[side] = t.resolves;
     std::copy_n(t.samplers, used, samplers);
     return t.table;
 }
@@ -2663,17 +2687,14 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         yo += float(SignedBits(wo, 16, 15));
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
-    // pixel centre covers that whole title pixel. Screen passes read their inputs the rest of the way back to copy
-    // pixel exact; depth or stencil tested draws read them where they cover, the way a shadow mask they look up was
-    // drawn
+    // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     if (whole_centres) {
         xo += 0.5f / b.scale;
         yo += 0.5f / b.scale;
     }
     c = {};
-    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
-    if (whole_centres && !tested) c.input_shift = (b.scale - 1) / 2;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;
@@ -3317,6 +3338,9 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     c.base_vertex = a.base_vertex;
     std::copy(std::begin(L().draw_samplers[0]), std::end(L().draw_samplers[0]), c.vs_samplers);
     std::copy(std::begin(L().draw_samplers[1]), std::end(L().draw_samplers[1]), c.ps_samplers);
+    c.resolved_ps = L().draw_resolves[1].slots;
+    c.resolve_shift = L().draw_resolves[1].shift;
+    c.point_ps = L().draw_resolves[1].point;
     // the source factor of colour 0, 1 without blending
     uint32_t b0 = k.blend[0];
     uint32_t src_blend = (b0 & 0x1FFF1FFF) != 0x00010001 ? Bits(b0, 0, 5) : 1;

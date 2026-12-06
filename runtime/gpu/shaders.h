@@ -138,9 +138,12 @@ struct DrawConstants {
     float clip[6][4];  // the user clip planes PA_CL_CLIP_CNTL enables, 0 for the others
     int32_t base_vertex;  // added to each index before the shader sees it, as on the console
     float input_shift;    // host pixels a pixel shader reads its inputs up and left of its centre
-    int32_t unused[2];  // cbuffer arrays start on 16 bytes
+    uint32_t resolved_ps;  // pixel textures that are resolves, a bit each
+    float resolve_shift;   // host texels those are sampled back by, so a texel reads where the console's would
     uint32_t vs_samplers[32];  // each texture's sampler in the heap, with ShaderOptions::sampler_heap
     uint32_t ps_samplers[32];
+    uint32_t point_ps;  // of resolved_ps, those sampled point filtered
+    uint32_t unused[3];  // cbuffer arrays start on 16 bytes
 };
 
 // b3, per fetch instruction

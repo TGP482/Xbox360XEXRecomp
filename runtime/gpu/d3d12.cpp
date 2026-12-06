@@ -45,6 +45,7 @@ struct Variant {
     std::vector<uint8_t> dxil;
     uint64_t key = 0;  // of the DXIL, so a cached pipeline of other DXIL never matches
     std::atomic<bool> building{false};  // compiling on a build thread; dxil and key are read once it is done
+    Wanted wanted{0};  // when a draw last asked for it while building
     const Shader* source = nullptr;
     ShaderOptions opt;
 };
@@ -972,6 +973,7 @@ private:
     PreparedEntry* FindPrepared(const PreparedKey& k, bool& added);
     void ClearPrepared();
     std::ofstream pipeline_cache_;  // each pipeline appended as it is made
+    std::mutex pipeline_cache_lock_;  // build threads store pipelines too
     // async shaders: pipelines on the build threads and those they made
     std::unordered_set<uint64_t> building_;
     std::vector<BuiltPipeline> built_;
@@ -1089,7 +1091,16 @@ private:
 
 };
 
+// the renderer the build threads make pipelines with, held shared while one does
+std::shared_mutex g_d3d12_lock;
+D3D12Backend* g_d3d12 = nullptr;
+
 D3D12Backend::~D3D12Backend() {
+    {
+        // a build job using this renderer finishes first
+        std::unique_lock lock(g_d3d12_lock);
+        if (g_d3d12 == this) g_d3d12 = nullptr;
+    }
     if (started_) {
         Submit(true);
         ImGui_ImplDX12_Shutdown();
@@ -1118,6 +1129,8 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     Begin();
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
+    std::unique_lock lock(g_d3d12_lock);
+    g_d3d12 = this;
     return true;
 }
 
@@ -1381,6 +1394,7 @@ void D3D12Backend::StorePipeline(const PipelineKey& k, D3D12_SHADER_BYTECODE vs,
                                  ID3D12PipelineState* pso) {
     ComPtr<ID3DBlob> blob;
     if (!pipeline_cache_.is_open() || FAILED(pso->GetCachedBlob(&blob))) return;
+    std::lock_guard lock(pipeline_cache_lock_);
     PipelineRecord r{k, uint32_t(vs.BytecodeLength), uint32_t(ps.BytecodeLength), uint32_t(blob->GetBufferSize())};
     pipeline_cache_.write(reinterpret_cast<const char*>(&r), sizeof(r));
     pipeline_cache_.write(static_cast<const char*>(vs.pShaderBytecode), std::streamsize(vs.BytecodeLength));
@@ -1756,6 +1770,7 @@ Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
         last.opt = opt;
     }
     if (last.variant->building.load(std::memory_order_acquire)) {
+        Want(last.variant->wanted);
         return nullptr;
     }
     return last.variant->dxil.empty() ? nullptr : last.variant;
@@ -1782,7 +1797,9 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
         v->key = Hash64(v->dxil.data(), v->dxil.size());
     } else if (Async()) {
         v->building = true;
-        Post([variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); });
+        Want(v->wanted);
+        auto build = [variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); };
+        PostShader(std::move(build), v->wanted, false);
     } else {
         BuildVariant(*v, hlsl, profile);
     }
@@ -1887,12 +1904,16 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
     if (Async()) {
         if (!building_.insert(key).second) return nullptr;
         g_perf.pipelines++;
+        // ahead of the queued shaders: its own are built and its draws wait on it alone
         Post([this, b]() mutable {
+            std::shared_lock lock(g_d3d12_lock);
+            if (g_d3d12 != this) return;
             b.pso = MakePipeline(b);
-            std::lock_guard lock(built_lock_);
+            if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
+            std::lock_guard built(built_lock_);
             built_.push_back(std::move(b));
             built_ready_.store(true, std::memory_order_release);
-        });
+        }, true);
         return nullptr;
     }
     g_perf.pipelines++;
@@ -1915,14 +1936,13 @@ ComPtr<ID3D12PipelineState> D3D12Backend::MakePipeline(const BuiltPipeline& b) c
     return pso;
 }
 
-// what the build threads made, kept and written to the cache on the render thread
+// what the build threads made and wrote to the cache, kept on the render thread
 void D3D12Backend::TakeBuilt() {
     std::lock_guard lock(built_lock_);
     built_ready_ = false;
     for (BuiltPipeline& b : built_) {
         uint64_t key = Hash64(&b.key, sizeof(b.key));
         building_.erase(key);
-        if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
         pipelines_[key] = std::move(b.pso);
     }
     built_.clear();

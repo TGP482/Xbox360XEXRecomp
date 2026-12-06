@@ -227,6 +227,7 @@ public:
         auto it = used_.find(a);
         if (it == used_.end()) return false;
         uint32_t size = it->second;
+        used_bytes_ -= size;
         used_.erase(it);
         if (size_out) *size_out = size;
         Release(a, size);
@@ -248,18 +249,19 @@ public:
         }
     }
 
-    void Forget(uint32_t a) { used_.erase(a); }
+    void Forget(uint32_t a) {
+        auto it = used_.find(a);
+        if (it == used_.end()) return;
+        used_bytes_ -= it->second;
+        used_.erase(it);
+    }
 
     uint32_t SizeOf(uint32_t a) const {
         auto it = used_.find(a);
         return it == used_.end() ? 0 : it->second;
     }
 
-    uint64_t Used() const {
-        uint64_t n = 0;
-        for (auto& u : used_) n += u.second;
-        return n;
-    }
+    uint64_t Used() const { return used_bytes_; }
 
 private:
     uint32_t AllocTop(uint32_t size, uint32_t align, uint32_t lo, uint32_t hi) {
@@ -278,10 +280,12 @@ private:
     void Take(uint32_t a, uint32_t size) {
         Remove(a, size);
         used_[a] = size;
+        used_bytes_ += size;
     }
 
     std::map<uint32_t, uint32_t> free_;
     std::map<uint32_t, uint32_t> used_;
+    uint64_t used_bytes_ = 0;  // used_'s sizes summed
 };
 
 static Ranges g_physical;  // physical addresses

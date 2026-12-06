@@ -607,6 +607,11 @@ private:
             c = std::move(spare_.back());
             spare_.pop_back();
         }
+        // the next one, which the render thread read last, is in this core's cache by the next draw
+        if (!spare_.empty()) {
+            const char* next = reinterpret_cast<const char*>(spare_.back().get());
+            for (size_t at = 0; at < sizeof(Command); at += 64) __builtin_prefetch(next + at, 1);
+        }
         if (!c) c = std::make_unique<Command>();
         c->op = op;
         c->banks = 0;

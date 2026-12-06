@@ -25,6 +25,7 @@
 
 #include "app/app.h"
 #include "gpu/backend.h"
+#include "gpu/xenos_format.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
@@ -124,6 +125,8 @@ struct Tiling {
     std::vector<gpu::Rect> tiles;
     gpu::Rect extent{};  // from 0, 0 to the furthest tile corner
     uint32_t select = 0;  // SetPredication's bits, tile i is 3 << 2i, 0 for every tile
+    // addresses resolved one tile at a time, bit i for tile i: each tile's pass reads its own copy
+    std::unordered_map<uint32_t, uint32_t> copies;
 };
 Tiling g_tiling;
 
@@ -394,6 +397,32 @@ gpu::Rect SelectedTiles() {
     if (!g_tiling.select || !any) return {};
     bool whole = area.x1 <= 0 && area.y1 <= 0 && area.x2 >= g_tiling.extent.x2 && area.y2 >= g_tiling.extent.y2;
     return whole ? gpu::Rect{} : area;
+}
+
+// Tile copies: a resolve of exactly one tile runs in that tile's pass on the console, so the draws after it in each
+// pass read that tile's copy. The host draws every tile at once, so it keeps a copy per tile and draws each tile apart.
+constexpr uint32_t kTileCopyShift = 29;  // above the 512 MB of physical memory, where no guest texture is
+constexpr size_t kMaxTileCopies = 7;
+
+uint32_t TileCopyBase(uint32_t base, uint32_t tile) { return base | (tile + 1) << kTileCopyShift; }
+
+bool SameRect(const gpu::Rect& a, const gpu::Rect& b) {
+    return a.x1 == b.x1 && a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2;
+}
+
+// the tile a resolve's rect is, -1 when it is none or tiling is off
+int TileOf(const gpu::Rect& rect) {
+    size_t count = g_tiling.on ? g_tiling.tiles.size() : 0;
+    if (count < 2 || count > kMaxTileCopies) return -1;
+    for (size_t i = 0; i < count; i++)
+        if (SameRect(rect, g_tiling.tiles[i])) return int(i);
+    return -1;
+}
+
+// a format the renderers keep resolves of, so a tile copy's address is never read from guest memory
+bool HeldOnHost(uint32_t format) {
+    const xenos::FormatInfo& fi = xenos::Info(xenos::TexFormat(format));
+    return fi.block == 1 && fi.convert != xenos::Convert::Unsupported;
 }
 
 // raw is s's registers as the guest held them when last read here, guest order; blocks still the same are not read
@@ -1099,6 +1128,61 @@ void Replay(uint32_t dev, uint32_t buffer) {
     });
 }
 
+// fetch dword 1: format and base, big endian in s.fetch
+uint32_t FetchWord1(const uint8_t* fetch, uint32_t index) {
+    uint32_t d1;
+    std::memcpy(&d1, fetch + (index * 6 + 1) * 4, 4);
+    return __builtin_bswap32(d1);
+}
+
+// the fetch constants a draw's shaders read that hold a tile copied address, a bit each
+uint32_t TileCopyFetches(const gpu::State& s) {
+    uint32_t found = 0;
+    for (const gpu::Shader* shader : {s.vs, s.ps}) {
+        if (!shader) continue;
+        for (const gpu::TextureBinding& b : shader->info.textures) {
+            uint32_t d1 = FetchWord1(s.fetch, b.fetch);
+            bool copied = g_tiling.copies.contains(d1 & 0xFFFFF000);
+            bool flat = b.dimension <= 1;  // 1D or 2D, as the copies are
+            if (copied && flat && HeldOnHost(d1 & 0x3F)) found |= 1u << b.fetch;
+        }
+    }
+    return found;
+}
+
+// under g_lock: a draw reading tile copies runs once per tile it covers, scissored to it, with that tile's copies
+void DrawTiles(gpu::Backend* backend, gpu::State& s, const gpu::DrawArgs& a) {
+    uint32_t fetches = g_tiling.copies.empty() ? 0 : TileCopyFetches(s);
+    if (!fetches) {
+        backend->Draw(s, a);
+        return;
+    }
+    static uint8_t own[kFetchBytes];
+    const uint8_t* guest = s.fetch;
+    gpu::Rect selected = s.predicated;
+    bool all = selected.x2 <= selected.x1;
+    for (size_t i = 0; i < g_tiling.tiles.size(); i++) {
+        const gpu::Rect& t = g_tiling.tiles[i];
+        gpu::Rect r = t;
+        if (!all) r = {std::max(t.x1, selected.x1), std::max(t.y1, selected.y1), std::min(t.x2, selected.x2),
+                       std::min(t.y2, selected.y2)};
+        if (r.x2 <= r.x1 || r.y2 <= r.y1) continue;
+        std::memcpy(own, guest, kFetchBytes);
+        for (uint32_t m = fetches; m; m &= m - 1) {
+            uint32_t index = uint32_t(std::countr_zero(m));
+            uint32_t base = FetchWord1(guest, index) & 0xFFFFF000;
+            if (!(g_tiling.copies[base] >> i & 1)) continue;
+            uint8_t* d1 = own + (index * 6 + 1) * 4;
+            d1[0] = uint8_t(d1[0] | (i + 1) << (kTileCopyShift - 24));
+        }
+        s.fetch = own;
+        s.predicated = r;
+        backend->Draw(s, a);
+    }
+    s.fetch = guest;
+    s.predicated = selected;
+}
+
 void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_bytes = 0, uint32_t up_stride = 0) {
     if (uint32_t buffer = RecordingTo(dev)) {
         RecordDraw(dev, buffer, a, up_data, up_bytes, up_stride);
@@ -1122,7 +1206,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     ApplyLoads(loads, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
     a.streams = streams.data();
     a.fenced = kFencesFollowDraws && !up_stride;
-    backend->Draw(s, a);
+    DrawTiles(backend, s, a);
 }
 
 // the library writes its own fences once the device is in the mode that does not wait on a GPU
@@ -1229,6 +1313,15 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
         rec.state = s;
         rec.resolve = r;
         return;
+    }
+    int tile = c.rect ? TileOf(*c.rect) : -1;
+    if (tile >= 0 && r.dst_faces == 1 && HeldOnHost(r.dst_format)) {
+        // before the resolve's own clear
+        gpu::ResolveArgs own = r;
+        own.dst_base = TileCopyBase(r.dst_base, uint32_t(tile));
+        own.clear = 0;
+        Backend()->Resolve(s, own);
+        g_tiling.copies[r.dst_base] |= 1u << tile;
     }
     Backend()->Resolve(s, r);
 }

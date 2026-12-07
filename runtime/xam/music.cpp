@@ -1,6 +1,6 @@
 // The music player app (XMP): the title's own playlists of its song files, and the player's playlists from the
-// music folder beside the executable, each folder in it one playlist and songs loose in it one more. Songs play on a
-// host voice of their own, as the console's player mixes them past the title's audio.
+// music folder beside the executable, each folder in it one playlist, empty or not, and songs loose in it one more.
+// Songs play on a host voice of their own, as the console's player mixes them past the title's audio.
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -140,8 +140,7 @@ std::vector<UserPlaylist> UserPlaylists() {
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(root, ec)) {
         if (!e.is_directory(ec)) continue;
-        UserPlaylist list{e.path().filename().u16string(), SongsIn(e.path())};
-        if (!list.songs.empty()) lists.push_back(std::move(list));
+        lists.push_back({e.path().filename().u16string(), SongsIn(e.path())});
     }
     std::sort(lists.begin(), lists.end(), [](const UserPlaylist& x, const UserPlaylist& y) { return x.name < y.name; });
     UserPlaylist loose{u"Music", SongsIn(root)};

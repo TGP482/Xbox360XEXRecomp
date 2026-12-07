@@ -49,7 +49,7 @@ struct Enumerator : kernel::Object {
 };
 uint32_t NewEnumerator(std::shared_ptr<Enumerator> e);
 
-// XN_SYS_UI shown and gone, as a system UI that closes at once
+// XN_SYS_UI shown, then gone once the title polled past it
 void ShowUi();
 void Notify(uint32_t id, uint32_t param);
 

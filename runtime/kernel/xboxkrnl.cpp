@@ -5,6 +5,7 @@
 #include <set>
 #include <thread>
 
+#include "app/app.h"
 #include "kernel/exports.h"
 
 namespace kernel {
@@ -169,11 +170,20 @@ KERNEL_EXPORT(0x28, HalReturnToFirmware) {
 // the title's own notification list runs at its exit, which the host does not reach
 KERNEL_EXPORT(0x15, ExRegisterTitleTerminateNotification) { return 0; }
 
-// settings: every one reads as zero until a title needs a value, the request is reported
+// user settings category; titles that link XGetLanguage statically read the language here
+constexpr uint16_t kUserCategory = 3;
+constexpr uint16_t kUserLanguage = 9;
+
+// settings: the language from the recomp's setting, every other one reads as zero and is reported
 KERNEL_EXPORT(0x10, ExGetXConfigSetting) {
     uint16_t category = uint16_t(a[0]);
     uint16_t setting = uint16_t(a[1]);
     uint32_t size = a[3] & 0xFFFF;
+    if (category == kUserCategory && setting == kUserLanguage && a[2] && size >= 4) {
+        W32(a[2], app::BootLanguage());
+        if (a[4]) W16(a[4], 4);
+        return kSuccess;
+    }
     static std::mutex lock;
     static std::set<uint32_t> seen;
     {

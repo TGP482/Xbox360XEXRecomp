@@ -143,7 +143,9 @@ struct DrawConstants {
     uint32_t vs_samplers[32];  // each texture's sampler in the heap, with ShaderOptions::sampler_heap
     uint32_t ps_samplers[32];
     uint32_t point_ps;  // of resolved_ps, those sampled point filtered
-    uint32_t unused[3];  // cbuffer arrays start on 16 bytes
+    uint32_t wide_ps;   // pixel textures read into a smaller target, each tap averaged over the console's texels
+    float wide_scale;   // host texels per title texel of those
+    uint32_t unused[1];  // cbuffer arrays start on 16 bytes
 };
 
 // b3, per fetch instruction

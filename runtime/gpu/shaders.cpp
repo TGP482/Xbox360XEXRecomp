@@ -297,6 +297,18 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) 
     return (title * s + 0.5) / size + back;
 }
 )";
+// an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
+// texel box over every host texel there, and blurs and glows built from it keep their width at any scale
+const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size) {
+    int n = (int)ceil(1.5 * g_wide_scale);
+    float2 gap = 3 * g_wide_scale / (n * size);
+    float4 c = 0;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) c += t.SampleLevel(s, uv + gap * (float2(x, y) - (n - 1) * 0.5), 0);
+    }
+    return c / (n * n);
+}
+)";
 
 const char* kPreludeEnd = R"(    float4 g_clip[6];
     int g_base_vertex;
@@ -306,6 +318,8 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     uint4 g_vs_samplers[8];
     uint4 g_ps_samplers[8];
     uint g_point_ps;
+    uint g_wide_ps;
+    float g_wide_scale;
 };
 
 static float4 r[64];
@@ -889,7 +903,15 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         } else {
             fetch = F("t%u.Sample(%s, %s)", t, smp.c_str(), at.c_str());
         }
-        Line("float4 ft = " + fetch + ";");
+        bool wide = Pixel() && planar && t < 32 && op == kTextureFetch && !f.RegisterGradients() && !f.RegisterLod();
+        if (wide) {
+            // a branch, as a ternary would run both
+            Line("float4 ft;");
+            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size);", t, t, smp.c_str()));
+            Line("else ft = " + fetch + ";");
+        } else {
+            Line("float4 ft = " + fetch + ";");
+        }
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
         bool plane = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
         bool flagged = Pixel() && plane && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
@@ -1103,7 +1125,7 @@ void CommitAlu() {
     }
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
-    if (resolve_fetches_) s += kPointTexel;
+    if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3;

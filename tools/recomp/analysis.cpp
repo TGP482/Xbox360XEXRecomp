@@ -534,6 +534,7 @@ void Analysis::SeedPointers() {
             if (IsCode(v)) targets.push_back(v);
         }
     }
+    size_t from_data = targets.size();
     for (auto& [entry, body] : bodies_) {
         Regs r;
         for (uint32_t a : body) {
@@ -543,10 +544,16 @@ void Analysis::SeedPointers() {
                 targets.push_back(r.r[i.Rt()].value);
         }
     }
-    for (uint32_t t : targets) {
+    for (size_t k = 0; k < targets.size(); k++) {
+        uint32_t t = targets[k];
         if (functions.count(t) || At(t).op == Op::invalid) continue;
         // past the .pdata range of the function before it: a leaf a walk fell into after a call that never returns
         if (PastPdataEnd(t)) {
+            AddFunction(t);
+            continue;
+        }
+        // a leaf with no .pdata that only a thunk jumps to; code constants skipped, they are often jump table bases
+        if (k < from_data && CoverAt(t) == kBody && !PdataOwner(t) && EndsPath(At(t - 4))) {
             AddFunction(t);
             continue;
         }

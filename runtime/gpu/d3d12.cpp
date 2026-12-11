@@ -2701,8 +2701,9 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
 
 // the title's viewport over a w x h target: window = ndc * scale + offset, mapped to the host's ndc
 void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstants& c) const {
-    float w = float(b.w);
-    float h = float(b.h);
+    // title pixels under the host viewport, which ends on a whole host pixel
+    float w = std::ceil(b.w * b.scale) / b.scale;
+    float h = std::ceil(b.h * b.scale) / b.scale;
     uint32_t vte = s.Reg(kPaClVteCntl);
     auto vp = [&](uint32_t i, float fallback) { return Bits(vte, i, 1) ? s.RegF(kPaClVportXScale + i) : fallback; };
     float xs = vp(0, 1);
@@ -2731,6 +2732,8 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
     c.ndc_offset[0] = xo * 2 / w - 1;
     c.ndc_offset[1] = 1 - yo * 2 / h;
     c.ndc_offset[2] = zo;
+    c.point_ndc[0] = 2 / w;
+    c.point_ndc[1] = 2 / h;
     uint32_t cc = s.Reg(kRbColorControl);
     c.alpha_func = Bits(cc, 3, 1) ? Bits(cc, 0, 3) : 7;
     c.alpha_ref = s.RegF(kRbAlphaRef);
@@ -2771,9 +2774,9 @@ Rect D3D12Backend::GuestScissor(const State& s, uint32_t w, uint32_t h) const {
     return {clamp(x1, w), clamp(y1, h), clamp(x2, w), clamp(y2, h)};
 }
 
-// a pixel is in the rect when its centre is, as the scaled geometry rasterizes, so tiles meet without a gap
+// host pixel i holds title position i / scale, as the scaled geometry rasterizes, so tiles meet without a gap
 D3D12_RECT D3D12Backend::HostRect(const Rect& r, float scale) const {
-    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale - 0.5f)); };
+    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale)); };
     return {edge(r.x1), edge(r.y1), edge(r.x2), edge(r.y2)};
 }
 
@@ -3382,8 +3385,6 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
         c.point_size[1] = Bits(size, 0, 16) / 8.0f;
         c.point_limit[0] = Bits(limit, 0, 16) / 8.0f;
         c.point_limit[1] = Bits(limit, 16, 16) / 8.0f;
-        c.point_ndc[0] = 2.0f / bound.w;
-        c.point_ndc[1] = 2.0f / bound.h;
     }
     std::copy(std::begin(L().draw_samplers[0]), std::end(L().draw_samplers[0]), c.vs_samplers);
     std::copy(std::begin(L().draw_samplers[1]), std::end(L().draw_samplers[1]), c.ps_samplers);

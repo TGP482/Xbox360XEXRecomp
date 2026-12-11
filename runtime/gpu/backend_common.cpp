@@ -76,13 +76,16 @@ DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t) {
     return is_signed && fi.host_signed != DXGI_FORMAT_UNKNOWN ? fi.host_signed : fi.host;
 }
 
-// which of the stage's fetches are flat (FlatFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32]) {
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
-        if (info.textures[i].dimension != uint8_t(xenos::Dimension::D3)) continue;
+        uint8_t dim = info.textures[i].dimension;
+        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
-        flat[i] = FlatFetch(info.textures[i], xenos::DecodeTextureFetch(fetch));
+        xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        flat[i] = FlatFetch(info.textures[i], t);
+        deep[i] = DeepFetch(info.textures[i], t);
     }
 }
 

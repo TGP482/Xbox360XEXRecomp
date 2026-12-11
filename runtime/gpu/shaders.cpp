@@ -855,7 +855,9 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         uint32_t t = Binding(f);
         uint32_t dim = f.Dimension();
         bool cube = dim == kDimCube;
-        bool volume = dim == kDim3D && !opt_.flat[t & 31];
+        // a 2D fetch of a volume reads it at the three coordinates the instruction gives
+        bool deep = dim == kDim2D && opt_.deep[t & 31];
+        bool volume = (dim == kDim3D && !opt_.flat[t & 31]) || deep;
         const char* uvt = volume ? "float3" : "float2";
         if (volume) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
         else Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
@@ -867,7 +869,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         int32_t oz = f.Offset(2);
         // a resolve holds s host texels per title texel: coordinates and offsets in title texels, and its texel i
         // read (s - 1) / 2 back, where the console's texel i would be
-        bool planar = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
+        bool planar = (dim == kDim2D && !deep) || (dim == kDim3D && opt_.flat[t & 31]);
         if (Pixel() && planar && t < 32) {
             resolve_fetches_ = true;
             Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
@@ -913,8 +915,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             Line("float4 ft = " + fetch + ";");
         }
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
-        bool plane = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
-        bool flagged = Pixel() && plane && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
+        bool flagged = Pixel() && planar && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;
         if (flagged && op == kTextureFetch) {
@@ -1128,7 +1129,9 @@ void CommitAlu() {
     if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
-        uint32_t dim = opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3;
+        uint32_t dim = info_.textures[i].dimension & 3;
+        if (opt_.flat[i & 31]) dim = kDim2D;
+        if (opt_.deep[i & 31]) dim = kDim3D;
         s += F("%s<float4> t%u : register(%s);\n", kTypes[dim], i, Slot('t', i).c_str());
         bool slot_owner = !Dxbc() || info_.sampler_slots[i] == i;
         if (!opt_.sampler_heap && slot_owner) s += F("SamplerState s%u : register(%s);\n", i, Slot('s', i).c_str());

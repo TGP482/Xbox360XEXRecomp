@@ -2343,6 +2343,11 @@ bool FlatFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
     return b.dimension == uint8_t(xenos::Dimension::D3) && t.dimension == xenos::Dimension::D2;
 }
 
+// a 2D fetch whose fetch constant holds a volume: sampled as 3D
+bool DeepFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
+    return b.dimension == uint8_t(xenos::Dimension::D2) && t.dimension == xenos::Dimension::D3;
+}
+
 Resolved* D3D12Backend::FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage,
                                      uint32_t slot) {
     uint64_t key = 0;
@@ -2360,13 +2365,16 @@ void ReadFetch(const State& s, uint32_t index, uint32_t out[6]) {
     for (uint32_t k = 0; k < 6; k++) out[k] = Be32(s.fetch + (index * 6 + k) * 4);
 }
 
-// which of the stage's fetches are flat (FlatFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32]) {
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
-        if (info.textures[i].dimension != uint8_t(xenos::Dimension::D3)) continue;
+        uint8_t dim = info.textures[i].dimension;
+        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
-        flat[i] = FlatFetch(info.textures[i], xenos::DecodeTextureFetch(fetch));
+        xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        flat[i] = FlatFetch(info.textures[i], t);
+        deep[i] = DeepFetch(info.textures[i], t);
     }
 }
 
@@ -2429,7 +2437,11 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
     if (tex && tex->swap) tex = tex->swap;
     v.Format = tex ? tex->format : DXGI_FORMAT_R8G8B8A8_UNORM;
     bool flat = FlatFetch(b, t);
-    switch (flat ? uint8_t(xenos::Dimension::D2) : b.dimension) {
+    bool deep = DeepFetch(b, t);
+    uint8_t dim = b.dimension;
+    if (flat) dim = uint8_t(xenos::Dimension::D2);
+    if (deep) dim = uint8_t(xenos::Dimension::D3);
+    switch (dim) {
         case 2:
             v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
             v.Texture3D.MipLevels = tex ? tex->levels : 1;
@@ -2444,10 +2456,11 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
             break;
     }
     // a fetch whose texture the host cannot hold reads zero, as does a dimension the texture lacks
-    // a 2D view of a cube or volume is not a valid view on the host, it reads zero instead
+    // a 2D view of a cube is not a valid view on the host, it reads zero instead; a volume is read as 3D (DeepFetch)
     bool plane = t.dimension == xenos::Dimension::D1 || t.dimension == xenos::Dimension::D2;
     bool fits = tex && (b.dimension != 3 || t.dimension == xenos::Dimension::Cube) &&
-                (b.dimension != 2 || t.dimension == xenos::Dimension::D3 || flat) && (b.dimension >= 2 || plane);
+                (b.dimension != 2 || t.dimension == xenos::Dimension::D3 || flat) &&
+                (b.dimension >= 2 || plane || deep);
     if (fits) Transition(tex->res.Get(), tex->state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     // made once, copied after
     ViewKey key{tex, uint32_t(b.dimension), v.Shader4ComponentMapping, fits};
@@ -3296,8 +3309,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.sampler_heap = true;
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
-    FlatFetches(s, s.vs->info, vs_opt.flat);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat);
+    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep);
     if (ext_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);

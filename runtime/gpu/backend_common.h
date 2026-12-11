@@ -104,6 +104,11 @@ inline bool FlatFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
     return b.dimension == uint8_t(xenos::Dimension::D3) && t.dimension == xenos::Dimension::D2;
 }
 
+// a 2D fetch whose fetch constant holds a volume: sampled as 3D
+inline bool DeepFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
+    return b.dimension == uint8_t(xenos::Dimension::D2) && t.dimension == xenos::Dimension::D3;
+}
+
 inline uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }
 
 // the title never says how tall a target is: the scissor it draws with is its height
@@ -264,8 +269,8 @@ void WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const s
 uint64_t SpanHash(const void* data, size_t n, uint64_t seed);
 uint64_t GuestHash(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels);
 DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t);
-// which of the stage's fetches are flat (FlatFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32]);
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]);
 // the window scissor in the target's pixels, within w x h
 Rect GuestScissor(const State& s, uint32_t w, uint32_t h);
 // the title's viewport over a w x h target of scale host pixels per title pixel

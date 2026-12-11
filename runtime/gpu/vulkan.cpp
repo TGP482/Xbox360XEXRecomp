@@ -2597,6 +2597,7 @@ VkImageView VulkanBackend::TextureView(const TextureBinding& b, const uint32_t f
     if (!tex || !tex->img.image) return VK_NULL_HANDLE;
     bool flat = FlatFetch(b, t);
     uint32_t dim = flat ? uint32_t(xenos::Dimension::D2) : b.dimension;
+    if (DeepFetch(b, t)) dim = uint32_t(xenos::Dimension::D3);
     bool fits = (dim != 3 || tex->cube) && (dim != 2 || tex->volume || flat);
     if (!fits) return VK_NULL_HANDLE;
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
@@ -3316,8 +3317,8 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     ShaderOptions ps_opt;
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
-    FlatFetches(s, s.vs->info, vs_opt.flat);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat);
+    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep);
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;

@@ -3427,6 +3427,15 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
                          t.height, resolve ? " resolve" : "");
             CapFetch(fetch, t);
         }
+        for (uint32_t i = 0; i < vs->info.textures.size(); i++) {
+            uint32_t fetch[6];
+            ReadFetch(s, vs->info.textures[i].fetch, fetch);
+            xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+            bool resolve = FindResolved(t, vs->info.textures[i], ShaderStage::Vertex, i) != nullptr;
+            std::fprintf(cap_, "     vtex %u fetch %u at %08X format %u %ux%u%s\n", i, vs->info.textures[i].fetch, t.base,
+                         uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
+            CapFetch(fetch, t);
+        }
     }
 }
 

@@ -300,6 +300,9 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) 
 // an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
 // texel box over every host texel there, and blurs and glows built from it keep their width at any scale
 const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size) {
+    // under 1.5 texels a pixel the pass reads 1:1, only its fetch is bigger than the target
+    float2 foot = max(abs(ddx_fine(uv)), abs(ddy_fine(uv))) * size;
+    if (max(foot.x, foot.y) < 1.5) return t.SampleLevel(s, uv, 0);
     int n = (int)ceil(1.5 * g_wide_scale);
     float2 gap = 3 * g_wide_scale / (n * size);
     float4 c = 0;

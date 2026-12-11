@@ -5,6 +5,8 @@ Device_FetchConstants = 0x400
 Device_VsConstants = 0x700
 Device_BoolConstants = 0x2700
 Device_LoopConstants = 0x2720
+# SetClipPlane 821F7A48 keeps plane i, clip space, at +i * 16 before the register shadow
+Device_ClipPlanes = 0x27A0
 # the register shadow, a bank per 0x80 registers from 0x2000
 Device_Reg2000 = 0x2800
 Device_Reg2080 = 0x2840

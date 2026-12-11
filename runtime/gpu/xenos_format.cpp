@@ -199,6 +199,19 @@ uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_byt
     return bytes >> log2_bytes;
 }
 
+// the console's 3D tiling: 32 block macro tiles over 16 rows by 4 slices, the bank flipped every 8 rows and 4 slices
+uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes) {
+    uint32_t slab = (z >> 2) * (height >> 4) + (y >> 4);
+    uint32_t macro = (slab * (pitch >> 5) + (x >> 5)) << (log2_bytes + 7);
+    uint32_t micro = ((x & 7) + ((y & 6) << 2) + ((z & 3) << 5)) << log2_bytes;
+    uint32_t offset = macro + micro;
+    uint32_t flip = ((y >> 3) ^ (z >> 2)) & 1;
+    uint32_t lane = ((x >> 3) + (flip << 1)) & 3;
+    uint32_t bytes = (offset & 15) + ((offset & 16) << 1) + ((offset & 224) << 3) + ((offset & ~255u) << 4);
+    bytes += ((y & 1) << 4) + (lane << 6) + (flip << 11);
+    return bytes >> log2_bytes;
+}
+
 namespace {
 
 constexpr uint32_t kTileBlocks = 32;
@@ -354,18 +367,23 @@ void ExpandDxt3a(const uint8_t* in, uint8_t* out, uint32_t row_pitch) {
     for (uint32_t i = 0; i < 16; i++) out[(i / 4) * row_pitch + i % 4] = uint8_t((in[i / 2] >> (i % 2 * 4) & 15) * 17);
 }
 
-const uint8_t* BlockAt(const uint8_t* src, const Level& l, const FormatInfo& fi, bool tiled, uint32_t bx,
-                       uint32_t by) {
+// z: the slice of a tiled volume, whose slices interleave from the level's address
+const uint8_t* BlockAt(const uint8_t* src, const Level& l, const FormatInfo& fi, const TextureFetch& t, uint32_t bx,
+                       uint32_t by, uint32_t z) {
     bx += l.x;
     by += l.y;
     uint32_t index = by * l.pitch_blocks + bx;
-    if (tiled) index = TiledOffset2D(bx, by, l.pitch_blocks, Log2(fi.bytes));
+    if (t.tiled && t.dimension == Dimension::D3) {
+        index = TiledOffset3D(bx, by, z, l.pitch_blocks, l.rows_blocks, Log2(fi.bytes));
+    } else if (t.tiled) {
+        index = TiledOffset2D(bx, by, l.pitch_blocks, Log2(fi.bytes));
+    }
     return src + size_t(index) * fi.bytes;
 }
 
 // the tiling keeps 16 bytes of a row together, up to 8 blocks, so blocks kept as they are copy a run at a time
 void CopyLevel(const uint8_t* src, const TextureFetch& t, const Level& l, const FormatInfo& fi, uint32_t bw,
-               uint32_t bh, uint8_t* out, uint32_t row_pitch) {
+               uint32_t bh, uint32_t z, uint8_t* out, uint32_t row_pitch) {
     uint32_t run = bw;
     if (t.tiled) run = l.x % 8 ? 1 : std::min(8u, 16u >> Log2(fi.bytes));
     // texels holding whole swap units swap a row at once
@@ -376,7 +394,7 @@ void CopyLevel(const uint8_t* src, const TextureFetch& t, const Level& l, const 
         for (uint32_t bx = 0; bx < bw; bx += run) {
             uint32_t n = std::min(run, bw - bx);
             uint8_t* o = row + size_t(bx) * fi.bytes;
-            std::memcpy(o, BlockAt(src, l, fi, t.tiled, bx, by), size_t(n) * fi.bytes);
+            std::memcpy(o, BlockAt(src, l, fi, t, bx, by, z), size_t(n) * fi.bytes);
             if (span) continue;
             for (uint32_t k = 0; k < n; k++) SwapEndian(o + size_t(k) * fi.bytes, fi.bytes, t.endian);
         }
@@ -394,15 +412,18 @@ void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint
     uint32_t expand = fi.block / fi.host_block;  // host elements across one guest block
     row_pitch = bw * expand * fi.host_bytes;
     out.assign(size_t(row_pitch) * bh * expand, 0);
-    const uint8_t* src = guest + l.address + size_t(slice) * l.face_stride;
+    const uint8_t* src = guest + l.address;
+    uint32_t z = 0;
+    if (t.tiled && t.dimension == Dimension::D3) z = slice;
+    else src += size_t(slice) * l.face_stride;
     if (fi.convert == Convert::None && expand == 1 && fi.host_bytes == fi.bytes) {
-        CopyLevel(src, t, l, fi, bw, bh, out.data(), row_pitch);
+        CopyLevel(src, t, l, fi, bw, bh, z, out.data(), row_pitch);
         return;
     }
     uint8_t block[16];
     for (uint32_t by = 0; by < bh; by++) {
         for (uint32_t bx = 0; bx < bw; bx++) {
-            std::memcpy(block, BlockAt(src, l, fi, t.tiled, bx, by), fi.bytes);
+            std::memcpy(block, BlockAt(src, l, fi, t, bx, by, z), fi.bytes);
             SwapEndian(block, fi.bytes, t.endian);
             uint8_t* o = out.data() + size_t(by) * expand * row_pitch + size_t(bx) * expand * fi.host_bytes;
             if (fi.convert == Convert::kCtx1) ExpandCtx1(block, o, row_pitch);

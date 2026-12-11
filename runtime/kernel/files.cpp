@@ -645,6 +645,8 @@ KERNEL_EXPORT(0xF0, NtReadFile) { return Transfer(a, false, false); }
 KERNEL_EXPORT(0xFF, NtWriteFile) { return Transfer(a, true, false); }
 KERNEL_EXPORT(0xF1, NtReadFileScatter) { return Transfer(a, false, true); }
 KERNEL_EXPORT(0x100, NtWriteFileGather) { return Transfer(a, true, true); }
+// (handle) cancels pending I/O; every transfer here has finished before it returns
+KERNEL_EXPORT(0x2B8, NtCancelIoFile) { return FileFromHandle(a[0]) ? kSuccess : kInvalidHandle; }
 
 namespace {
 

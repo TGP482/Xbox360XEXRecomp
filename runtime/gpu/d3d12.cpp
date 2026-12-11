@@ -228,6 +228,7 @@ struct Shown {
     ID3D12Resource* res;
     D3D12_RESOURCE_STATES* state;
     float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
+    bool planar = false;  // a 2D resolve
 };
 
 // a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
@@ -2431,7 +2432,7 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         dev_->CreateShaderResourceView(r.res.Get(), &v, at);
         // host texel i holds title position i / s, the console's texel i title position i
         float shift = r.faces > 1 ? 0 : (r.scale - 1) / 2;
-        return {r.res.Get(), &r.state, shift};
+        return {r.res.Get(), &r.state, shift, r.faces == 1};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -2607,7 +2608,8 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
             t.shown[i] = FillTextureView(b, t.fetch[i], ViewCpu(t.table + first + i), stage, i);
             D3D12_SAMPLER_DESC d = SamplerDesc(b, t.fetch[i]);
             t.samplers[i] = SamplerRun(&d, 1);
-            if (t.shown[i].shift > 0) {
+            // a 2D resolve at any scale, below 1 its shift is negative, so point reads land on whole texels at 1:1 too
+            if (t.shown[i].planar) {
                 bool point = D3D12_DECODE_MIN_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT &&
                              D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT;
                 t.resolves.slots |= 1u << i;

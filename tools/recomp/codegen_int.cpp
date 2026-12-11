@@ -534,6 +534,10 @@ bool CodeGen::EmitSystem(const Insn& i) {
 bool CodeGen::EmitTrap(const Insn& i) {
     bool word = i.op == Op::tw || i.op == Op::twi;
     if (!word && i.op != Op::td && i.op != Op::tdi) return false;
+    if (i.DebugPrint()) {
+        Line(Fmt("\tppc_debug_print(base, uint32_t(%s), uint32_t(%s));", R(3).c_str(), R(4).c_str()));
+        return true;
+    }
     std::string trap = Fmt("{ PPC_SPILL; ppc_trap(ctx, 0x%Xu, \"%s\"); }", i.addr, ppc::Name(i.op));
     if (i.Rt() == 31) {
         Line("\t" + trap);

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -330,6 +331,12 @@ void ppc_trap(PPCContext& ctx, uint32_t va, const char* what) {
     __debugbreak();
 #endif
     std::abort();
+}
+
+void ppc_debug_print(uint8_t* base, uint32_t text, uint32_t size) {
+    std::string_view s(reinterpret_cast<const char*>(base + text), size);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == '\0')) s.remove_suffix(1);
+    LOGR("DbgPrint: %.*s", int(s.size()), s.data());
 }
 
 void ppc_trace(PPCContext& ctx, uint32_t va, bool entry) {

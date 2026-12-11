@@ -260,6 +260,7 @@ inline void ppc_dcbz(uint8_t* base, uint32_t a, uint32_t line) { std::memset(bas
 PPC_HOST_API void ppc_icall(PPCContext& ctx, uint8_t* base, uint32_t target);
 PPC_HOST_API void ppc_jump_ctr(PPCContext& ctx, uint8_t* base);
 [[noreturn]] PPC_HOST_API void ppc_trap(PPCContext& ctx, uint32_t va, const char* what);
+PPC_HOST_API void ppc_debug_print(uint8_t* base, uint32_t text, uint32_t size);
 PPC_HOST_API void ppc_trace(PPCContext& ctx, uint32_t va, bool entry);
 PPC_HOST_API void ppc_syscall(PPCContext& ctx, uint8_t* base);
 PPC_HOST_API uint64_t ppc_mfspr(PPCContext& ctx, uint32_t spr);

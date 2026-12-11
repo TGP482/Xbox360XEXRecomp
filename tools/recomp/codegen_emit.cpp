@@ -20,7 +20,7 @@ bool EndsPath(const Insn& i) {
         case Op::bclr:
         case Op::bcctr: return !i.Link() && Always(i.Bo());
         case Op::tw:
-        case Op::twi: return i.Rt() == 31;
+        case Op::twi: return i.Rt() == 31 && !i.DebugPrint();
         default: return false;
     }
 }

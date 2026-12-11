@@ -549,6 +549,9 @@ struct Insn {
     uint32_t Vd128() const { return Bits(21, 5) | Bits(2, 2) << 5; }
     uint32_t Va128() const { return Bits(16, 5) | Bits(10, 1) << 6 | Bits(5, 1) << 5; }
     uint32_t Vb128() const { return Bits(11, 5) | Bits(0, 2) << 5; }
+
+    // twi 31, r0, 20: the kernel prints r4 bytes at r3 and carries on
+    bool DebugPrint() const { return word == 0x0FE00014; }
 };
 
 // assembly text for comments in the generated code

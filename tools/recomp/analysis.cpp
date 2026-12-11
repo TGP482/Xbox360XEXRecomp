@@ -26,7 +26,7 @@ bool EndsPath(const Insn& i) {
         case Op::bclr:
         case Op::bcctr: return !i.Link() && Always(i.Bo());
         case Op::tw:
-        case Op::twi: return i.Rt() == 31;  // trap whatever the operands
+        case Op::twi: return i.Rt() == 31 && !i.DebugPrint();  // trap whatever the operands
         default: return false;
     }
 }

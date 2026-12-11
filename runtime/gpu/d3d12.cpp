@@ -2444,8 +2444,10 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
             break;
     }
     // a fetch whose texture the host cannot hold reads zero, as does a dimension the texture lacks
+    // a 2D view of a cube or volume is not a valid view on the host, it reads zero instead
+    bool plane = t.dimension == xenos::Dimension::D1 || t.dimension == xenos::Dimension::D2;
     bool fits = tex && (b.dimension != 3 || t.dimension == xenos::Dimension::Cube) &&
-                (b.dimension != 2 || t.dimension == xenos::Dimension::D3 || flat);
+                (b.dimension != 2 || t.dimension == xenos::Dimension::D3 || flat) && (b.dimension >= 2 || plane);
     if (fits) Transition(tex->res.Get(), tex->state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     // made once, copied after
     ViewKey key{tex, uint32_t(b.dimension), v.Shader4ComponentMapping, fits};
@@ -3039,29 +3041,27 @@ void D3D12Backend::BindFloats(uint32_t root, const uint8_t* be, const uint64_t (
         }
     }
     if (!same) {
-        // only the span the shaders read goes up; the view's base sits where constant 0 would be
-        uint32_t lo = 0;
-        uint32_t hi = 0;
+        // the view's base is constant 0 and must lie inside the buffer: room up to the last block read, only the read
+        // blocks written
+        uint32_t end = kBlock;
         if (read[0] | read[1]) {
-            lo = read[0] ? std::countr_zero(read[0]) : 64 + std::countr_zero(read[1]);
-            hi = read[1] ? 128 - std::countl_zero(read[1]) : 64 - std::countl_zero(read[0]);
+            uint32_t hi = read[1] ? 128 - std::countl_zero(read[1]) : 64 - std::countl_zero(read[0]);
+            end = hi * kBlock;
         }
-        uint32_t start = lo * kBlock / kCbAlign * kCbAlign;
-        uint32_t end = std::max(hi * kBlock, start + kBlock);
-        Alloc a = Upload(end - start, kCbAlign);
+        Alloc a = Upload(end, kCbAlign);
         for (uint32_t w = 0; w < 2; w++) {
             for (uint64_t m = read[w]; m; m &= m - 1) {
                 uint32_t at = (w * 64 + uint32_t(std::countr_zero(m))) * kBlock;
                 for (uint32_t i = 0; i < kBlock; i += 4) {
                     uint32_t v = Be32(be + at + i);
-                    std::memcpy(a.cpu + at - start + i, &v, 4);
+                    std::memcpy(a.cpu + at + i, &v, 4);
                 }
                 std::memcpy(L().const_last[root] + at, be + at, kBlock);
             }
         }
         held[0] = read[0];
         held[1] = read[1];
-        L().const_gpu[root] = a.gpu - start;
+        L().const_gpu[root] = a.gpu;
     }
     D3D12_GPU_VIRTUAL_ADDRESS gpu = L().const_gpu[root];
     if (Latch(L().binds.roots[root], gpu)) L().cl->SetGraphicsRootConstantBufferView(root, gpu);

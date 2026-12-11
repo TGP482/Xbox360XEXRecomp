@@ -73,6 +73,7 @@ struct ShaderOptions {
     bool deep[32] = {};  // per ShaderInfo::textures entry: a 2D fetch whose texture is 3D, sampled as 3D
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
+    bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
 };
 constexpr uint32_t kSamplerHeapSlots = 2048;  // D3D12's most shader visible samplers
 constexpr uint32_t kMotionTarget = 4;  // past the title's four

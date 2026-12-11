@@ -1193,9 +1193,8 @@ VOut main(uint id : SV_VertexID) {
         // D3D9's sprite coordinates, 0 at the top left
         v.sprite = kCorners[corner] * float2(0.5, -0.5) + 0.5;
     }
-    // depth stored reversed
-    pos.z = pos.w - pos.z;
-    v.pos = pos;
+)" + std::string(opt_.title_depth ? "" : "    // depth stored reversed\n    pos.z = pos.w - pos.z;\n") +
+               R"(    v.pos = pos;
     v.o = o;
     return v;
 }
@@ -1251,7 +1250,7 @@ POut main(PIn i) {
     for (uint32_t i = 0; i < kColorTargets; i++) {
         if (info_.exports >> i & 1) s += F("    o.c%u = oC[%u];\n", i, i);
     }
-    if (info_.writes_depth) s += "    o.depth = 1 - oDepth;\n";
+    if (info_.writes_depth) s += opt_.title_depth ? "    o.depth = oDepth;\n" : "    o.depth = 1 - oDepth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    o.c0 = 0;\n";
     s += "    return o;\n}\n";
     return s;

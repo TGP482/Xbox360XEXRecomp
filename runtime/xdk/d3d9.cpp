@@ -25,6 +25,7 @@
 
 #include "app/app.h"
 #include "gpu/backend.h"
+#include "gpu/compiler.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
@@ -1452,12 +1453,44 @@ HLE_FUNC(D3DDevice_Resolve) {
 }
 
 #ifdef SUB_D3DTexture_LockRect
+#ifdef SUB_D3DTexture_UnlockRect
+// level 0 of each locked texture as its lock found it
+std::unordered_map<uint32_t, uint64_t> g_locked;
+
+uint64_t LevelHash(uint32_t texture) {
+    uint32_t fetch[6];
+    for (uint32_t i = 0; i < 6; i++) fetch[i] = R32(texture + XDK_Texture_FetchConstant + i * 4);
+    xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+    xenos::Level l = xenos::Levels(t)[0];
+    size_t bytes = size_t(l.pitch_blocks) * l.rows_blocks * xenos::Info(t.format).bytes;
+    return gpu::Hash64(HostPtr(l.address), bytes);
+}
+#endif
+
 // (texture, level, locked rect, rect, flags): the CPU reads level 0 from now on, so its resolves reach guest memory
 HLE_AFTER(D3DTexture_LockRect) {
     if (!a[0] || a[1]) return;
     gpu::CopyArgs c;
     SurfaceFetch(a[0], c.src);
     std::lock_guard lock(g_lock);
+    Backend()->Copy(c);
+#ifdef SUB_D3DTexture_UnlockRect
+    g_locked[a[0]] = LevelHash(a[0]);
+#endif
+}
+#endif
+
+#if defined(SUB_D3DTexture_LockRect) && defined(SUB_D3DTexture_UnlockRect)
+// (texture, level): level 0 changed since the lock, the CPU wrote it, so its resolve gives way to guest memory
+HLE_AFTER(D3DTexture_UnlockRect) {
+    std::lock_guard lock(g_lock);
+    auto it = g_locked.find(a[0]);
+    if (a[1] || it == g_locked.end()) return;
+    bool wrote = LevelHash(a[0]) != it->second;
+    g_locked.erase(it);
+    if (!wrote) return;
+    gpu::CopyArgs c;
+    SurfaceFetch(a[0], c.dst);
     Backend()->Copy(c);
 }
 #endif

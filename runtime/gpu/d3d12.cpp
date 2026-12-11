@@ -3583,6 +3583,12 @@ void D3D12Backend::Copy(const CopyArgs& c) {
         LatchCpuRead(c.src);
         return;
     }
+    // no source: the CPU wrote dst, guest memory holds it again and a read back would land on what it wrote
+    if (!src.base) {
+        DropResolved(dst.base);
+        cpu_reads_.erase(dst.base);
+        return;
+    }
     if (dst.mip_min || src.base == dst.base) return;
     std::vector<uint64_t> keys;  // the source's resolves, one per target key
     for (auto& [key, r] : resolved_) {

@@ -2778,7 +2778,6 @@ D3D12_RECT D3D12Backend::HostRect(const Rect& r, float scale) const {
 // the topology of a primitive type the host draws as the title gives it; false for the ones made lists
 bool DirectTopology(uint32_t prim, D3D12_PRIMITIVE_TOPOLOGY& topo) {
     switch (prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; return true;
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; return true;
         case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; return true;
         case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; return true;
@@ -2890,7 +2889,14 @@ bool D3D12Backend::UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& to
     std::vector<uint32_t>& out = L().index_out;
     out.clear();
     switch (a.prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; break;
+        case kPrimPointList:
+            // a quad a point, its corner in the index's low 3 bits for the vertex shader
+            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            for (uint32_t v : src) {
+                if (v == 0xFFFFFFFF) continue;
+                for (uint32_t c = 0; c < 6; c++) out.push_back(v << 3 | c);
+            }
+            break;
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
         case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
         case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
@@ -2921,6 +2927,7 @@ bool D3D12Backend::UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& to
     max = 0;
     for (uint32_t v : list) {
         if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
+        if (a.prim == kPrimPointList) v >>= 3;
         min = std::min(min, v);
         max = std::max(max, v);
     }
@@ -3341,6 +3348,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
         BindTargets(s, ps_info, k, bound);
     }
     FillKeyStates(s, bound.scale, k);
+    // a point's quad faces either way
+    if (a.prim == kPrimPointList) k.su_mode &= ~3u;
     if (!k.ds_format) k.depth_control = 0;
     D3D12_PRIMITIVE_TOPOLOGY topo;
     uint32_t count = 0;
@@ -3362,6 +3371,18 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     FillDrawConstants(s, bound, c);
     c.base_vertex = a.base_vertex;
+    // PA_SU_POINT_SIZE (height low, width high) and PA_SU_POINT_MINMAX hold radii in 12.4
+    if (a.prim == kPrimPointList) {
+        uint32_t size = s.Reg(kPaSuPointSize);
+        uint32_t limit = s.Reg(kPaSuPointMinmax);
+        c.points = 1;
+        c.point_size[0] = Bits(size, 16, 16) / 8.0f;
+        c.point_size[1] = Bits(size, 0, 16) / 8.0f;
+        c.point_limit[0] = Bits(limit, 0, 16) / 8.0f;
+        c.point_limit[1] = Bits(limit, 16, 16) / 8.0f;
+        c.point_ndc[0] = 2.0f / bound.w;
+        c.point_ndc[1] = 2.0f / bound.h;
+    }
     std::copy(std::begin(L().draw_samplers[0]), std::end(L().draw_samplers[0]), c.vs_samplers);
     std::copy(std::begin(L().draw_samplers[1]), std::end(L().draw_samplers[1]), c.ps_samplers);
     c.resolved_ps = L().draw_resolves[1].slots;

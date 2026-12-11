@@ -33,6 +33,8 @@ enum : uint32_t {
     kPaSuScModeCntl = 0x2205,
     kPaClVteCntl = 0x2206,
     kRbBlendControl1 = 0x2209,  // then 2 and 3
+    kPaSuPointSize = 0x2280,
+    kPaSuPointMinmax = 0x2281,
     kPaSuVtxCntl = 0x2302,
     kPaSuPolyOffsetFrontScale = 0x2380,  // then front offset, back scale, back offset
     kRegCount = 0x400,

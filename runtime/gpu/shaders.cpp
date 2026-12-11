@@ -266,6 +266,7 @@ enum : uint32_t { kDim1D = 0, kDim2D = 1, kDim3D = 2, kDimCube = 3 };
 
 // export registers
 constexpr uint32_t kExportPosition = 62;
+constexpr uint32_t kExportPointSize = 63;  // x the point's diameter
 constexpr uint32_t kExportDepth = 61;
 constexpr uint32_t kMemExportFirst = 32;
 constexpr uint32_t kMemExportLast = 37;
@@ -323,6 +324,10 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     uint g_point_ps;
     uint g_wide_ps;
     float g_wide_scale;
+    uint g_points;
+    float2 g_point_size;
+    float2 g_point_limit;
+    float2 g_point_ndc;
 };
 
 static float4 r[64];
@@ -385,6 +390,7 @@ const char* kVertexPrelude = R"(cbuffer Fetch : register(b3) { uint4 g_vfetch[32
 ByteAddressBuffer g_vertices : register(t0, space1);
 
 static float4 o_pos;
+static float4 o_pts;
 static float4 o[16];
 
 uint Swap(uint v, uint endian) {
@@ -751,6 +757,9 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
     std::string target;
     if (!Pixel() && d == kExportPosition) {
         target = "o_pos";
+    } else if (!Pixel() && d == kExportPointSize) {
+        target = "o_pts";
+        info_.writes_point_size = true;
     } else if (!Pixel() && d < kInterpolators) {
         target = F("o[%u]", opt_.export_map[d] & 15);
         info_.exports |= 1u << (opt_.export_map[d] & 15);
@@ -1148,11 +1157,19 @@ std::string Translator::Entry() const {
 struct VOut {
     float4 pos : SV_Position;
     float4 o[16] : TEXCOORD0;
+    float2 sprite : TEXCOORD16;
     float4 clip0 : SV_ClipDistance0;
     float2 clip1 : SV_ClipDistance1;
 };
 
+// a point's quad corners, two triangles of one winding
+static const float2 kCorners[6] = {float2(-1, 1), float2(1, 1), float2(-1, -1),
+                                    float2(-1, -1), float2(1, 1), float2(1, -1)};
+
 VOut main(uint id : SV_VertexID) {
+    // a point's index carries its corner in the low 3 bits
+    uint corner = g_points ? id & 7 : 0;
+    if (g_points) id >>= 3;
     // SV_VertexID leaves out the draw's base vertex
     r[0].x = float(int(id) + g_base_vertex);
     Run();
@@ -1167,6 +1184,14 @@ VOut main(uint id : SV_VertexID) {
     v.clip0 = float4(dot(pos, g_clip[0]), dot(pos, g_clip[1]), dot(pos, g_clip[2]), dot(pos, g_clip[3]));
     v.clip1 = float2(dot(pos, g_clip[4]), dot(pos, g_clip[5]));
     pos.xyz = pos.xyz * g_ndc_scale.xyz + g_ndc_offset.xyz * pos.w;
+    v.sprite = 0;
+    if (g_points) {
+        float2 size = )" + std::string(info_.writes_point_size ? "clamp(o_pts.x, g_point_limit.x, g_point_limit.y)"
+                                                             : "g_point_size") + R"(;
+        pos.xy += kCorners[corner] * size * 0.5 * g_point_ndc * pos.w;
+        // D3D9's sprite coordinates, 0 at the top left
+        v.sprite = kCorners[corner] * float2(0.5, -0.5) + 0.5;
+    }
     // depth stored reversed
     pos.z = pos.w - pos.z;
     v.pos = pos;
@@ -1179,6 +1204,7 @@ VOut main(uint id : SV_VertexID) {
 struct PIn {
     float4 pos : SV_Position;
     float4 v[16] : TEXCOORD0;
+    float2 sprite : TEXCOORD16;
     bool front : SV_IsFrontFace;
 };
 
@@ -1200,7 +1226,7 @@ POut main(PIn i) {
     // VPOS as whole pixels, VFACE in the sign of x as the console hands them over
     if (opt_.vpos_reg >= 0) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
-        s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n", opt_.vpos_reg & 63);
+        s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }
     if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
     s += "    Run();\n";

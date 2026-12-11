@@ -53,6 +53,7 @@ struct ShaderInfo {
     std::vector<VertexFetch> fetches;
     uint32_t exports = 0;  // vertex: interpolators written, pixel: colour targets
     bool writes_depth = false;
+    bool writes_point_size = false;  // vertex: exports a point diameter
     bool kills = false;
     bool memexport = false;  // left out
     bool fetch_anywhere = false;  // vertex: a fetch reads at an index the shader computed, not its own
@@ -146,7 +147,11 @@ struct DrawConstants {
     uint32_t point_ps;  // of resolved_ps, those sampled point filtered
     uint32_t wide_ps;   // pixel textures read into a smaller target, each tap averaged over the console's texels
     float wide_scale;   // host texels per title texel of those
-    uint32_t unused[1];  // cbuffer arrays start on 16 bytes
+    uint32_t points;    // a point list drawn as quads, 6 vertices a point
+    float point_size[2];   // PA_SU_POINT_SIZE diameter, title pixels
+    float point_limit[2];  // PA_SU_POINT_MINMAX, the diameter a vertex shader's size is held to
+    float point_ndc[2];    // clip units per title pixel
+    uint32_t unused[2];  // cbuffer arrays start on 16 bytes
 };
 
 // b3, per fetch instruction

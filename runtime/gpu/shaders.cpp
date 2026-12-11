@@ -289,12 +289,13 @@ cbuffer Draw : register(b2) {
     uint g_vtx_fmt;
 )";
 // a point sampled resolve of s host texels per title texel: the texel the console picks for this pixel's title pixel,
-// then the host texel in it this pixel sits at, so point filtered passes stay exact at any scale
+// then the host texel in it this pixel sits at, so point filtered passes stay exact at any scale. A 1:1 copy samples
+// exactly on title texel edges; 1/1024 texel takes in the host's interpolation error there
 const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
     float2 at = floor(g_pixel);
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
-    float2 title = floor((uv - back) * size / s);
+    float2 title = floor((uv - back) * size / s + 1.0 / 1024);
     return (title * s + 0.5) / size + back;
 }
 )";

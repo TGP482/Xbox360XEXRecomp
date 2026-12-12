@@ -74,6 +74,7 @@ struct ShaderOptions {
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
+    uint8_t unused[3] = {};  // size a multiple of 8, as titles write options as bytes
 };
 constexpr uint32_t kSamplerHeapSlots = 2048;  // D3D12's most shader visible samplers
 constexpr uint32_t kMotionTarget = 4;  // past the title's four

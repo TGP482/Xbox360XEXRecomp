@@ -3067,7 +3067,6 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
     D3D_PRIMITIVE_TOPOLOGY direct;
     if (a.indices && DirectTopology(a.prim, direct)) {
         switch (a.prim) {
-            case kPrimPointList: topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
             case kPrimLineList: topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
             case kPrimLineStrip: topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
             case kPrimTriangleStrip: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
@@ -3095,7 +3094,14 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
     std::vector<uint32_t>& out = index_out_;
     out.clear();
     switch (a.prim) {
-        case kPrimPointList: topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
+        case kPrimPointList:
+            // a quad a point, its corner in the index's low 3 bits for the vertex shader
+            topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            for (uint32_t v : src) {
+                if (v == 0xFFFFFFFF) continue;
+                for (uint32_t c = 0; c < 6; c++) out.push_back(v << 3 | c);
+            }
+            break;
         case kPrimLineList: topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
         case kPrimLineStrip: topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
         case kPrimTriangleStrip: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
@@ -3126,6 +3132,7 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
     max = 0;
     for (uint32_t v : list) {
         if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
+        if (a.prim == kPrimPointList) v >>= 3;
         min = std::min(min, v);
         max = std::max(max, v);
     }
@@ -3391,10 +3398,13 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         BindTargets(s, ps_info, bound);
     }
     FillKeyStates(s, bound.scale, k);
+    // a point's quad faces either way
+    if (a.prim == kPrimPointList) k.su_mode &= ~3u;
     if (!bound.ds) k.depth_control = 0;
     DrawConstants c{};
     FillDrawConstants(s, bound.w, bound.h, bound.scale, c);
     c.base_vertex = a.base_vertex;
+    if (a.prim == kPrimPointList) FillPointConstants(s, c);
     c.resolved_ps = draw_resolves_.slots;
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
@@ -3452,6 +3462,15 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
             bool resolve = FindResolved(t, ps_info.textures[i]) != nullptr;
             std::fprintf(cap_, "     tex %u at %08X format %u %ux%u%s\n", i, t.base, uint32_t(t.format), t.width,
                          t.height, resolve ? " resolve" : "");
+            CapFetch(cap_, fetch, t);
+        }
+        for (uint32_t i = 0; i < vs->info.textures.size(); i++) {
+            uint32_t fetch[6];
+            ReadFetch(s, vs->info.textures[i].fetch, fetch);
+            xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+            bool resolve = FindResolved(t, vs->info.textures[i]) != nullptr;
+            std::fprintf(cap_, "     vtex %u fetch %u at %08X format %u %ux%u%s\n", i, vs->info.textures[i].fetch,
+                         t.base, uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
         }
     }

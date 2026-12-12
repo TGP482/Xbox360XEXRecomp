@@ -1659,7 +1659,14 @@ bool D3D11Backend::UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo
     std::vector<uint32_t>& out = index_out_;
     out.clear();
     switch (a.prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; break;
+        case kPrimPointList:
+            // a quad a point, its corner in the index's low 3 bits for the vertex shader
+            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            for (uint32_t v : src) {
+                if (v == 0xFFFFFFFF) continue;
+                for (uint32_t c = 0; c < 6; c++) out.push_back(v << 3 | c);
+            }
+            break;
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
         case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
         case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
@@ -1690,6 +1697,7 @@ bool D3D11Backend::UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo
     max = 0;
     for (uint32_t v : list) {
         if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
+        if (a.prim == kPrimPointList) v >>= 3;
         min = std::min(min, v);
         max = std::max(max, v);
     }
@@ -1852,6 +1860,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     // saving the last target drew passes over what this draw set
     if (cap_ && bound.rt && CapStep(bound.rt)) BindTargets(s, ps_info, k, bound);
     FillKeyStates(s, bound.scale, k);
+    // a point's quad faces either way
+    if (a.prim == kPrimPointList) k.su_mode &= ~3u;
     if (!bound.ds) k.depth_control = 0;
     // the draw's uploads fit before either ring starts over
     Reserve(data_, kDrawData);
@@ -1871,6 +1881,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     FillDrawConstants(s, bound.w, bound.h, bound.scale, c);
     c.base_vertex = a.base_vertex;
+    if (a.prim == kPrimPointList) FillPointConstants(s, c);
     c.resolved_ps = draw_resolves_.slots;
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
@@ -1916,6 +1927,15 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
             bool resolve = FindResolved(t, ps_info.textures[i]) != nullptr;
             std::fprintf(cap_, "     tex %u at %08X format %u %ux%u%s\n", i, t.base, uint32_t(t.format), t.width,
                          t.height, resolve ? " resolve" : "");
+            CapFetch(cap_, fetch, t);
+        }
+        for (uint32_t i = 0; i < vs->info.textures.size(); i++) {
+            uint32_t fetch[6];
+            ReadFetch(s, vs->info.textures[i].fetch, fetch);
+            xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+            bool resolve = FindResolved(t, vs->info.textures[i]) != nullptr;
+            std::fprintf(cap_, "     vtex %u fetch %u at %08X format %u %ux%u%s\n", i, vs->info.textures[i].fetch,
+                         t.base, uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
         }
     }

@@ -147,9 +147,9 @@ inline uint64_t TargetMapKey(uint32_t base, uint32_t format, uint32_t samples, b
     return k ^ key * 0x9E3779B97F4A7C15ull;
 }
 
-// a pixel is in the rect when its centre is, as the scaled geometry rasterizes, so tiles meet without a gap
+// host pixel i holds title position i / scale, as the scaled geometry rasterizes, so tiles meet without a gap
 inline RECT HostRect(const Rect& r, float scale) {
-    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale - 0.5f)); };
+    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale)); };
     return {edge(r.x1), edge(r.y1), edge(r.x2), edge(r.y2)};
 }
 
@@ -299,6 +299,8 @@ Rect GuestScissor(const State& s, uint32_t w, uint32_t h);
 bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]);
 // the title's viewport over a w x h target of scale host pixels per title pixel
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c);
+// a point list drawn as quads: its size and limits
+void FillPointConstants(const State& s, DrawConstants& c);
 // the topology of a primitive type the host draws as the title gives it; false for the ones made lists
 bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo);
 // 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts

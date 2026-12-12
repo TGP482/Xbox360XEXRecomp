@@ -91,7 +91,6 @@ void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool dee
 
 bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo) {
     switch (prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; return true;
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; return true;
         case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; return true;
         case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; return true;
@@ -163,8 +162,9 @@ bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]) {
 
 // the title's viewport over a w x h target: window = ndc * scale + offset, mapped to the host's ndc
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c) {
-    float w = float(width);
-    float h = float(height);
+    // title pixels under the host viewport, which ends on a whole host pixel
+    float w = std::ceil(width * scale) / scale;
+    float h = std::ceil(height * scale) / scale;
     uint32_t vte = s.Reg(kPaClVteCntl);
     auto vp = [&](uint32_t i, float fallback) { return Bits(vte, i, 1) ? s.RegF(kPaClVportXScale + i) : fallback; };
     float xs = vp(0, 1);
@@ -193,6 +193,8 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
     c.ndc_offset[0] = xo * 2 / w - 1;
     c.ndc_offset[1] = 1 - yo * 2 / h;
     c.ndc_offset[2] = zo;
+    c.point_ndc[0] = 2 / w;
+    c.point_ndc[1] = 2 / h;
     uint32_t cc = s.Reg(kRbColorControl);
     c.alpha_func = Bits(cc, 3, 1) ? Bits(cc, 0, 3) : 7;
     c.alpha_ref = s.RegF(kRbAlphaRef);
@@ -205,6 +207,17 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         if (on) std::memcpy(c.clip[i], s.clip_planes[i], sizeof(c.clip[i]));
     }
     for (uint32_t i = 0; i < 4; i++) c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
+}
+
+// PA_SU_POINT_SIZE (height low, width high) and PA_SU_POINT_MINMAX hold radii in 12.4
+void FillPointConstants(const State& s, DrawConstants& c) {
+    uint32_t size = s.Reg(kPaSuPointSize);
+    uint32_t limit = s.Reg(kPaSuPointMinmax);
+    c.points = 1;
+    c.point_size[0] = Bits(size, 16, 16) / 8.0f;
+    c.point_size[1] = Bits(size, 0, 16) / 8.0f;
+    c.point_limit[0] = Bits(limit, 0, 16) / 8.0f;
+    c.point_limit[1] = Bits(limit, 16, 16) / 8.0f;
 }
 
 // 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts, in one branch free pass

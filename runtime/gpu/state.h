@@ -130,6 +130,8 @@ struct ResolveArgs {
     uint32_t dst_face = 0;
     bool swap = false;   // red and blue exchanged on the way
     int32_t exp_bias = 0;  // colour scaled by 2 to this power on the way
+    uint32_t dst_number = 0;  // RB_COPY_DEST_INFO number: 0 unorm, 1 snorm, 2 uint, 3 sint
+    int32_t dst_exp_adjust = 0;  // the destination fetch's, integer texels read times 2 to it
     uint32_t clear = 0;  // kClear* after the copy
     float clear_color[4] = {};
     float clear_z = 1;

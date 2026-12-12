@@ -172,6 +172,7 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         bool on = Bits(clip, i, 1) && !Bits(clip, 16, 1);
         if (on) std::memcpy(c.clip[i], s.clip_planes[i], sizeof(c.clip[i]));
     }
+    for (uint32_t i = 0; i < 4; i++) c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
 }
 
 // 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts, in one branch free pass

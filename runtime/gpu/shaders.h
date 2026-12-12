@@ -154,6 +154,7 @@ struct DrawConstants {
     float point_limit[2];  // PA_SU_POINT_MINMAX, the diameter a vertex shader's size is held to
     float point_ndc[2];    // clip units per title pixel
     uint32_t unused[2];  // cbuffer arrays start on 16 bytes
+    float color_exp[4];  // each colour target's RB_COLOR_INFO exponent bias, its output times 2 to it
 };
 
 // b3, per fetch instruction

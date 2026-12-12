@@ -1296,6 +1296,11 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     r.swap = (R32(f + 12) >> 1 & 7) != 0;
     // the library moves flags bits 26 to 31 into RB_COPY_DEST_INFO's signed exponent bias
     r.exp_bias = int32_t(c.flags) >> 26;
+    // as the library: fetch dword 3 bit 0 integer texels, dword 0 bits 2 to 3 the first component's sign
+    uint32_t d3 = R32(f + 12);
+    bool is_signed = (R32(f) >> 2 & 3) == 1;
+    r.dst_number = (d3 & 1 ? 2 : 0) + is_signed;
+    r.dst_exp_adjust = int32_t(d3 << 13) >> 26;
     uint32_t width = (d2 & 0x1FFF) + 1;
     r.dst_height = (d2 >> 13 & 0x1FFF) + 1;
     // the copy spans the texture as its fetch reads it, not the pitch past its width

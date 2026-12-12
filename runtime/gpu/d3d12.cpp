@@ -500,7 +500,7 @@ struct Query {
 };
 
 const char* kResolveHlsl = R"(
-cbuffer R : register(b0) { float4 src_rect; float4 opts; };
+cbuffer R : register(b0) { float4 src_rect; float4 opts; float4 ints; };
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
@@ -532,6 +532,8 @@ float4 ps(O i) : SV_Target {
     c = opts.y != 0 ? 1 - c.xxxx : c;
     c.rgb *= opts.z != 0 ? opts.z : 1;
     c *= opts.w != 0 ? opts.w : 1;
+    // integer texels: the raw value in the format's range, times the fetch's exponent adjust
+    if (ints.z != 0) c = round(clamp(c, ints.x, ints.y)) * ints.z;
     return c;
 }
 )";
@@ -2745,6 +2747,7 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         bool on = Bits(clip, i, 1) && !Bits(clip, 16, 1);
         if (on) std::memcpy(c.clip[i], s.clip_planes[i], sizeof(c.clip[i]));
     }
+    for (uint32_t i = 0; i < 4; i++) c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
 }
 
 // the window scissor in the target's pixels, within w x h
@@ -3472,6 +3475,38 @@ void D3D12Backend::Clear(const State& s, uint32_t flags, const float color[4], f
     if (flags & (kClearZ | kClearStencil)) clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
 }
 
+// integer formats the host holds as floats, the value an integer fetch reads
+struct IntegerTexels {
+    DXGI_FORMAT host;  // the format's own
+    DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
+    uint32_t bits;
+};
+constexpr IntegerTexels kIntegerTexels[] = {
+    {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, 8},
+    {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R32G32_FLOAT, 8},
+    {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, 8},
+    {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_FLOAT, 16},
+    {DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R32G32_FLOAT, 16},
+    {DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, 16},
+};
+
+// an integer destination: the host format holding it and the resolve shader's ints (range, exponent adjust)
+bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]) {
+    if (r.dst_number < 2) return false;
+    DXGI_FORMAT host = xenos::Info(xenos::TexFormat(r.dst_format)).host;
+    for (const IntegerTexels& e : kIntegerTexels) {
+        if (e.host != host) continue;
+        bool is_signed = r.dst_number == 3;
+        float top = std::exp2(float(is_signed ? e.bits - 1 : e.bits));
+        held = e.held;
+        ints[0] = is_signed ? -top : 0;
+        ints[1] = top - 1;
+        ints[2] = std::exp2(float(r.dst_exp_adjust));
+        return true;
+    }
+    return false;
+}
+
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
 void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
     g_perf.resolves++;
@@ -3494,7 +3529,10 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), fi.host, w, h, r.dst_faces);
+        DXGI_FORMAT host = fi.host;
+        float ints[4] = {};
+        IntegerResolve(r, host, ints);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, r.dst_faces);
         dst.copied = -1;
         if (dst.res) CopyResolve(*src, dst, r);
         if (cap_ && dst.res) CapRaw(dst, std::to_string(cap_i_ - 1) + "_raw_" + std::to_string(r.dst_base));
@@ -3744,7 +3782,11 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     float sy = r.rect.y1 * ss + (to.top - r.dst_y * scale_) * k;
     float sw = (to.right - to.left) * k;
     float sh = (to.bottom - to.top) * k;
-    float cb[8] = {sx, sy, sw, sh, float(src.samples), src.depth ? 1.0f : 0.0f, 0, bias};
+    DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
+    float ints[4] = {};
+    if (!src.depth) IntegerResolve(r, held, ints);
+    float cb[12] = {sx, sy, sw, sh, float(src.samples), src.depth ? 1.0f : 0.0f, 0, bias,
+                    ints[0], ints[1], ints[2], ints[3]};
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(dst.view);
     if (dst.faces > 1) {

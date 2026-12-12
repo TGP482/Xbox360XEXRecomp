@@ -330,6 +330,7 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     float2 g_point_size;
     float2 g_point_limit;
     float2 g_point_ndc;
+    float4 g_color_exp;
 };
 
 static float4 r[64];
@@ -1335,7 +1336,7 @@ POut main(PIn i) {
     }
     s += "    POut o;\n";
     for (uint32_t i = 0; i < kColorTargets; i++) {
-        if (info_.exports >> i & 1) s += F("    o.c%u = oC[%u];\n", i, i);
+        if (info_.exports >> i & 1) s += F("    o.c%u = oC[%u] * exp2(g_color_exp[%u]);\n", i, i, i);
     }
     if (info_.writes_depth) s += opt_.title_depth ? "    o.depth = oDepth;\n" : "    o.depth = 1 - oDepth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    o.c0 = 0;\n";

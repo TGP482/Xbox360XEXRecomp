@@ -446,7 +446,7 @@ struct Image {
     uint32_t levels = 1;
     uint32_t layer_count = 1;
     uint32_t samples = 1;
-    // views of other swizzles or kinds, made as fetches ask
+    // views of other swizzles or kinds, made as fetches ask, and of single levels as attachments
     std::unordered_map<uint64_t, VkImageView> swizzled;
 };
 
@@ -526,6 +526,7 @@ struct Resolved {
     uint32_t height = 0;
     float scale = 1;  // host texels per title texel
     uint32_t faces = 1;
+    uint32_t levels = 1;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
 };
 
@@ -626,7 +627,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 // the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
 // multisampled, a depth reversed back; blit samples with taps per axis, gamma encoding when asked
 const char* kPassHlsl = R"(
-cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; };
+cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 ints; };
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
@@ -663,6 +664,8 @@ float4 resolve(O i) : SV_Target {
     c = opts.y != 0 ? 1 - c.xxxx : c;
     c.rgb *= opts.z != 0 ? opts.z : 1;
     c *= opts.w != 0 ? opts.w : 1;
+    // integer texels: the raw value in the format's range, times the fetch's exponent adjust
+    if (ints.z != 0) c = round(clamp(c, ints.x, ints.y)) * ints.z;
     return Swizzle(c);
 }
 #if !MS
@@ -687,6 +690,7 @@ struct PassConstants {
     float opts[4] = {};
     uint32_t swizzle[4] = {kIdentitySwizzle};
     float colour[4] = {};
+    float ints[4] = {};  // an integer resolve's range and exponent adjust (IntegerResolve)
 };
 
 enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Count };
@@ -832,6 +836,7 @@ private:
     Alloc Take(ChunkRing& ring, VkDeviceSize size, VkDeviceSize align, VkDeviceSize reach = 0);
     void ReserveData(VkDeviceSize size);
     VkImageView View(Image& img, VkImageViewType type, uint32_t swizzle, VkFormat format = VK_FORMAT_UNDEFINED);
+    VkImageView AttachView(Image& img, uint32_t level, uint32_t layer);
 
     // recording
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
@@ -848,8 +853,9 @@ private:
     void WaitValue(uint64_t v);
     void Transition(Image& img, VkImageLayout to);
     void UploadTransition(Image& img, VkImageLayout to);
-    void BeginRendering(Image* const colors[kColorSlots], const VkImageView views[kColorSlots], Image* depth);
-    void BeginRendering(Image& color, VkImageView view);
+    void BeginRendering(Image* const colors[kColorSlots], const VkImageView views[kColorSlots], Image* depth,
+                        uint32_t level = 0);
+    void BeginRendering(Image& color, VkImageView view, uint32_t level = 0);
     void EndRendering();
     void HostBarrier();
     void SetViewport(float x, float y, float w, float h);
@@ -885,7 +891,7 @@ private:
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b);
-    VkImageView TextureView(const TextureBinding& b, const uint32_t fetch[6]);
+    VkImageView TextureView(const TextureBinding& b, const uint32_t fetch[6], const Resolved** resolve = nullptr);
     Texture* EnsureTexture(const xenos::TextureFetch& t);
     bool MakeTexture(Texture& tex, const xenos::TextureFetch& t);
     Texture* FrameTexture(const uint32_t fetch[6], const xenos::TextureFetch& t);
@@ -926,7 +932,7 @@ private:
 
     // resolves, copies and present
     Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
-                             uint32_t faces = 1);
+                             uint32_t faces = 1, uint32_t levels = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void DropResolvedImage(Resolved& r);
@@ -936,7 +942,8 @@ private:
     void ReadBackResolve(CpuRead& read, Resolved& from);
     void LandCpuReads();
     void RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat dst_format, VkImageView src,
-                 const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1);
+                 const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1,
+                 uint32_t level = 0);
     bool ResizeSwap();
     bool Acquire(uint32_t& index);
     void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, uint32_t index);
@@ -1143,6 +1150,7 @@ private:
     std::vector<KeptVertices> kept_vertices_ = std::vector<KeptVertices>(kKeptUploads);
     std::vector<KeptIndices> kept_indices_ = std::vector<KeptIndices>(kKeptUploads);
     uint64_t draw_fences_ = 0;   // DrawArgs::fences of the last draw
+    ResolveShift draw_resolves_;  // the pixel stage's, from BindTextures
     uint64_t upload_epoch_ = 1;  // a new fence, frame or data chunk: kept uploads go
     VkBuffer index_buffer_ = VK_NULL_HANDLE;  // the data chunk of this draw's indices
     VkDeviceSize index_offset_ = 0;
@@ -1752,6 +1760,21 @@ VkImageView VulkanBackend::View(Image& img, VkImageViewType type, uint32_t swizz
     return it->second;
 }
 
+// one level and layer as an attachment
+VkImageView VulkanBackend::AttachView(Image& img, uint32_t level, uint32_t layer) {
+    if (level == 0) return img.layers.empty() ? img.attach : img.layers[layer];
+    uint64_t key = 1ull << 63 | uint64_t(level) << 32 | layer;  // past every View key
+    auto [it, added] = img.swizzled.try_emplace(key, VK_NULL_HANDLE);
+    if (!added) return it->second;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = img.format;
+    vi.subresourceRange = {img.aspect, level, 1, layer, 1};
+    if (vkCreateImageView(device_, &vi, nullptr, &it->second) != VK_SUCCESS) it->second = VK_NULL_HANDLE;
+    return it->second;
+}
+
 // host memory that reads back prefers the CPU's cache
 bool VulkanBackend::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want,
                                  Buffer& out) {
@@ -1983,7 +2006,7 @@ void VulkanBackend::UploadTransition(Image& img, VkImageLayout to) {
 
 // the instance stays open while the draws keep these targets; a new one waits for the attachment writes before it
 void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkImageView views[kColorSlots],
-                                   Image* depth) {
+                                   Image* depth, uint32_t level) {
     bool same = rendering_ && open_[kColorSlots] == depth;
     for (uint32_t i = 0; i < kColorSlots && same; i++) same = open_[i] == colors[i] && open_views_[i] == views[i];
     if (same) return;
@@ -2019,8 +2042,8 @@ void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkIma
         if (!colors[i]) continue;
         ca[i].imageView = views[i];
         count = i + 1;
-        w = std::min(w, colors[i]->w);
-        h = std::min(h, colors[i]->h);
+        w = std::min(w, std::max(colors[i]->w >> level, 1u));
+        h = std::min(h, std::max(colors[i]->h >> level, 1u));
     }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     if (depth) {
@@ -2046,11 +2069,11 @@ void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkIma
     open_[kColorSlots] = depth;
 }
 
-// one colour attachment alone, as the passes draw
-void VulkanBackend::BeginRendering(Image& color, VkImageView view) {
+// one colour attachment alone, as the passes draw; view of level
+void VulkanBackend::BeginRendering(Image& color, VkImageView view, uint32_t level) {
     Image* colors[kColorSlots] = {&color};
     VkImageView views[kColorSlots] = {view};
-    BeginRendering(colors, views, nullptr);
+    BeginRendering(colors, views, nullptr, level);
 }
 
 void VulkanBackend::EndRendering() {
@@ -2536,14 +2559,15 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     return it->second;
 }
 
-// src, readable, over vp into dst's view; c in b0, the linear sampler at s0
+// src, readable, over vp into dst's view of level; c in b0, the linear sampler at s0
 void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat dst_format, VkImageView src,
-                            const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples) {
+                            const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples,
+                            uint32_t level) {
     VkPipeline pipeline = EnsurePass(p, dst_format, samples);
     Alloc cb = Take(CurrentFrame().consts, sizeof(c), ubo_align_);
     if (!pipeline || !cb.cpu) return;
     std::memcpy(cb.cpu, &c, sizeof(c));
-    BeginRendering(dst, dst_view);
+    BeginRendering(dst, dst_view, level);
     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     SetViewport(vp.x, vp.y, vp.width, vp.height);
     VkRect2D sc = Rect2D(scissor);
@@ -2575,20 +2599,31 @@ void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat d
 // the resolve a fetch reads in place of guest memory, null for none
 Resolved* VulkanBackend::FindResolved(const xenos::TextureFetch& t, const TextureBinding& b) {
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
-    if (resolved == resolved_.end() || !resolved->second.img.image) return nullptr;
+    if (resolved == resolved_.end()) return nullptr;
+    Resolved* r = &resolved->second;
+    // an address taking turns between sizes is read at the size the fetch asks for
+    if (r->width != t.width || r->height != t.height) {
+        auto [first, last] = spare_resolved_.equal_range(resolved->first);
+        auto spare = std::find_if(first, last, [&](const auto& e) {
+            return e.second.width == t.width && e.second.height == t.height;
+        });
+        if (spare != last) r = &spare->second;
+    }
+    if (!r->img.image) return nullptr;
     // a block compressed fetch never reads a resolve: the address was reused since
-    bool blocks = xenos::Info(t.format).block > 1 && resolved->second.copied != int32_t(t.format);
+    bool blocks = xenos::Info(t.format).block > 1 && r->copied != int32_t(t.format);
     bool cube = b.dimension == uint8_t(xenos::Dimension::Cube);
-    bool fits = resolved->second.faces > 1 ? cube : b.dimension <= 1 || FlatFetch(b, t);
-    return fits && !blocks ? &resolved->second : nullptr;
+    bool fits = r->faces > 1 ? cube : b.dimension <= 1 || FlatFetch(b, t);
+    return fits && !blocks ? r : nullptr;
 }
 
 // the view a fetch reads with the fetch's swizzle, readable; null where the host holds no texture or not of the
-// dimension the fetch reads, which reads zero
-VkImageView VulkanBackend::TextureView(const TextureBinding& b, const uint32_t fetch[6]) {
+// dimension the fetch reads, which reads zero; resolve, when given, the resolve it reads
+VkImageView VulkanBackend::TextureView(const TextureBinding& b, const uint32_t fetch[6], const Resolved** resolve) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
     uint32_t swizzle = Swizzle(t);
     if (Resolved* r = FindResolved(t, b)) {
+        if (resolve) *resolve = r;
         Transition(r->img, kReadOnly);
         return View(r->img, r->faces > 1 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, swizzle);
     }
@@ -2896,17 +2931,21 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         views[i] = dummy_[0].view;
         samplers[i] = point_;
     }
+    ResolveShift resolves;
     for (uint32_t i = 0; i < used; i++) {
         const TextureBinding& b = info.textures[i];
         uint32_t fetch[6];
         ReadFetch(s, b.fetch, fetch);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
         uint32_t dim = FlatFetch(b, t) ? uint32_t(xenos::Dimension::D2) : b.dimension;
-        VkImageView view = TextureView(b, fetch);
+        const Resolved* resolve = nullptr;
+        VkImageView view = TextureView(b, fetch, &resolve);
         if (!view) view = dim == 3 ? dummy_[2].view : (dim == 2 ? dummy_[1].view : dummy_[0].view);
+        if (resolve && resolve->faces == 1) AddResolve(resolves, i, resolve->scale, PointFiltered(b, t));
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
     }
+    if (side == 1) draw_resolves_ = resolves;
     StageSet& last = stage_sets_[side];
     bool same = last.set && last.frame == frame_ && std::memcmp(last.views, views, sizeof(views)) == 0 &&
                 std::memcmp(last.samplers, samplers, sizeof(samplers)) == 0;
@@ -3356,6 +3395,9 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     FillDrawConstants(s, bound.w, bound.h, bound.scale, c);
     c.base_vertex = a.base_vertex;
+    c.resolved_ps = draw_resolves_.slots;
+    c.resolve_shift = draw_resolves_.shift;
+    c.point_ps = draw_resolves_.point;
     BindConstants(s, c);
     VkDescriptorSet draw_set = DrawSet();
     if (!draw_set) return;
@@ -3463,10 +3505,14 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         std::snprintf(name, sizeof(name), "%04u_resolve_%08X", cap_i_++, r.dst_base);
         CapSave(*src, name);
     }
-    if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && Vk(fi.host) != VK_FORMAT_UNDEFINED) {
+    DXGI_FORMAT host = fi.host;
+    float ints[4] = {};
+    IntegerResolve(r, host, ints);
+    bool kept = fi.block == 1 && fi.convert != xenos::Convert::Unsupported && Vk(host) != VK_FORMAT_UNDEFINED;
+    if (src && kept && r.dst_level < r.dst_levels) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), host, w, h, src->scale, r.dst_faces, r.dst_levels);
         dst.copied = -1;
         if (dst.img.image) CopyResolve(*src, dst, r);
         auto read = cpu_reads_.find(r.dst_base);
@@ -3486,23 +3532,24 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     }
 }
 
-bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, float scale) {
-    return r.img.image && r.format == format && r.width == w && r.height == h && r.faces == faces && r.scale == scale;
+bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, uint32_t levels, float scale) {
+    return r.img.image && r.format == format && r.width == w && r.height == h && r.faces == faces &&
+           r.levels == levels && r.scale == scale;
 }
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
 Resolved& VulkanBackend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
-                                        uint32_t faces) {
-    constexpr size_t kSpares = 2;
+                                        uint32_t faces, uint32_t levels) {
+    constexpr size_t kSpares = 16;  // a downsample chain resolving each of its sizes to one address
     scale = EdgeScale(scale, w, h);
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale)) return dst;
+    if (Fits(dst, format, w, h, faces, levels, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
         if (it->second.scale != scale) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale)) {
+        } else if (Fits(it->second, format, w, h, faces, levels, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -3517,11 +3564,13 @@ Resolved& VulkanBackend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
+    dst.levels = levels;
     dst.scale = scale;
     ImageDesc d;
     d.format = Vk(format);
     d.w = std::max(uint32_t(std::ceil(w * scale)), 1u);
     d.h = std::max(uint32_t(std::ceil(h * scale)), 1u);
+    d.levels = levels;
     d.layers = faces;
     d.cube = faces == 6;
     d.usage = kTargetUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -3559,6 +3608,12 @@ void VulkanBackend::Copy(const CopyArgs& c) {
     xenos::TextureFetch dst = xenos::DecodeTextureFetch(c.dst);
     if (!dst.base) {
         LatchCpuRead(c.src);
+        return;
+    }
+    // no source: the CPU wrote dst, guest memory holds it again and a read back would land on what it wrote
+    if (!src.base) {
+        DropResolved(dst.base);
+        cpu_reads_.erase(dst.base);
         return;
     }
     if (dst.mip_min || src.base == dst.base) return;
@@ -3670,12 +3725,14 @@ void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r
     c.opts[1] = src.depth ? 1.0f : 0.0f;
     c.opts[3] = bias;
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
+    DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
+    if (!src.depth) IntegerResolve(r, held, c.ints);
     VkViewport vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
-    RECT sc{0, 0, LONG(dst.img.w), LONG(dst.img.h)};
+    RECT sc{0, 0, LONG(std::max(dst.img.w >> r.dst_level, 1u)), LONG(std::max(dst.img.h >> r.dst_level, 1u))};
     Transition(src.img, kReadOnly);
     uint32_t face = std::min(r.dst_face, dst.faces - 1);
-    VkImageView view = dst.img.layers.empty() ? dst.img.attach : dst.img.layers[face];
-    RunPass(pass, dst.img, view, dst.img.format, src.read_view, c, vp, sc);
+    VkImageView view = AttachView(dst.img, r.dst_level, face);
+    RunPass(pass, dst.img, view, dst.img.format, src.read_view, c, vp, sc, 1, r.dst_level);
 }
 
 // Present

@@ -126,6 +126,41 @@ Rect GuestScissor(const State& s, uint32_t w, uint32_t h) {
     return {clamp(x1, w), clamp(y1, h), clamp(x2, w), clamp(y2, h)};
 }
 
+namespace {
+
+// integer formats the host holds as floats, the value an integer fetch reads
+struct IntegerTexels {
+    DXGI_FORMAT host;  // the format's own
+    DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
+    uint32_t bits;
+};
+constexpr IntegerTexels kIntegerTexels[] = {
+    {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, 8},
+    {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R32G32_FLOAT, 8},
+    {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, 8},
+    {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_FLOAT, 16},
+    {DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R32G32_FLOAT, 16},
+    {DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, 16},
+};
+
+}  // namespace
+
+bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]) {
+    if (r.dst_number < 2) return false;
+    DXGI_FORMAT host = xenos::Info(xenos::TexFormat(r.dst_format)).host;
+    for (const IntegerTexels& e : kIntegerTexels) {
+        if (e.host != host) continue;
+        bool is_signed = r.dst_number == 3;
+        float top = std::exp2(float(is_signed ? e.bits - 1 : e.bits));
+        held = e.held;
+        ints[0] = is_signed ? -top : 0;
+        ints[1] = top - 1;
+        ints[2] = std::exp2(float(r.dst_exp_adjust));
+        return true;
+    }
+    return false;
+}
+
 // the title's viewport over a w x h target: window = ndc * scale + offset, mapped to the host's ndc
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c) {
     float w = float(width);
@@ -144,17 +179,14 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         yo += float(SignedBits(wo, 16, 15));
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
-    // pixel centre covers that whole title pixel. Screen passes read their inputs the rest of the way back to copy
-    // pixel exact; depth or stencil tested draws read them where they cover, the way a shadow mask they look up was
-    // drawn
+    // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     if (whole_centres) {
         xo += 0.5f / scale;
         yo += 0.5f / scale;
     }
     c = {};
-    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
-    if (whole_centres && !tested) c.input_shift = (scale - 1) / 2;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;

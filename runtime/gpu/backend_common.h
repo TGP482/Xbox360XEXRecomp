@@ -109,6 +109,28 @@ inline bool DeepFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
     return b.dimension == uint8_t(xenos::Dimension::D2) && t.dimension == xenos::Dimension::D3;
 }
 
+// the fetch constant's filters, overridden by the instruction's where it sets them, are point both ways
+inline bool PointFiltered(const TextureBinding& b, const xenos::TextureFetch& t) {
+    uint32_t mag = b.mag != kFilterFromFetch ? b.mag : t.mag_filter;
+    uint32_t min = b.min != kFilterFromFetch ? b.min : t.min_filter;
+    return !(mag & 1) && !(min & 1);
+}
+
+// a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
+    float shift = 0;
+};
+
+// slot reads a 2D resolve at scale: host texel i holds title position i / scale, the console's texel i title position
+// i. Below 1 the shift is negative, so point reads land on whole texels at 1:1 too
+inline void AddResolve(ResolveShift& r, uint32_t slot, float scale, bool point) {
+    r.slots |= 1u << slot;
+    if (point) r.point |= 1u << slot;
+    r.shift = (scale - 1) / 2;
+}
+
 inline uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }
 
 // the title never says how tall a target is: the scissor it draws with is its height
@@ -273,6 +295,8 @@ DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t);
 void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]);
 // the window scissor in the target's pixels, within w x h
 Rect GuestScissor(const State& s, uint32_t w, uint32_t h);
+// an integer destination: the host format holding it and the resolve pass's ints (range, exponent adjust)
+bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]);
 // the title's viewport over a w x h target of scale host pixels per title pixel
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c);
 // the topology of a primitive type the host draws as the title gives it; false for the ones made lists

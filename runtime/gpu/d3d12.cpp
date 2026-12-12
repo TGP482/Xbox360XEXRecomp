@@ -3573,7 +3573,7 @@ bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
 Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces,
                                        uint32_t levels) {
-    constexpr size_t kSpares = 2;
+    constexpr size_t kSpares = 16;  // a downsample chain resolving each of its sizes to one address
     Resolved& dst = resolved_[key];
     if (Fits(dst, format, w, h, faces, levels, scale_)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {

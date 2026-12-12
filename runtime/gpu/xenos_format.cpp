@@ -122,17 +122,16 @@ FormatInfo MakeInfo(TexFormat f) {
         case F::k_24_8: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24};
         case F::k_24_8_FLOAT: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24Float};
         case F::k_16:
-        case F::k_16_EXPAND:
         case F::k_16_INTERLACED:
             return Plain(2, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_SNORM);
-        case F::k_16_16:
-        case F::k_16_16_EXPAND:
-            return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
-        case F::k_16_16_16_16:
-        case F::k_16_16_16_16_EXPAND:
-            return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
+        case F::k_16_16: return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
+        case F::k_16_16_16_16: return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
+        // the _EXPAND formats are halves too, read as floats (D3D resolves to them as the float formats)
+        case F::k_16_EXPAND:
         case F::k_16_FLOAT: return Plain(2, DXGI_FORMAT_R16_FLOAT);
+        case F::k_16_16_EXPAND:
         case F::k_16_16_FLOAT: return Plain(4, DXGI_FORMAT_R16G16_FLOAT);
+        case F::k_16_16_16_16_EXPAND:
         case F::k_16_16_16_16_FLOAT: return Plain(8, DXGI_FORMAT_R16G16B16A16_FLOAT);
         case F::k_32: return Plain(4, DXGI_FORMAT_R32_UINT);
         case F::k_32_32: return Plain(8, DXGI_FORMAT_R32G32_UINT);

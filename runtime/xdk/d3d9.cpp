@@ -1300,6 +1300,9 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     uint32_t d3 = R32(f + 12);
     bool is_signed = (R32(f) >> 2 & 3) == 1;
     r.dst_number = (d3 & 1 ? 2 : 0) + is_signed;
+    // float formats, the _EXPAND ones (27 to 29) among them
+    constexpr uint64_t kFloatFormats = 0x7ull << 27 | 0x7ull << 30 | 0x7ull << 36 | 1ull << 57 | 1ull << 63;
+    if (kFloatFormats >> r.dst_format & 1) r.dst_number = 7;
     r.dst_exp_adjust = int32_t(d3 << 13) >> 26;
     uint32_t width = (d2 & 0x1FFF) + 1;
     r.dst_height = (d2 >> 13 & 0x1FFF) + 1;

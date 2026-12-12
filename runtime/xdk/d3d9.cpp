@@ -1272,6 +1272,7 @@ struct ResolveCall {
     const gpu::Rect* rect = nullptr;
     int32_t dst_x = 0;
     int32_t dst_y = 0;
+    uint32_t level = 0;
     uint32_t face = 0;
     uint32_t color = 0;  // the clear's guest float4, 0 for black
     float z = 1;
@@ -1308,7 +1309,13 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     r.dst_height = (d2 >> 13 & 0x1FFF) + 1;
     // the copy spans the texture as its fetch reads it, not the pitch past its width
     r.dst_pitch = width;
-    r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, int32_t(width), int32_t(r.dst_height)};
+    // fetch dword 4 bits 6 to 9: the last mip level
+    r.dst_level = c.level;
+    uint32_t most = uint32_t(std::bit_width(std::max(width, r.dst_height)));
+    r.dst_levels = std::max(std::min((R32(f + 16) >> 6 & 0xF) + 1, most), c.level + 1);
+    int32_t level_w = int32_t(std::max(width >> c.level, 1u));
+    int32_t level_h = int32_t(std::max(r.dst_height >> c.level, 1u));
+    r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, level_w, level_h};
     r.dst_x = c.dst_x;
     r.dst_y = c.dst_y;
     constexpr uint32_t kDimensionCube = 3;  // fetch dword 5 bits 9 to 10
@@ -1452,6 +1459,7 @@ HLE_FUNC(D3DDevice_Resolve) {
         c.dst_x = int32_t(R32(a[4]));
         c.dst_y = int32_t(R32(a[4] + 4));
     }
+    c.level = a[5];
     c.face = a[6];
     c.color = a[7];
     c.z = float(a.Float(0));

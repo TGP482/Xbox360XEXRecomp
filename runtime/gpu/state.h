@@ -128,6 +128,8 @@ struct ResolveArgs {
     int32_t dst_y = 0;
     uint32_t dst_faces = 1;  // 6 for a cube, whose faces all resolve to its address
     uint32_t dst_face = 0;
+    uint32_t dst_levels = 1;  // the texture's mip levels
+    uint32_t dst_level = 0;
     bool swap = false;   // red and blue exchanged on the way
     int32_t exp_bias = 0;  // colour scaled by 2 to this power on the way
     uint32_t dst_number = 0;  // RB_COPY_DEST_INFO number: 0 unorm, 1 snorm, 2 uint, 3 sint, 7 float

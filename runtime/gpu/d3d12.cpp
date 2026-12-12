@@ -279,6 +279,7 @@ struct Resolved {
     uint32_t view = 0;  // RTV slot
     float scale = 1;    // host texels per title texel
     uint32_t faces = 1;  // 6 for a cube, a slice each
+    uint32_t levels = 1;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
 };
 
@@ -861,7 +862,8 @@ private:
     void LatchCpuRead(const uint32_t fetch[6]);
     void ReadBackResolve(CpuRead& read, Resolved& from);
     void LandCpuReads();
-    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1);
+    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1,
+                             uint32_t levels = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
@@ -2436,9 +2438,9 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         v.Format = r.format;
         v.ViewDimension = r.faces > 1 ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2D;
         if (r.faces > 1) {
-            v.TextureCube.MipLevels = 1;
+            v.TextureCube.MipLevels = r.levels;
         } else {
-            v.Texture2D.MipLevels = 1;
+            v.Texture2D.MipLevels = r.levels;
         }
         dev_->CreateShaderResourceView(r.res.Get(), &v, at);
         // host texel i holds title position i / s, the console's texel i title position i
@@ -3535,13 +3537,13 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         std::snprintf(name, sizeof(name), "%04u_resolve_%08X", cap_i_++, r.dst_base);
         CapSave(*src, name, 1);
     }
-    if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
+    if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && r.dst_level < r.dst_levels) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
         DXGI_FORMAT host = fi.host;
         float ints[4] = {};
         IntegerResolve(r, host, ints);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, r.dst_faces);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, r.dst_faces, r.dst_levels);
         dst.copied = -1;
         if (dst.res) CopyResolve(*src, dst, r);
         if (cap_ && dst.res) CapRaw(dst, std::to_string(cap_i_ - 1) + "_raw_" + std::to_string(r.dst_base));
@@ -3562,21 +3564,23 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
     }
 }
 
-bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, float scale) {
-    return r.res && r.format == format && r.width == w && r.height == h && r.faces == faces && r.scale == scale;
+bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, uint32_t levels, float scale) {
+    return r.res && r.format == format && r.width == w && r.height == h && r.faces == faces && r.levels == levels &&
+           r.scale == scale;
 }
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
-Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces) {
+Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces,
+                                       uint32_t levels) {
     constexpr size_t kSpares = 2;
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale_)) return dst;
+    if (Fits(dst, format, w, h, faces, levels, scale_)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
         if (it->second.scale != scale_) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale_)) {
+        } else if (Fits(it->second, format, w, h, faces, levels, scale_)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -3595,10 +3599,11 @@ Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
+    dst.levels = levels;
     dst.scale = scale_;
     uint32_t hw = uint32_t(std::ceil(w * scale_));
     uint32_t hh = uint32_t(std::ceil(h * scale_));
-    D3D12_RESOURCE_DESC d = TextureDesc(format, hw, hh, faces);
+    D3D12_RESOURCE_DESC d = TextureDesc(format, hw, hh, faces, levels);
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     dst.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -3798,17 +3803,20 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
                     ints[0], ints[1], ints[2], ints[3]};
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(dst.view);
-    if (dst.faces > 1) {
-        D3D12_RENDER_TARGET_VIEW_DESC face{};
-        face.Format = dst.format;
-        face.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-        face.Texture2DArray.FirstArraySlice = r.dst_face;
-        face.Texture2DArray.ArraySize = 1;
-        dev_->CreateRenderTargetView(dst.res.Get(), &face, rtv);
+    if (dst.faces > 1 || dst.levels > 1) {
+        D3D12_RENDER_TARGET_VIEW_DESC one{};
+        one.Format = dst.format;
+        one.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        one.Texture2DArray.MipSlice = r.dst_level;
+        one.Texture2DArray.FirstArraySlice = r.dst_face;
+        one.Texture2DArray.ArraySize = 1;
+        dev_->CreateRenderTargetView(dst.res.Get(), &one, rtv);
     }
     L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
-    D3D12_RECT sc{0, 0, LONG(std::ceil(dst.width * scale_)), LONG(std::ceil(dst.height * scale_))};
+    LONG level_w = std::max(LONG(std::ceil(dst.width * scale_)) >> r.dst_level, 1L);
+    LONG level_h = std::max(LONG(std::ceil(dst.height * scale_)) >> r.dst_level, 1L);
+    D3D12_RECT sc{0, 0, level_w, level_h};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
     L().cl->SetPipelineState(pso);

@@ -1183,7 +1183,15 @@ void CommitAlu() {
 )";
     s += Pixel() ? "float Kill(bool c) { if (c) discard; return c ? 1 : 0; }\n"
                  : "float Kill(bool c) { return c ? 1 : 0; }\n";
-    if (opt_.motion && !Pixel()) s += kMotionPrelude;
+    if (opt_.motion && !Pixel()) {
+        std::string motion = kMotionPrelude;
+        // SPIR-V's b6 is the pixel stage's floats: motion takes b4 and b5, free in set 0
+        if (Spirv()) {
+            motion.replace(motion.find("register(b5)"), 12, "register(b4)");
+            motion.replace(motion.find("register(b6)"), 12, "register(b5)");
+        }
+        s += motion;
+    }
     if (opt_.sampler_heap) s += F("SamplerState g_samplers[%u] : register(s0, space1);\n", kSamplerHeapSlots);
     for (uint32_t i = 0; i < 32; i++) {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);

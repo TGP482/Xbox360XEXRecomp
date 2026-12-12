@@ -2357,11 +2357,20 @@ Resolved* D3D12Backend::FindResolved(const xenos::TextureFetch& t, const Texture
     if (ext_) ext_->Sample(t.base, stage, slot, key);
     auto resolved = resolved_.find(ResolvedKey(t.base, key));
     if (resolved == resolved_.end()) return nullptr;
+    Resolved* r = &resolved->second;
+    // an address taking turns between sizes is read at the size the fetch asks for
+    if (r->width != t.width || r->height != t.height) {
+        auto [first, last] = spare_resolved_.equal_range(resolved->first);
+        auto spare = std::find_if(first, last, [&](const auto& e) {
+            return e.second.width == t.width && e.second.height == t.height;
+        });
+        if (spare != last) r = &spare->second;
+    }
     // a block compressed fetch never reads a resolve: the address was reused since
-    bool blocks = xenos::Info(t.format).block > 1 && resolved->second.copied != int32_t(t.format);
+    bool blocks = xenos::Info(t.format).block > 1 && r->copied != int32_t(t.format);
     bool cube = b.dimension == uint8_t(xenos::Dimension::Cube);
-    bool fits = resolved->second.faces > 1 ? cube : b.dimension <= 1 || FlatFetch(b, t);
-    return fits && !blocks ? &resolved->second : nullptr;
+    bool fits = r->faces > 1 ? cube : b.dimension <= 1 || FlatFetch(b, t);
+    return fits && !blocks ? r : nullptr;
 }
 
 void ReadFetch(const State& s, uint32_t index, uint32_t out[6]) {

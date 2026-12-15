@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -16,8 +19,14 @@ void WriteIfChanged(const fs::path& p, const std::string& text) {
         std::string old((std::istreambuf_iterator<char>(in)), {});
         if (old == text) return;
     }
-    std::ofstream out(p, std::ios::binary);
-    out << text;
+    // an editor or a virus scanner can hold the file for a moment
+    for (int tries = 0; tries < 20; tries++) {
+        std::ofstream out(p, std::ios::binary);
+        if (out << text << std::flush) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::fprintf(stderr, "%s: can't be written, close the program that has it open\n", p.string().c_str());
+    std::exit(1);
 }
 
 // a symbol missing from this image gets a placeholder address whose body traps, so a host override still links

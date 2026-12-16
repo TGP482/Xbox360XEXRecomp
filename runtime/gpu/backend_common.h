@@ -22,6 +22,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gpu/shaders.h"
@@ -162,7 +163,9 @@ struct IndexRange {
 template <class F>
 void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels, F f) {
     const xenos::FormatInfo& fi = xenos::Info(t.format);
+    uint32_t last = 0;
     for (const xenos::Level& l : levels) {
+        if (std::exchange(last, l.address) == l.address) continue;  // the packed tail is one tile
         uint64_t bytes = uint64_t(l.pitch_blocks) * l.rows_blocks * fi.bytes;
         uint64_t total = l.face_stride ? uint64_t(l.face_stride) * (t.depth - 1) + bytes : bytes;
         f(l.address, uint32_t(std::min<uint64_t>(total, UINT32_MAX - l.address)));

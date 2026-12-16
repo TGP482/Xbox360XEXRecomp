@@ -247,32 +247,60 @@ Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_
     return l;
 }
 
+// the packed tail's first three levels sit 16, 8 then 4 texels in on the short side, the rest on the long side at a
+// half of its length, a quarter and so on
+void PlaceInTail(Level& l, const FormatInfo& fi, bool wide, uint32_t length, uint32_t index) {
+    bool on_long_side = index > 2;
+    uint32_t texels = on_long_side ? length >> (index - 2) : kPackedTexels >> index;
+    uint32_t offset = texels / fi.block;
+    bool across = on_long_side == wide;
+    l.x = across ? offset : 0;
+    l.y = across ? 0 : offset;
+}
+
 }  // namespace
 
 std::vector<Level> Levels(const TextureFetch& t) {
     const FormatInfo& fi = Info(t.format);
+    uint32_t w2 = NextPow2(t.width);
+    uint32_t h2 = NextPow2(t.height);
+    bool wide = w2 > h2;
+    uint32_t in_tail = 0;  // levels placed there so far
+    uint32_t tail_length = std::max(w2, h2);  // its first level's long side
     std::vector<Level> levels;
     uint32_t pitch = t.pitch ? t.pitch : t.width;
     Level base = MakeLevel(t, fi, t.width, t.height, pitch, t.height, t.base);
-    // a level 0 this small sits in the packed tail, 16 texels down when wider than tall, else across
-    if (t.packed_mips && std::min(NextPow2(t.width), NextPow2(t.height)) <= kPackedTexels) {
-        uint32_t offset = kPackedTexels / fi.block;
-        if (NextPow2(t.width) > NextPow2(t.height)) base.y = offset;
-        else base.x = offset;
+    if (t.packed_mips && std::min(w2, h2) <= kPackedTexels) {
+        PlaceInTail(base, fi, wide, tail_length, in_tail++);
         if (!t.tiled) base.rows_blocks += base.y;
     }
     levels.push_back(base);
-    if (!t.mip_base || !t.mip_max) return levels;
+    // a level 0 in the tail has its mips beside it, with no address of their own
+    uint32_t address = !t.mip_base && in_tail ? t.base : t.mip_base;
+    if (!address) return levels;
     uint32_t faces = t.dimension == Dimension::Cube ? t.depth : 1;
-    uint32_t w2 = NextPow2(t.width);
-    uint32_t h2 = NextPow2(t.height);
-    uint32_t address = t.mip_base;
-    for (uint32_t l = 1; l <= t.mip_max; l++) {
+    uint32_t last = std::min(t.mip_max, Log2(std::max(t.width, t.height)));
+    for (uint32_t l = 1; l <= last; l++) {
         uint32_t sw = std::max(1u, w2 >> l);
         uint32_t sh = std::max(1u, h2 >> l);
-        if (t.packed_mips && std::min(sw, sh) <= kPackedTexels) break;
-        Level level = MakeLevel(t, fi, std::max(1u, t.width >> l), std::max(1u, t.height >> l), sw, sh, address);
-        address += level.face_stride * faces;
+        bool packed = t.packed_mips && std::min(sw, sh) <= kPackedTexels;
+        if (packed && t.dimension == Dimension::D3) break;
+        uint32_t w = std::max(1u, t.width >> l);
+        uint32_t h = std::max(1u, t.height >> l);
+        Level level = MakeLevel(t, fi, w, h, sw, sh, address);
+        if (in_tail) {
+            level = levels.back();  // the same tile
+            level.width = w;
+            level.height = h;
+            level.address = address;
+        }
+        if (packed) {
+            if (!in_tail) tail_length = std::max(sw, sh);
+            PlaceInTail(level, fi, wide, tail_length, in_tail++);
+            if (!t.tiled && in_tail == 1) level.rows_blocks += level.y;
+        } else {
+            address += level.face_stride * faces;
+        }
         levels.push_back(level);
     }
     return levels;

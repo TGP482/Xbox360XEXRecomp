@@ -682,7 +682,7 @@ std::string Translator::VectorExpr(const Alu& a) {
     }
 }
 
-// sa and sb: the source's w and x slots
+// sa and sb: the source's w and x slots, z for sb beside a vector op that reads the source too
 std::string Translator::ScalarExpr(const Alu& a) {
     switch (a.ScalarOp()) {
         case kAddS: return "sa + sb";
@@ -768,7 +768,7 @@ void Translator::EmitAlu(const Alu& a) {
             if (a.Negate(3)) sb = "-" + sb;
             Line("float sb = " + sb + ";");
         } else {
-            Line("float sb = s3.x;");
+            Line(used == 3 ? "float sb = s3.z;" : "float sb = s3.x;");
         }
     }
     if (vector) {

@@ -125,6 +125,13 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_VertexShader_LiteralBase
 #define XDK_VertexShader_LiteralBase 0xFFFFFFFFu
 #endif
+// the literal list as 3529 and later have it
+#ifndef XDK_LiteralList_Bytes
+#define XDK_LiteralList_Bytes 0x10
+#endif
+#ifndef XDK_LiteralList_Entries
+#define XDK_LiteralList_Entries 0x14
+#endif
 #ifndef XDK_PixelShader_Container
 #define XDK_PixelShader_Container 0xFFFFFFFFu
 #endif

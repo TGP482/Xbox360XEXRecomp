@@ -41,7 +41,7 @@ constexpr uint32_t kAttributeDirectory = 0x10;
 constexpr uint32_t kAttributeNormal = 0x80;
 constexpr uint32_t kDiskFull = 0xC000007F;
 
-// the first lines about opens and unknown requests, enough to follow a boot
+// the first lines about missing files and unknown requests, enough to follow a boot
 constexpr int kReportedLines = 200;
 
 void Report(const char* fmt, ...) {
@@ -427,7 +427,7 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const OpenRequest& r) {
     f->dir = e->dir;
     W32(r.handle_out, NewHandle(f));
     IoStatus(r.iosb, kSuccess, kOpened);
-    Report("open %s", r.name.c_str());
+    LOGI("files: open %s", r.name.c_str());
     return kSuccess;
 }
 
@@ -541,7 +541,7 @@ uint32_t OpenHostFile(const std::string& host, bool exists, const OpenRequest& r
     }
     W32(r.handle_out, NewHandle(f));
     IoStatus(r.iosb, kSuccess, m.info);
-    Report("open %s", r.name.c_str());
+    LOGI("files: open %s", r.name.c_str());
     return kSuccess;
 }
 

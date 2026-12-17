@@ -591,9 +591,7 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
 // the float constants a shader's compiler fixed, which the library has the GPU load from the shader's data as the
 // draw binds it: written over the device's constants, as the GPU's are
 void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t base_at) {
-    constexpr uint32_t kListAt = 0x14;     // block: offset of the list
-    constexpr uint32_t kListBytes = 0x10;  // list: bytes of entries, which follow
-    constexpr uint32_t kEntries = 0x14;
+    constexpr uint32_t kListAt = 0x14;  // block: offset of the list
     constexpr uint32_t kEntryBytes = 8;
     constexpr uint32_t kConstDwords = 512 * 4;
     if (!shader) return;
@@ -601,10 +599,11 @@ void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t bas
     uint32_t offset = R32(block + kListAt);
     if (!offset) return;
     uint32_t list = block + offset;
-    uint32_t end = list + kEntries + R32(list + kListBytes);
+    uint32_t entries = list + XDK_LiteralList_Entries;
+    uint32_t end = entries + R32(list + XDK_LiteralList_Bytes);
     uint32_t base = R32(shader + base_at);
     // first constant, dwords, data offset; no dwords ends the list
-    for (uint32_t e = list + kEntries; e + kEntryBytes <= end; e += kEntryBytes) {
+    for (uint32_t e = entries; e + kEntryBytes <= end; e += kEntryBytes) {
         uint32_t first = R16(e);
         uint32_t dwords = R16(e + 2);
         if (!dwords || first * 4 + dwords > kConstDwords) break;

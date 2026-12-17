@@ -335,7 +335,8 @@ void ReadEffects(PPCContext& ctx, Voice& v, uint32_t chain) {
             v.effect = MakeGuestEffect(ctx, create, init, v.channels);
             if (v.effect) v.effect->index = i;
         } else {
-            LOGR("xaudio: effect %u not run, the voice plays dry", id);
+            static std::atomic<bool> logged = false;
+            if (!logged.exchange(true)) LOGR("xaudio: effect %u not run, the voice plays dry", id);
         }
     }
 }
@@ -936,7 +937,7 @@ static uint32_t CreateSubmixVoice(PPCContext& ctx, uint32_t init, uint32_t voice
     auto v = std::make_unique<Voice>();
     v->channels = std::clamp<uint32_t>(R8(init + kSubmixChannels), 1, kMaxChannels);
     v->rate = R32(init + kSubmixRate);
-    if (v->rate != kRate) LOGR("xaudio: submix at %u Hz mixes at %u", v->rate, kRate);
+    if (v->rate && v->rate != kRate) LOGR("xaudio: submix at %u Hz mixes at %u", v->rate, kRate);
     v->mix.assign(size_t(kFrame) * v->channels, 0.0f);
     if (uint32_t effect = R8(init + kSubmixEffectChannels)) v->effect_channels = effect;
     ReadEffects(ctx, *v, R32(init + kSubmixEffects));

@@ -29,6 +29,7 @@
 #include "gpu/compiler.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
+#include "xdk/d3d9.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
 
@@ -839,6 +840,53 @@ uint32_t PredicateOf(uint32_t dev) {
     loads->push_back(std::move(load));
 }
 
+// What a title sent the GPU itself (xdk/d3d9.h). The GPU keeps it until a setter marks the part changed, which sends
+// the device's copy again.
+struct SentState {
+    std::vector<StatePart> parts;
+    std::vector<uint8_t> bytes;  // at the device's offsets
+    std::vector<bool> sent;      // a part starts at this dword
+};
+std::unordered_map<uint32_t, SentState> g_sent;  // by device, locked as g_loads
+std::atomic<bool> g_sent_used = false;
+
+SentState* SentTo(uint32_t dev) {
+    if (!g_sent_used.load(std::memory_order_acquire)) return nullptr;
+    std::shared_lock lock(g_loads_lock);
+    auto it = g_sent.find(dev);
+    return it == g_sent.end() ? nullptr : &it->second;
+}
+
+// puts what the title sent in the device's copy while a draw reads it, then the copy back
+class SentInPlace {
+public:
+    explicit SentInPlace(uint32_t dev) : dev_(dev), state_(SentTo(dev)) {
+        if (!state_) return;
+        std::erase_if(state_->parts, [&](const StatePart& p) {
+            bool changed = R64(dev_ + p.dirty_at) & p.dirty;
+            if (changed) state_->sent[p.at / 4] = false;
+            return changed;
+        });
+        Swap();
+    }
+    ~SentInPlace() {
+        if (state_) Swap();
+    }
+    SentInPlace(const SentInPlace&) = delete;
+    SentInPlace& operator=(const SentInPlace&) = delete;
+
+private:
+    void Swap() {
+        for (const StatePart& p : state_->parts) {
+            uint8_t* device = static_cast<uint8_t*>(HostPtr(dev_ + p.at));
+            std::swap_ranges(device, device + p.bytes, state_->bytes.data() + p.at);
+        }
+    }
+
+    uint32_t dev_;
+    SentState* state_;
+};
+
 // a draw's shaders and their link, under g_shader_lock; false when the vertex shader is not known
 bool ReadShaders(uint32_t dev, gpu::State& s, ShaderEntry*& vs) {
     vs = FindShader(R32(dev + kDevVertexShader), true);
@@ -1101,6 +1149,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     }
     if (!ok) return false;
     const std::vector<GpuLoad>* loads = DeviceLoads(dev);
+    SentInPlace sent(dev);
     ReadRecordedDevice(dev, r.state);
     CopyBanks(r.state, read, r);
     std::copy(std::begin(read), std::end(read), t_read);
@@ -1375,6 +1424,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
         Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
         if (backend->Info(vs->shader).control_points) streams.back() = a.corners;
     }
+    SentInPlace sent(dev);
     ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
     ApplyLoads(loads, ~0u, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
@@ -1563,6 +1613,24 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
 }
 
 }  // namespace
+
+void SendState(uint32_t dev, const StatePart& part, const void* data) {
+    SentState* state = nullptr;
+    {
+        std::lock_guard lock(g_loads_lock);
+        state = &g_sent[dev];
+    }
+    g_sent_used.store(true, std::memory_order_release);
+    size_t end = part.at + part.bytes;
+    if (state->bytes.size() < end) {
+        state->bytes.resize(end);
+        state->sent.resize(end / 4);
+    }
+    std::memcpy(state->bytes.data() + part.at, data, part.bytes);
+    if (!state->sent[part.at / 4]) state->parts.push_back(part);
+    state->sent[part.at / 4] = true;
+    W64(dev + part.dirty_at, R64(dev + part.dirty_at) & ~part.dirty);
+}
 
 // Shaders: the library makes its object, the host translates the container's microcode as created
 HLE_AFTER(D3DDevice_CreateVertexShader) { CreateShader(a[0], uint32_t(ctx.r[3]), true); }
@@ -1955,6 +2023,7 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
         // a recording starts with every constant dirty
         std::lock_guard loads_lock(g_loads_lock);
         g_loads[dev].clear();
+        g_sent.erase(dev);
         g_predicates.erase(dev);
     }
     GUEST_ORIG(D3DDevice_BeginCommandBuffer)(ctx, base);

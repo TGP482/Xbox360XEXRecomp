@@ -303,7 +303,8 @@ KERNEL_EXPORT(0xBD, MmFreePhysicalMemory) {
 
 KERNEL_EXPORT(0xBE, MmGetPhysicalAddress) { return mem::PhysicalFromVirtual(a[0]); }
 KERNEL_EXPORT(0xC5, MmQueryAllocationSize) { return mem::AllocationSize(a[0]); }
-KERNEL_EXPORT(0xC4, MmQueryAddressProtect) { return 4; }  // PAGE_READWRITE
+// titles find the end of a stack by walking up to the page that is not writable
+KERNEL_EXPORT(0xC4, MmQueryAddressProtect) { return mem::QueryProtect(a[0]); }
 // (address, size, protect): titles set the caching of physical pages, host pages stay read write
 KERNEL_EXPORT(0xC7, MmSetAddressProtect) { return 0; }
 

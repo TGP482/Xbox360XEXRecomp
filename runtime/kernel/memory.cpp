@@ -467,6 +467,15 @@ bool QueryVirtual(uint32_t addr, RegionInfo& out) {
     return true;
 }
 
+uint32_t QueryProtect(uint32_t va) {
+    constexpr uint32_t kReadWrite = 4;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!IsCommitted(va)) return 0;
+    uint32_t start;
+    const Reservation* r = FindReservation(va, &start);
+    return r ? r->protect : kReadWrite;
+}
+
 // the page size a physical allocation's protect flags ask for, and the window that page size shows in
 static uint32_t PhysicalPage(uint32_t protect) {
     if (protect & kMem16mbPages) return k16mbPage;

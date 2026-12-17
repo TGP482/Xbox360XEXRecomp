@@ -55,6 +55,7 @@ struct RegionInfo {
     uint32_t type;
 };
 bool QueryVirtual(uint32_t addr, RegionInfo& out);
+uint32_t QueryProtect(uint32_t va);  // a page's protection, 0 where nothing is committed
 void ReserveImage(uint32_t base, uint32_t size);
 void ReleaseImage(uint32_t base);
 

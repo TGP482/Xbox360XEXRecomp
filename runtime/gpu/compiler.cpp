@@ -312,6 +312,9 @@ bool HasWork(const Pool& p, Builder kind) {
     return !p.first.empty() || ((kind != Builder::Pipelines || Raised(p)) && !p.jobs.empty());
 }
 
+// four threads or fewer: the game keeps every one busy and a lower priority never gets a turn
+bool FewThreads() { return std::thread::hardware_concurrency() <= 4; }
+
 void Run(Builder kind) {
     SetThreadDescription(GetCurrentThread(), kind == Builder::Pipelines ? L"pipeline build" : L"shader build");
     Pool& p = P();
@@ -323,8 +326,8 @@ void Run(Builder kind) {
             p.wake.wait(lock, [&] { return HasWork(p, kind); });
             job = Take(p);
         }
-        // the game's threads come first: builds only take what they leave, unless the game waits on them
-        int want = Raised(p) ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
+        // the game's threads come first where there are threads to spare, unless the game waits on the builds
+        int want = Raised(p) || FewThreads() ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
         if (want != priority) SetThreadPriority(GetCurrentThread(), want);
         priority = want;
         job();

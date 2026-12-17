@@ -101,6 +101,77 @@ set_source_files_properties(${XEX_SDK_DIR}/runtime/core/input.cpp ${XEX_SDK_DIR}
 set_source_files_properties(${XEX_SDK_DIR}/runtime/audio/libav.cpp ${XEX_SDK_DIR}/runtime/audio/xma_decoder.cpp
     ${XEX_SDK_DIR}/runtime/audio/wma_decoder.cpp PROPERTIES INCLUDE_DIRECTORIES "${ffmpeg_SOURCE_DIR}/include")
 
+# a host DLL of recompiled code for the executable target, compiled and linked as runtime/app/game_code.cpp does.
+# Without a C runtime: the executable passes on what the code calls. Built for the CPU it runs on; the executable
+# stays at the x86-64-v2 floor. No fused multiply add or errno: PowerPC rounds each step, fma is explicit. No stack
+# probes: there is no __chkstk, guest threads run on committed host stacks. A higher inline threshold: a small
+# guest function's context loads and stores count against inlining, yet fold away once inlined.
+function(add_xex_code library name gen target)
+    add_library(${library} SHARED ${ARGN})
+    set_target_properties(${library} PROPERTIES OUTPUT_NAME ${name} CXX_EXTENSIONS OFF)
+    set_source_files_properties(${ARGN} PROPERTIES GENERATED TRUE)
+    target_include_directories(${library} PRIVATE ${XEX_SDK_DIR}/runtime ${gen})
+    target_include_directories(${library} SYSTEM PRIVATE ${XEX_SDK_DIR}/runtime/cpu/freestanding)
+    target_compile_definitions(${library} PRIVATE PPC_GAME_CODE)
+    target_compile_options(${library} PRIVATE -fms-compatibility-version=19.40 -O2 -march=native -ffp-contract=off
+        -fno-math-errno -mno-stack-arg-probe -fno-strict-aliasing -nostdinc -nostdinc++ -w
+        "SHELL:-mllvm -inline-threshold=500")
+    target_link_libraries(${library} PRIVATE ${target})
+    target_link_options(${library} PRIVATE -fuse-ld=lld -Wl,/noentry,/nodefaultlib,/opt:noicf
+        -Wl,/def:${gen}/exports.def)
+endfunction()
+
+# the generated sources of an image in partitions files
+function(xex_gen_sources out gen partitions)
+    set(sources ${gen}/ppc_func_mapping.cpp)
+    math(EXPR last "${partitions} - 1")
+    foreach(i RANGE ${last})
+        list(APPEND sources ${gen}/ppc_recomp.${i}.cpp)
+    endforeach()
+    set(${out} ${sources} PARENT_SCOPE)
+endfunction()
+
+# The title's own DLLs, [xex] modules in config/<config>: assets/<path> to modules/<name>.dll beside the executable,
+# in module_partitions files. One the assets lack is left out, so a build can carry some levels alone.
+function(add_xex_modules target config game_dir)
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} text)
+    string(REGEX REPLACE "#[^\n]*" "" text "${text}")
+    if(NOT text MATCHES "\nmodules *= *\\[([^]]*)\\]")
+        return()
+    endif()
+    string(REGEX MATCHALL "\"[^\"]+\"" paths "${CMAKE_MATCH_1}")
+    set(partitions 16)
+    if(text MATCHES "\nmodule_partitions *= *([0-9]+)")
+        set(partitions ${CMAKE_MATCH_1})
+    endif()
+    foreach(path ${paths})
+        string(REPLACE "\"" "" path ${path})
+        set(dll ${CMAKE_CURRENT_SOURCE_DIR}/assets/${path})
+        if(NOT EXISTS ${dll})
+            message(WARNING "assets/${path} is missing, its code is not built")
+            continue()
+        endif()
+        get_filename_component(name ${path} NAME_WE)
+        set(gen ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir}/modules/${name})
+        xex_gen_sources(sources ${gen} ${partitions})
+        add_custom_command(
+            OUTPUT ${gen}/codegen.stamp
+            BYPRODUCTS ${sources} ${gen}/ppc_recomp_shared.h ${gen}/exports.def ${gen}/imports.def
+            COMMAND xex_recomp config/${config} ${dll} ${gen} --module --xdk ${XEX_SDK_DIR}/xdk
+            COMMAND ${CMAKE_COMMAND} -E touch ${gen}/codegen.stamp
+            DEPENDS xex_recomp ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${dll}
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            COMMENT "Recompiling ${path}"
+            VERBATIM)
+        add_custom_target(recompile_${target}_${name} DEPENDS ${gen}/codegen.stamp)
+        add_xex_code(${target}_${name} ${name} ${gen} ${target} ${sources})
+        add_dependencies(${target}_${name} recompile_${target}_${name})
+        set_target_properties(${target}_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules)
+        add_custom_command(TARGET ${target}_${name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E rm -f ${XEX_COMPILER_DIR}/work/${target}/modules/${name}/built.txt)
+    endforeach()
+endfunction()
+
 # One executable per recompiled image: the SDK runtime, XEX_HOST_SOURCES shared by every image of the game, and
 # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
 # loads: built here from config/<config> (partitions as that config sets them, library = "<target>.dll"), while a
@@ -117,11 +188,7 @@ function(add_xex_image target xex config partitions game_dir)
     if(update_file)
         set(update_arg --update ${update_file})
     endif()
-    set(GEN_SOURCES ${GEN}/ppc_func_mapping.cpp)
-    math(EXPR last "${partitions} - 1")
-    foreach(i RANGE ${last})
-        list(APPEND GEN_SOURCES ${GEN}/ppc_recomp.${i}.cpp)
-    endforeach()
+    xex_gen_sources(GEN_SOURCES ${GEN} ${partitions})
     file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XEX_SDK_DIR}/xdk/*/*.toml)
     get_filename_component(config_name ${config} NAME_WE)
     add_custom_command(
@@ -168,24 +235,10 @@ function(add_xex_image target xex config partitions game_dir)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XEX_DXC_DIR}/dxcompiler.dll ${XEX_DXC_DIR}/dxil.dll
                 $<TARGET_FILE_DIR:${target}>)
 
-    # without a C runtime: the executable passes on what the code calls. Built for the CPU it runs on; the executable
-    # stays at the x86-64-v2 floor. No fused multiply add or errno: PowerPC rounds each step, fma is explicit. No stack
-    # probes: there is no __chkstk, guest threads run on committed host stacks. A higher inline threshold: a small
-    # guest function's context loads and stores count against inlining, yet fold away once inlined.
-    add_library(${target}_code SHARED ${GEN_SOURCES})
-    set_target_properties(${target}_code PROPERTIES OUTPUT_NAME ${target} CXX_EXTENSIONS OFF)
-    set_source_files_properties(${GEN_SOURCES} PROPERTIES GENERATED TRUE)
+    add_xex_code(${target}_code ${target} ${GEN} ${target} ${GEN_SOURCES})
     add_dependencies(${target}_code recompile_${target})
-    target_include_directories(${target}_code PRIVATE ${XEX_SDK_DIR}/runtime ${GEN})
-    target_include_directories(${target}_code SYSTEM PRIVATE ${XEX_SDK_DIR}/runtime/cpu/freestanding)
-    target_compile_definitions(${target}_code PRIVATE PPC_GAME_CODE)
-    target_compile_options(${target}_code PRIVATE -fms-compatibility-version=19.40 -O2 -march=native -ffp-contract=off
-        -fno-math-errno -mno-stack-arg-probe -fno-strict-aliasing -nostdinc -nostdinc++ -w
-        "SHELL:-mllvm -inline-threshold=500")
-    target_link_libraries(${target}_code PRIVATE ${target})
-    target_link_options(${target}_code PRIVATE -fuse-ld=lld -Wl,/noentry,/nodefaultlib,/opt:noicf
-        -Wl,/def:${GEN}/exports.def)
     # a stamp from an earlier build on the executable's first start would outrank this DLL
     add_custom_command(TARGET ${target}_code POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f ${XEX_COMPILER_DIR}/work/${target}/built.txt)
+    add_xex_modules(${target} ${config} ${game_dir})
 endfunction()

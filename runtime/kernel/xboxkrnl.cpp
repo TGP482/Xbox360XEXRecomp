@@ -19,7 +19,6 @@ KERNEL_DATA(0xAD, KeTimeStampBundle, 0x18);
 KERNEL_DATA(0x156, XboxHardwareInfo, 0x10);
 KERNEL_DATA(0x157, XboxKrnlBaseVersion, 8);
 KERNEL_DATA(0x158, XboxKrnlVersion, 8);
-KERNEL_DATA(0x193, XexExecutableModuleHandle, 4);
 KERNEL_DATA(0x1AE, ExLoadedCommandLine, 0x400);
 KERNEL_DATA(0x1AF, ExLoadedImageName, 0x100);
 KERNEL_DATA(0x0E, ExEventObjectType, 0x20);
@@ -42,14 +41,6 @@ constexpr uint32_t kHardwareHddPresent = 0x20;
 constexpr uint8_t kHardwareThreads = 6;
 // XboxKrnlVersion: Major, Minor, Build, Qfe
 constexpr uint16_t kKernelVersion[] = {2, 0, 17559, 0};
-// LDR_DATA_TABLE_ENTRY of the title module, which XexExecutableModuleHandle points at
-constexpr uint32_t kLdrSize = 0x100;
-constexpr uint32_t kLdrDllBase = 0x18;
-constexpr uint32_t kLdrImageSize = 0x20;
-constexpr uint32_t kLdrXexHeaderBase = 0x58;
-
-uint32_t g_title_module = 0;
-uint32_t g_xex_header = 0;
 
 uint64_t InterruptTime() { return uint64_t(GuestNs() / 100); }
 
@@ -66,16 +57,6 @@ void RunClock() {
         W32(bundle + kBundleTickCount, uint32_t(ms));
         std::this_thread::sleep_for(milliseconds(1));
     }
-}
-
-void PutTitleModule(const xex::Image& img) {
-    g_xex_header = mem::AllocSystem(uint32_t(img.header.size()), 16);
-    std::memcpy(HostPtr(g_xex_header), img.header.data(), img.header.size());
-    g_title_module = mem::AllocSystem(kLdrSize, 16);
-    W32(g_title_module + kLdrDllBase, img.base);
-    W32(g_title_module + kLdrImageSize, uint32_t(img.memory.size()));
-    W32(g_title_module + kLdrXexHeaderBase, g_xex_header);
-    W32(kdata_XexExecutableModuleHandle, g_title_module);
 }
 
 }  // namespace
@@ -676,102 +657,6 @@ KERNEL_EXPORT(0x155, KeTlsSetValue) {
     if (a[0] >= slots.size()) return 0;
     slots[a[0]] = a[1];
     return 1;
-}
-
-// the image: its XEX header fields and modules
-
-namespace {
-
-// a field of up to one dword holds its value, a longer one its offset from the header
-uint32_t HeaderField(uint32_t base, uint32_t key) {
-    constexpr uint32_t kHeaderCount = 0x14;
-    constexpr uint32_t kHeaderList = 0x18;
-    uint32_t count = R32(base + kHeaderCount);
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t entry = base + kHeaderList + i * 8;
-        if (R32(entry) != key) continue;
-        uint32_t value = R32(entry + 4);
-        return (key & 0xFF) <= 1 ? value : base + value;
-    }
-    return 0;
-}
-
-}  // namespace
-
-uint32_t XexHeaderField(uint32_t key) { return HeaderField(g_xex_header, key); }
-
-// (header base, key)
-KERNEL_EXPORT(0x12B, RtlImageXexHeaderField) { return HeaderField(a[0], a[1]); }
-
-namespace {
-
-// a module handle per library besides the title's, for XexGetModuleHandle and XexGetProcedureAddress; none for xbdm,
-// so titles see no debug monitor
-uint32_t LibraryModule(Library lib) {
-    static uint32_t modules[2] = {};
-    static std::mutex lock;
-    if (lib != Library::Kernel && lib != Library::Xam) return 0;
-    std::lock_guard<std::mutex> guard(lock);
-    uint32_t& m = modules[uint32_t(lib)];
-    if (!m) m = mem::AllocSystem(kLdrSize, 16);
-    return m;
-}
-
-Library ModuleLibrary(uint32_t handle) {
-    if (handle && handle == LibraryModule(Library::Kernel)) return Library::Kernel;
-    if (handle && handle == LibraryModule(Library::Xam)) return Library::Xam;
-    return Library::Unknown;
-}
-
-// the title's own module: no name, or an image name that is no system library
-uint32_t ModuleByName(const std::string& name) {
-    if (name.empty()) return g_title_module;
-    Library lib = LibraryFromName(name.c_str());
-    if (lib != Library::Unknown) return LibraryModule(lib);
-    bool image = name.size() > 4 && name.compare(name.size() - 4, 4, ".xex") == 0;
-    return image ? g_title_module : 0;
-}
-
-}  // namespace
-
-// (name, handle out)
-KERNEL_EXPORT(0x195, XexGetModuleHandle) {
-    std::string name = a[0] ? ReadCString(a[0]) : std::string();
-    uint32_t handle = ModuleByName(name);
-    if (a[1]) W32(a[1], handle);
-    if (!handle) LOGR("XexGetModuleHandle %s: no such module", name.c_str());
-    return handle ? kSuccess : kObjectNameNotFound;
-}
-
-// (name, flags, minimum version, handle out): the system libraries, always loaded; no other image loads
-KERNEL_EXPORT(0x199, XexLoadImage) {
-    std::string name = a[0] ? ReadCString(a[0]) : std::string();
-    Library lib = LibraryFromName(name.c_str());
-    uint32_t handle = lib == Library::Unknown ? 0 : LibraryModule(lib);
-    if (a[3]) W32(a[3], handle);
-    if (!handle) LOGR("XexLoadImage %s: not a system library", name.c_str());
-    return handle ? kSuccess : kObjectNameNotFound;
-}
-
-// (module): a system library stays loaded
-KERNEL_EXPORT(0x1A1, XexUnloadImage) {
-    if (ModuleLibrary(a[0]) != Library::Unknown) return kSuccess;
-    LOGR("XexUnloadImage %08X: not a system library", a[0]);
-    return kInvalidHandle;
-}
-
-// (module, ordinal, address out)
-KERNEL_EXPORT(0x197, XexGetProcedureAddress) {
-    uint32_t address = ExportAddress(ModuleLibrary(a[0]), a[1]);
-    if (a[2]) W32(a[2], address);
-    if (!address) LOGR("XexGetProcedureAddress %08X ordinal 0x%X: not found", a[0], a[1]);
-    return address ? kSuccess : kObjectNameNotFound;
-}
-
-// privileges a title holds from its XEX header; none is granted beyond the defaults
-KERNEL_EXPORT(0x194, XexCheckExecutablePrivilege) {
-    LOGR("XexCheckExecutablePrivilege %u", a[0]);
-    return 0;
 }
 
 // (config out): the host mixes the console's 5.1 master and folds it to the device, so the output is digital 5.1

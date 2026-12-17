@@ -55,6 +55,8 @@ struct Config {
     std::vector<std::string> releases;
     std::vector<std::string> layout_keys;
     std::string release_of;  // a release's base config, whose names it takes
+    std::vector<std::string> modules;  // the title's own DLLs, paths from the xex's folder
+    uint32_t module_partitions = 16;
     std::vector<std::pair<uint32_t, uint32_t>> data_ranges;  // data inside code sections, end exclusive
     bool gap_fill = true;
     bool pointer_seeds = true;

@@ -29,23 +29,6 @@ namespace {
 xex::Image g_image;
 bool g_updated = false;
 
-// an import variable holds the export's address: a kernel variable, or a host thunk that calls the function
-void BindImportVariables(const xex::Image& img) {
-    size_t missing = 0;
-    for (const xex::ImportLibrary& lib : img.import_libraries) {
-        Library which = LibraryFromName(lib.name.c_str());
-        for (const xex::Import& im : lib.imports) {
-            if (im.function) continue;
-            uint32_t address = ExportAddress(which, im.ordinal);
-            W32(im.record, address);
-            if (address) continue;
-            missing++;
-            LOGR("imports: %s 0x%X has no export for its variable", lib.name.c_str(), im.ordinal);
-        }
-    }
-    LOGR("imports: variables bound, %zu missing", missing);
-}
-
 void LogImage(const xex::Image& img) {
     LOGR("boot: title %08X, base %08X, entry %08X, %zu sections", img.title_id, img.base, img.entry,
          img.sections.size());
@@ -78,6 +61,23 @@ void MountUpdate(const xex::Package& update, const std::string& data_dir) {
 }
 
 }  // namespace
+
+// an import variable holds the export's address: a kernel variable, or a host thunk that calls the function
+void BindImportVariables(const xex::Image& img) {
+    size_t missing = 0;
+    for (const xex::ImportLibrary& lib : img.import_libraries) {
+        Library which = LibraryFromName(lib.name.c_str());
+        for (const xex::Import& im : lib.imports) {
+            if (im.function) continue;
+            uint32_t address = ExportAddress(which, im.ordinal);
+            W32(im.record, address);
+            if (address) continue;
+            missing++;
+            LOGR("imports: %s 0x%X has no export for its variable", lib.name.c_str(), im.ordinal);
+        }
+    }
+    LOGR("imports: variables bound, %zu missing", missing);
+}
 
 const xex::Image& LoadedImage() { return g_image; }
 

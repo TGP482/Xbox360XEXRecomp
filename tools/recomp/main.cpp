@@ -62,6 +62,10 @@ static bool LoadXex(const toml::table& t, Config& cfg) {
     if (auto a = x["releases"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.releases.push_back(*s);
+    if (auto a = x["modules"].as_array())
+        for (auto& i : *a)
+            if (auto s = i.value<std::string>()) cfg.modules.push_back(*s);
+    if (auto v = x["module_partitions"].value<int64_t>()) cfg.module_partitions = uint32_t(*v);
     if (auto a = x["data_ranges"].as_array())
         for (auto& i : *a)
             if (auto r = i.as_array(); r && r->size() == 2)
@@ -189,6 +193,8 @@ static bool LoadOverrides(const toml::table& t, Config& cfg) {
 //   [xex] xdk = build  includes <--xdk folder>/<build>/layout.toml
 //   [xex] releases = ["<config>", ...]  other releases the executable runs; XDK_ values come from the DLL
 //   [xex] release_of = "<config>"  this config is a release of that one: its names, at this image's addresses
+//   [xex] modules = ["<path>", ...]  the title's own DLLs, paths from the xex's folder: --module builds one of them,
+//     in module_partitions files
 //   [[update]] sha1, [update.addresses], [update.data]  a title update package the image may be built patched with
 //     (--update); [update.data] replaces [data] values the update changed, which addresses cannot show
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
@@ -450,26 +456,46 @@ static bool BuildRelease(Config& cfg, const fs::path& cfg_path, const fs::path& 
     return CodeGen(an, out_dir, &canon).Run();
 }
 
+// A DLL of the title's own that XexLoadImage loads, recompiled into a DLL of its own. The config's names are the
+// title's, so it takes none.
+static bool BuildModule(const Config& title, const fs::path& xex_path, const fs::path& out_dir) {
+    xex::Image img;
+    if (!ReadImage(xex_path, img)) return false;
+    std::fprintf(stderr, "%s: entry %08X base %08X\n", xex_path.filename().string().c_str(), img.entry, img.base);
+    Config cfg;
+    cfg.library = xex_path.filename().string();
+    cfg.partitions = title.module_partitions;
+    Analysis an(img, cfg);
+    an.Run();
+    if (!CheckOverrides(an)) return false;
+    fs::create_directories(out_dir);
+    return CodeGen(an, out_dir, nullptr, true).Run();
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> args;
     fs::path xdk_dir;
     fs::path update_path;
     bool usage = false;
+    bool module = false;
     for (int i = 1; i < argc; i++) {
         bool xdk = !std::strcmp(argv[i], "--xdk");
         bool update = !std::strcmp(argv[i], "--update");
-        if (!xdk && !update) args.push_back(argv[i]);
+        if (!std::strcmp(argv[i], "--module")) module = true;
+        else if (!xdk && !update) args.push_back(argv[i]);
         else if (++i >= argc) usage = true;
         else (xdk ? xdk_dir : update_path) = argv[i];
     }
-    if (args.empty() || usage) {
+    if (args.empty() || usage || (module && args.size() != 3)) {
         std::fprintf(stderr, "usage: xex_recomp <config.toml> [xex override] [out override] [--xdk <SDK xdk folder>] "
-                             "[--update <title update package>]\n");
+                             "[--update <title update package>]\n"
+                             "       xex_recomp <config.toml> <title DLL> <out> --module [--xdk <SDK xdk folder>]\n");
         return 1;
     }
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    if (module) return BuildModule(cfg, args[1], args[2]) ? 0 : 1;
     if (!cfg.releases.empty()) {
         if (xdk_dir.empty()) {
             std::fprintf(stderr, "%s: [xex] releases needs --xdk <the SDK's xdk folder>\n", args[0].c_str());

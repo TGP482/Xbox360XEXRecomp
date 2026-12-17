@@ -41,6 +41,7 @@ struct Image {
     std::wstring exe;
     std::string xex;
     fs::path config;
+    std::wstring module;  // a DLL of the title's own, [xex] modules: the name of the host DLL it becomes
 };
 
 // as CMakePresets.json and CMakeLists.txt compile it for build.bat
@@ -50,7 +51,9 @@ constexpr wchar_t kClangFlags[] =
     L"-nostdinc -nostdinc++ -w -mllvm -inline-threshold=500";
 constexpr wchar_t kLinkFlags[] = L"/dll /noentry /nodefaultlib /machine:x64 /opt:noicf";
 constexpr uint64_t kJobMemory = 512ull << 20;  // a compiler's peak on the biggest file is about half of this
-constexpr uint64_t kDiskNeeded = 1ull << 30;    // both images' sources, objects and DLLs, with room to spare
+constexpr uint64_t kGigabyte = 1ull << 30;
+constexpr uint64_t kDiskNeeded = kGigabyte;    // both images' sources, objects and DLLs, with room to spare
+constexpr uint64_t kDiskPerModule = 128ull << 20;
 
 // the window's colours, the game's where GameInfo::compiler_colours sets them
 struct Palette {
@@ -133,18 +136,40 @@ fs::path ConfigFor(const std::wstring& exe) {
     return {};
 }
 
+// the title's own DLLs its config lists
+void AddModules(const Image& title, std::vector<Image>& images) {
+    if (title.config.empty()) return;
+    try {
+        toml::table t = toml::parse_file(title.config.string());
+        const toml::array* modules = t["xex"]["modules"].as_array();
+        if (!modules) return;
+        for (const toml::node& m : *modules) {
+            std::string path = m.value_or(std::string());
+            images.push_back({title.exe, path, title.config, fs::path(path).stem().wstring()});
+        }
+    } catch (const toml::parse_error&) {
+    }
+}
+
 std::vector<Image> Images() {
     std::vector<Image> images;
     for (auto& [xex, exe] : kGame.images) {
         std::string name = exe;
         std::wstring wide(name.begin(), name.end());
-        images.push_back({wide, xex, ConfigFor(wide)});
+        Image title{wide, xex, ConfigFor(wide)};
+        images.push_back(title);
+        AddModules(title, images);
     }
     return images;
 }
 
-fs::path WorkDir(const Image& image) { return CompilerDir() / "work" / image.exe; }
-fs::path CodeDll(const Image& image) { return ExeDir() / (image.exe + L".dll"); }
+fs::path WorkDir(const Image& image) {
+    fs::path work = CompilerDir() / "work" / image.exe;
+    return image.module.empty() ? work : work / "modules" / image.module;
+}
+fs::path CodeDll(const Image& image) {
+    return image.module.empty() ? ExeDir() / (image.exe + L".dll") : ExeDir() / "modules" / (image.module + L".dll");
+}
 fs::path StampFile(const Image& image) { return WorkDir(image) / "built.txt"; }
 bool IsThisExe(const Image& image) {
     wchar_t self[MAX_PATH];
@@ -219,8 +244,10 @@ bool ReadXex(const GameFiles& game, const char* name, std::vector<uint8_t>& out)
         out.assign(std::istreambuf_iterator<char>(f), {});
         return true;
     }
+    std::string on_disc = name;
+    std::replace(on_disc.begin(), on_disc.end(), '/', '\\');
     const kernel::Disc* disc = kernel::MountedDisc();
-    return disc && disc->Load(name, out);
+    return disc && disc->Load(on_disc, out);
 }
 
 std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& images) {
@@ -228,11 +255,12 @@ std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& imag
     for (Image& image : images) {
         Target target{&image};
         if (!ReadXex(game, image.xex.c_str(), target.xex)) {
-            LOGR("Game code: no %s in the game files, %ls is not built", image.xex.c_str(), image.exe.c_str());
+            LOGR("Game code: no %s in the game files, %ls is not built", image.xex.c_str(),
+                 CodeDll(image).filename().c_str());
             continue;
         }
         if (game.config && image.xex == IMAGE_XEX) image.config = CompilerDir() / "config" / game.config;
-        target.update = game.update;
+        if (image.module.empty()) target.update = game.update;
         if (!StampFor(image, target.xex, target.update, target.stamp) || Current(target)) continue;
         stale.push_back(std::move(target));
     }
@@ -249,7 +277,8 @@ struct Job {
 uint32_t PartitionCount(const Image& image) {
     try {
         toml::table t = toml::parse_file(image.config.string());
-        return uint32_t(t["xex"]["partitions"].value_or(int64_t(0)));
+        if (image.module.empty()) return uint32_t(t["xex"]["partitions"].value_or(int64_t(0)));
+        return uint32_t(t["xex"]["module_partitions"].value_or(int64_t(16)));
     } catch (const toml::parse_error&) {
         return 0;
     }
@@ -357,11 +386,12 @@ bool Translate(std::vector<Target>& targets, Processes& run) {
     std::vector<HANDLE> processes;
     for (Target& target : targets) {
         fs::path work = WorkDir(*target.image);
-        fs::path xex = work / target.image->xex;
+        fs::path xex = work / fs::path(target.image->xex).filename();
         std::ofstream(xex, std::ios::binary).write(reinterpret_cast<const char*>(target.xex.data()), target.xex.size());
         std::wstring command = Quote(CompilerDir() / "xex_recomp.exe") + L" " + Quote(target.image->config);
         command += L" " + Quote(xex) + L" " + Quote(work);
         command += L" --xdk " + Quote(CompilerDir() / "xdk");
+        if (!target.image->module.empty()) command += L" --module";
         if (!target.update.empty()) {
             fs::path update = work / "title_update";
             std::ofstream(update, std::ios::binary)
@@ -378,7 +408,7 @@ bool Translate(std::vector<Target>& targets, Processes& run) {
     const wchar_t* missing_runtime = L"xex_recomp.exe needs msvcp140.dll and vcruntime140.dll beside it in the compiler folder. Extract the whole release again, then start the game.";
     for (size_t i = 0; i < processes.size(); i++) {
         DWORD code = Processes::ExitCode(processes[i]);
-        const std::string& xex = targets[i].image->xex;
+        const std::string xex = fs::path(targets[i].image->xex).filename().string();
         if (code == kDllNotFound) ok = RecordFailure(missing_runtime);
         else if (code) ok = RecordFailure(L"Translating " + std::wstring(xex.begin(), xex.end()) + L" failed.");
     }
@@ -488,13 +518,18 @@ std::wstring Blocker(const std::vector<Target>& targets) {
         if (target.image->config.empty())
             return L"The compiler folder is missing files. Extract the whole release again, then start the game.";
         std::error_code ec;
-        fs::create_directories(WorkDir(*target.image), ec);
+        fs::create_directories(CodeDll(*target.image).parent_path(), ec);
+        if (!ec) fs::create_directories(WorkDir(*target.image), ec);
         if (ec)
             return L"The game's folder cannot be written to. Move it somewhere you can write to, such as Documents.";
     }
+    auto is_module = [](const Target& t) { return !t.image->module.empty(); };
+    uint64_t needed = kDiskNeeded + std::count_if(targets.begin(), targets.end(), is_module) * kDiskPerModule;
     ULARGE_INTEGER free{};
-    if (GetDiskFreeSpaceExW(CompilerDir().c_str(), &free, nullptr, nullptr) && free.QuadPart < kDiskNeeded)
-        return L"Preparing the game needs 1 GB of free space on the drive it is on.";
+    if (GetDiskFreeSpaceExW(CompilerDir().c_str(), &free, nullptr, nullptr) && free.QuadPart < needed) {
+        std::wstring gigabytes = std::to_wstring((needed + kGigabyte - 1) / kGigabyte);
+        return L"Preparing the game needs " + gigabytes + L" GB of free space on the drive it is on.";
+    }
     return {};
 }
 
@@ -964,13 +999,13 @@ bool PrepareGameCode(const GameFiles& game) {
     auto others = std::remove_if(stale.begin(), stale.end(), [](const Target& t) { return !IsThisExe(*t.image); });
     g_others_unbuilt = others != stale.end();
     stale.erase(others, stale.end());
-    for (const Target& target : stale) LOGR("Game code: building %ls.dll", target.image->exe.c_str());
+    for (const Target& target : stale) LOGR("Game code: building %ls", CodeDll(*target.image).filename().c_str());
     bool built = stale.empty() || BuildWithWindow(stale);
     ReleaseMutex(lock);
     CloseHandle(lock);
     if (!built) return false;
     for (const Image& image : images)
-        if (IsThisExe(image) && dispatch::Load(CodeDll(image))) return true;
+        if (image.module.empty() && IsThisExe(image) && dispatch::Load(CodeDll(image))) return true;
     MessageBoxW(nullptr, L"The game's code could not be loaded, see the log in the logs folder.", kGame.title,
                 MB_ICONERROR);
     return false;

@@ -281,6 +281,16 @@ std::string CodeGen::Jump(uint32_t from, uint32_t to) {
     return TailCall(to);
 }
 
+// the context's tables are the title image's: a module calls through the runtime and its own imports
+std::string CodeGen::CallPointer(const std::string& target) const {
+    if (module_) return Fmt("ppc_icall(ctx, base, %s)", target.c_str());
+    return Fmt("ppc_call(ctx, base, %s, 0x%Xu, %u)", target.c_str(), code_base_, code_words_);
+}
+
+std::string CodeGen::CallImport(uint32_t slot) const {
+    return Fmt(module_ ? "PPCModuleImports[%u](ctx, base)" : "ppc_import(ctx, base, %u)", slot);
+}
+
 std::string CodeGen::TailCall(uint32_t to) {
     auto f = an_.functions.find(to);
     if (f == an_.functions.end() || f->second.kind == Kind::Import) unknown_calls_ = true;
@@ -288,7 +298,7 @@ std::string CodeGen::TailCall(uint32_t to) {
     if (f == an_.functions.end())
         return Fmt("{ PPC_SPILL; ppc_icall(ctx, base, 0x%Xu); return; }", to);
     if (f->second.kind == Kind::Import)
-        return Fmt("{ PPC_SPILL; ppc_import(ctx, base, %u); return; }", import_slots_.at(to));
+        return Fmt("{ PPC_SPILL; %s; return; }", CallImport(import_slots_.at(to)).c_str());
     return Fmt("{ PPC_SPILL; [[clang::musttail]] return %s(ctx, base); }", Sub(to).c_str());
 }
 
@@ -325,7 +335,7 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
         Line(Fmt("\tPPC_SPILL; ppc_icall(ctx, base, 0x%Xu); PPC_RELOAD;", target));
     } else if (f->second.kind == Kind::Import) {
         unknown_calls_ = true;
-        Line(Fmt("\tPPC_SPILL; ppc_import(ctx, base, %u); PPC_RELOAD;", import_slots_.at(target)));
+        Line(Fmt("\tPPC_SPILL; %s; PPC_RELOAD;", CallImport(import_slots_.at(target)).c_str()));
     } else {
         callees_.push_back(target);
         if (!Exact(target) || sync_.all || !reachable_) {
@@ -397,9 +407,8 @@ bool CodeGen::EmitBranch(const Insn& i) {
             std::string c = BranchCond(i);
             if (i.Link()) {
                 unknown_calls_ = true;
-                Line(Fmt("\tif (%s) { uint32_t t = uint32_t(%s); %s = 0x%Xull; PPC_SPILL; "
-                         "ppc_call(ctx, base, t, 0x%Xu, %u); PPC_RELOAD; }",
-                         c.c_str(), Lr().c_str(), LrW().c_str(), i.addr + 4, code_base_, code_words_));
+                Line(Fmt("\tif (%s) { uint32_t t = uint32_t(%s); %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }",
+                         c.c_str(), Lr().c_str(), LrW().c_str(), i.addr + 4, CallPointer("t").c_str()));
             } else {
                 Line(Fmt("\tif (%s) { PPC_SPILL; return; }", c.c_str()));
             }
@@ -409,9 +418,8 @@ bool CodeGen::EmitBranch(const Insn& i) {
             std::string c = BranchCond(i);
             if (!Always(i.Bo()) || i.Link()) unknown_calls_ = true;
             if (i.Link()) {
-                Line(Fmt("\tif (%s) { %s = 0x%Xull; PPC_SPILL; ppc_call(ctx, base, uint32_t(%s), 0x%Xu, %u); "
-                         "PPC_RELOAD; }",
-                         c.c_str(), LrW().c_str(), i.addr + 4, Ctr().c_str(), code_base_, code_words_));
+                Line(Fmt("\tif (%s) { %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }", c.c_str(), LrW().c_str(),
+                         i.addr + 4, CallPointer("uint32_t(" + Ctr() + ")").c_str()));
             } else if (Always(i.Bo())) {
                 EmitIndirect(i);
             } else {
@@ -630,7 +638,7 @@ std::string CodeGen::EmitLocalCopy(uint32_t entry) {
 
 std::string CodeGen::EmitImport(uint32_t entry, uint32_t slot) {
     std::string name = Sub(entry);
-    std::string out = Fmt("PPC_FUNC(__imp__%s) { ppc_import(ctx, base, %u); }\n", name.c_str(), slot);
+    std::string out = Fmt("PPC_FUNC(__imp__%s) { %s; }\n", name.c_str(), CallImport(slot).c_str());
     out += Fmt("PPC_WEAK_FUNC(%s, __imp__%s)\n\n", name.c_str(), name.c_str());
     return out;
 }

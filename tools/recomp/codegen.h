@@ -52,14 +52,15 @@ struct Canonical {
 
 class CodeGen {
 public:
-    CodeGen(const Analysis& an, std::filesystem::path out, const Canonical* canon = nullptr)
-        : an_(an), out_(std::move(out)), canon_(canon) {}
+    CodeGen(const Analysis& an, std::filesystem::path out, const Canonical* canon = nullptr, bool module = false)
+        : an_(an), out_(std::move(out)), canon_(canon), module_(module) {}
     bool Run();
 
 private:
     const Analysis& an_;
     std::filesystem::path out_;
     const Canonical* canon_;
+    bool module_;  // a DLL of the title's own: no host side but its tables
     std::map<uint32_t, uint32_t> import_slots_;  // import thunk to its index in PPCImports
     uint32_t code_base_ = 0;
     uint32_t code_words_ = 0;
@@ -141,6 +142,9 @@ private:
     void WriteMapping(const std::vector<uint32_t>& funcs, const std::vector<uint32_t>& stubs,
                       const std::vector<uint32_t>& absent) const;
     std::string SymbolTable(const std::vector<uint32_t>& absent) const;
+    std::string ImageTables(const std::vector<uint32_t>& funcs) const;
+    void WriteStats(const std::vector<uint32_t>& funcs) const;
+    void WriteModuleTables(const std::vector<uint32_t>& funcs) const;
     void WriteDefs() const;
     void WriteHostBodies(const std::vector<uint32_t>& stubs, const std::vector<uint32_t>& absent) const;
 
@@ -150,6 +154,8 @@ private:
     std::string BranchCond(const ppc::Insn& i);
     std::string Jump(uint32_t from, uint32_t to);
     std::string TailCall(uint32_t to);
+    std::string CallPointer(const std::string& target) const;
+    std::string CallImport(uint32_t slot) const;
     void EmitCall(const ppc::Insn& i, uint32_t target);
     void EmitHelper(uint32_t entry, bool tail);
     void EmitIndirect(const ppc::Insn& i);

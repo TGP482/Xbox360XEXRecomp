@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 #include "cpu/ppc_context.h"
 
@@ -20,6 +21,18 @@ uint32_t Symbol(uint32_t index);  // a config symbol's address by its place in t
 PPCFunc* const* Table();  // for PPCContext::table
 PPCFunc* const* Imports();  // for PPCContext::imports
 uint32_t HostThunk(PPCFunc* fn);
+
+// a DLL of the title's own, recompiled into a host DLL that stays loaded from its first use on
+struct Module {
+    uint32_t entry = 0;
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    std::vector<PPCFunc*> table;  // one slot per code word
+    bool Has(uint32_t va) const { return va >= lo && va < hi; }
+};
+const Module* LoadModule(const std::filesystem::path& dll);  // null when it is missing or not one
+bool Activate(const Module& module);  // its functions are found from now on
+void Deactivate(const Module& module);
 
 // [xex] releases: the loaded image's XDK layout values by key, which image_symbols.h's XDK_ names read
 constexpr uint32_t kMaxLayoutKeys = 256;

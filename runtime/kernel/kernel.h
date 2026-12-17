@@ -47,11 +47,13 @@ enum : uint32_t {
     kObjectPathNotFound = 0xC000003A,
     kMutantNotOwned = 0xC0000046,
     kSemaphoreLimitExceeded = 0xC0000047,
+    kInvalidImageFormat = 0xC000007B,
     kNotADirectory = 0xC0000103,
     kFileIsADirectory = 0xC00000BA,
     kNotSupported = 0xC00000BB,
     kDeviceNotConnected = 0xC000009D,
     kCannotDelete = 0xC0000121,
+    kDllInitFailed = 0xC0000142,
 };
 
 extern uint8_t* g_base;
@@ -244,6 +246,8 @@ bool ReadGameFile(const std::string& console_path, std::vector<uint8_t>& out);  
 void InitKernelData(const xex::Image& img);
 constexpr uint32_t kCriticalSectionSize = 0x1C;
 void InitCriticalSection(uint32_t cs);  // as RtlInitializeCriticalSection
+void PutTitleModule(const xex::Image& img);  // the module XexExecutableModuleHandle points at
+void BindImportVariables(const xex::Image& img);
 uint32_t XexHeaderField(uint32_t key);  // as RtlImageXexHeaderField on the title's header, 0 when absent
 
 // boot: the image, patched by the title update package when there is one, into guest memory, its imports bound, its

@@ -47,6 +47,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 - **Overridable Functions** - Makes every recompiled function replaceable, allowing a game to override any of them without editing generated code.
 - **Instruction Hooks** - Adds `[[hook]]`, which calls a game function before or after any instruction, and can return from or jump within the function.
 - **Analysis Overrides** - Adds `[[function]]`, `[[switch]]` and `[xex] data_ranges` to add functions, set switch targets and mark data the analysis gets wrong.
+- **Title DLLs** - Recompiles the DLLs a game loads while it runs, `[xex] modules`, and loads and unloads them as the console does.
 - **Incremental Builds** - Only rewrites generated files when their content changes, keeping rebuilds fast.
 - **Game Code on the Player's PC** - Builds the recompiled code into `<exe>.dll` on the first start of a release, from the player's own XEX, with the bundled recompiler, Clang and LLD behind a progress window. A release ships no game code.
 - **XDK Signatures** - Finds the XDK functions and data in a new game automatically and writes its config.

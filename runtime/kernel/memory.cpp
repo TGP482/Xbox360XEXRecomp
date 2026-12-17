@@ -342,6 +342,17 @@ void ReserveImage(uint32_t base, uint32_t size) {
     Commit(b, e - b);
 }
 
+void ReleaseImage(uint32_t base) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    auto it = g_reserved.find(base & ~(kLargePage - 1));
+    if (it == g_reserved.end()) return;
+    uint32_t start = it->first;
+    uint32_t size = it->second.size;
+    MarkCommitted(it->second, start, start, start + size, 0);
+    g_reserved.erase(it);
+    Decommit(start, size);
+}
+
 static Reservation* FindReservation(uint32_t addr, uint32_t* start) {
     auto it = g_reserved.upper_bound(addr);
     if (it == g_reserved.begin()) return nullptr;

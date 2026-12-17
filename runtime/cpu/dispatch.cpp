@@ -16,6 +16,8 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string_view>
@@ -105,11 +107,13 @@ const Export* FindEntry(kernel::Library lib, uint32_t ordinal) {
     return it == Exports().end() ? nullptr : &it->second;
 }
 
-// A missing import traps when called. Each slot gets its own stub, so the trap names the export.
-constexpr uint32_t kMaxImports = 2048;
+// A missing import traps when called. Each gets its own stub, so the trap names the export.
+constexpr uint32_t kMaxMissing = 2048;
+std::array<PPCImport, kMaxMissing> g_missing;
+uint32_t g_missing_count = 0;
 
 [[noreturn]] void MissingImport(PPCContext& ctx, uint32_t slot) {
-    const PPCImport& im = g_import_list[slot];
+    const PPCImport& im = g_missing[slot];
     LOGE("%s export 0x%X is not implemented, called from %08X", im.library, im.ordinal, uint32_t(ctx.lr));
     ppc_trap(ctx, uint32_t(ctx.lr), "unimplemented import");
 }
@@ -124,27 +128,64 @@ constexpr std::array<PPCFunc*, sizeof...(N)> MissingStubs(std::integer_sequence<
     return {&MissingStub<N>...};
 }
 
-constexpr auto kMissingStubs = MissingStubs(std::make_integer_sequence<uint32_t, kMaxImports>{});
+constexpr auto kMissingStubs = MissingStubs(std::make_integer_sequence<uint32_t, kMaxMissing>{});
+
+PPCFunc* BindImport(const PPCImport& im) {
+    if (PPCFunc* fn = kernel::FindExport(kernel::LibraryFromName(im.library), im.ordinal)) return fn;
+    LOGR("imports: %s 0x%X is not implemented", im.library, im.ordinal);
+    if (g_missing_count == kMaxMissing) {
+        LOGE("imports: more than %u missing imports, raise kMaxMissing", kMaxMissing);
+        std::abort();
+    }
+    g_missing[g_missing_count] = im;
+    return kMissingStubs[g_missing_count++];
+}
 
 void BindImports() {
-    size_t missing = 0;
-    for (uint32_t i = 0; g_import_list[i].library; i++) {
-        const PPCImport& im = g_import_list[i];
-        kernel::Library lib = kernel::LibraryFromName(im.library);
-        PPCFunc* fn = kernel::FindExport(lib, im.ordinal);
-        if (!fn) {
-            missing++;
-            LOGR("imports: %s 0x%X is not implemented", im.library, im.ordinal);
-            if (i >= kMaxImports) {
-                LOGE("imports: more than %u imports, raise kMaxImports", kMaxImports);
-                std::abort();
-            }
-            fn = kMissingStubs[i];
-        }
-        g_imports.push_back(fn);
-    }
-    LOGR("imports: %zu bound, %zu missing", g_imports.size() - missing, missing);
+    for (const PPCImport* im = g_import_list; im->library; im++) g_imports.push_back(BindImport(*im));
+    LOGR("imports: %zu bound, %u missing", g_imports.size() - g_missing_count, g_missing_count);
 }
+
+// the title's own DLLs whose images are loaded
+constexpr uint32_t kMaxModules = 16;
+std::array<std::atomic<const dispatch::Module*>, kMaxModules> g_modules;
+
+const dispatch::Module* ModuleAt(uint32_t va) {
+    for (auto& slot : g_modules) {
+        const dispatch::Module* m = slot.load(std::memory_order_acquire);
+        if (m && m->Has(va)) return m;
+    }
+    return nullptr;
+}
+
+bool InTitle(uint32_t va) { return va >= g_lo && va < g_hi; }
+
+#ifdef _WIN32
+template <typename T>
+T* Exported(HMODULE dll, const char* name) {
+    return reinterpret_cast<T*>(GetProcAddress(dll, name));
+}
+
+// the tables xex_recomp --module writes; the DLL's imports are bound here, once
+std::unique_ptr<dispatch::Module> ReadModule(HMODULE dll) {
+    auto* mappings = Exported<const PPCFuncMapping>(dll, "PPCFuncMappings");
+    auto* imports = Exported<const PPCImport>(dll, "PPCImports");
+    auto* bound = Exported<PPCFunc*>(dll, "PPCModuleImports");
+    auto* lo = Exported<const uint32_t>(dll, "PPCCodeBase");
+    auto* hi = Exported<const uint32_t>(dll, "PPCCodeEnd");
+    auto* entry = Exported<const uint32_t>(dll, "PPCEntryPoint");
+    if (!mappings || !imports || !bound || !lo || !hi || !entry) return nullptr;
+    auto m = std::make_unique<dispatch::Module>();
+    m->entry = *entry;
+    m->lo = *lo;
+    m->hi = *hi;
+    m->table.assign((m->hi - m->lo) / 4, nullptr);
+    for (const PPCFuncMapping* f = mappings; f->host; f++)
+        if (m->Has(f->guest)) m->table[(f->guest - m->lo) / 4] = f->host;
+    for (; imports->library; imports++) *bound++ = BindImport(*imports);
+    return m;
+}
+#endif
 
 }  // namespace
 
@@ -175,7 +216,7 @@ bool Load(const std::filesystem::path& dll) {
 #endif
 
 uint32_t EntryPoint() { return g_entry; }
-bool InCode(uint32_t va) { return va >= g_lo && va < g_hi; }
+bool InCode(uint32_t va) { return InTitle(va) || ModuleAt(va); }
 PPCFunc* const* Table() { return g_table.data(); }
 PPCFunc* const* Imports() { return g_imports.data(); }
 
@@ -190,7 +231,7 @@ void Init() {
     g_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
     for (const PPCFuncMapping* m = g_mappings; m->host; m++, n++) {
-        if (InCode(m->guest)) g_table[(m->guest - g_lo) / 4] = m->host;
+        if (InTitle(m->guest)) g_table[(m->guest - g_lo) / 4] = m->host;
 #ifdef _WIN32
         // the recompiler stored and reloaded around calls to it by what the body touches
         if (g_exact[n] && m->host != m->body) {
@@ -210,8 +251,41 @@ uint32_t Symbol(uint32_t index) { return g_symbols[index]; }
 uint32_t g_layout[kMaxLayoutKeys] = {};
 
 PPCFunc* Find(uint32_t guest) {
-    if (!InCode(guest) || (guest & 3)) return nullptr;
-    return g_table[(guest - g_lo) / 4];
+    if (guest & 3) return nullptr;
+    if (InTitle(guest)) return g_table[(guest - g_lo) / 4];
+    const Module* m = ModuleAt(guest);
+    return m ? m->table[(guest - m->lo) / 4] : nullptr;
+}
+
+#ifdef _WIN32
+// called by one thread at a time (kernel/modules.cpp)
+const Module* LoadModule(const std::filesystem::path& dll) {
+    static std::map<HMODULE, std::unique_ptr<Module>> loaded;
+    HMODULE handle = LoadLibraryW(dll.c_str());
+    if (!handle) return nullptr;
+    auto [it, first] = loaded.try_emplace(handle);
+    if (first) it->second = ReadModule(handle);
+    return it->second.get();
+}
+#else
+// the headless harness links one image's code in
+const Module* LoadModule(const std::filesystem::path&) { return nullptr; }
+#endif
+
+bool Activate(const Module& module) {
+    for (auto& slot : g_modules) {
+        const Module* none = nullptr;
+        if (slot.compare_exchange_strong(none, &module)) return true;
+    }
+    LOGE("dispatch: more than %u title DLLs loaded", kMaxModules);
+    return false;
+}
+
+void Deactivate(const Module& module) {
+    for (auto& slot : g_modules) {
+        const Module* active = &module;
+        if (slot.compare_exchange_strong(active, nullptr)) return;
+    }
 }
 
 uint32_t HostThunk(PPCFunc* fn) {

@@ -56,6 +56,7 @@ struct RegionInfo {
 };
 bool QueryVirtual(uint32_t addr, RegionInfo& out);
 void ReserveImage(uint32_t base, uint32_t size);
+void ReleaseImage(uint32_t base);
 
 // MmAllocatePhysicalMemoryEx: returns the address in the window of the page size its protect flags ask for
 uint32_t AllocPhysical(uint32_t size, uint32_t protect, uint32_t lowest, uint32_t highest, uint32_t align);

@@ -201,6 +201,11 @@ void CodeGen::WriteShared(const std::vector<uint32_t>& funcs, const std::vector<
     for (uint32_t f : funcs) s += Fmt("PPC_EXTERN_FUNC(%s);\n", Sub(f).c_str());
     for (uint32_t f : absent) s += Fmt("PPC_EXTERN_FUNC(sub_%08X);\n", f);
     for (uint32_t f : funcs) s += Fmt("PPC_FUNC(__imp__%s);\n", Sub(f).c_str());
+    if (module_) {
+        s += "extern \"C\" PPCFunc* PPCModuleImports[];\n";
+        WriteIfChanged(out_ / "ppc_recomp_shared.h", s);
+        return;
+    }
     std::map<std::string, bool> hooks;
     for (auto& [va, h] : an_.cfg.hooks) hooks.emplace(h.call, h.Returns());
     std::string exports = "#pragma once\n";
@@ -251,8 +256,7 @@ void CodeGen::WritePartitions(const std::vector<uint32_t>& funcs) {
     }
 }
 
-void CodeGen::WriteMapping(const std::vector<uint32_t>& funcs, const std::vector<uint32_t>& stubs,
-                           const std::vector<uint32_t>& absent) const {
+std::string CodeGen::ImageTables(const std::vector<uint32_t>& funcs) const {
     std::string s = "#include \"ppc_recomp_shared.h\"\n\n";
     s += Fmt("const uint32_t PPCCodeBase = 0x%Xu;\nconst uint32_t PPCCodeEnd = 0x%Xu;\n", code_base_,
              code_base_ + code_words_ * 4);
@@ -269,7 +273,18 @@ void CodeGen::WriteMapping(const std::vector<uint32_t>& funcs, const std::vector
         const Function& f = an_.functions.at(thunk);
         s += Fmt("\t{\"%s\", %u},\n", f.library.c_str(), f.ordinal);
     }
-    s += "\t{nullptr, 0},\n};\n\n";
+    return s + "\t{nullptr, 0},\n};\n\n";
+}
+
+// the runtime fills in the host side of each import as it loads the DLL
+void CodeGen::WriteModuleTables(const std::vector<uint32_t>& funcs) const {
+    std::string s = ImageTables(funcs) + Fmt("PPCFunc* PPCModuleImports[%zu] = {};\n", import_slots_.size() + 1);
+    WriteIfChanged(out_ / "ppc_func_mapping.cpp", s);
+}
+
+void CodeGen::WriteMapping(const std::vector<uint32_t>& funcs, const std::vector<uint32_t>& stubs,
+                           const std::vector<uint32_t>& absent) const {
+    std::string s = ImageTables(funcs);
     // the bodies the executable's stubs index (host_bodies.cpp), stubs then absent order; a base function a title
     // update has no function for traps
     std::set<uint32_t> bodies(funcs.begin(), funcs.end());
@@ -305,10 +320,11 @@ void CodeGen::WriteMapping(const std::vector<uint32_t>& funcs, const std::vector
 void CodeGen::WriteDefs() const {
     std::string library = Fmt("LIBRARY %s\nEXPORTS\n", an_.cfg.library.c_str());
     std::string exports;
-    for (const char* table : {"PPCFuncMappings", "PPCImports", "PPCCodeBase", "PPCCodeEnd", "PPCImageBase",
-                              "PPCImageEnd", "PPCEntryPoint", "PPCBodies", "PPCExactCallees", "PPCSymbols",
-                              "PPCUpdate"})
-        exports += Fmt("    %s DATA\n", table);
+    std::vector<const char*> tables = {"PPCFuncMappings", "PPCImports", "PPCCodeBase", "PPCCodeEnd", "PPCImageBase",
+                                       "PPCImageEnd", "PPCEntryPoint"};
+    if (module_) tables.push_back("PPCModuleImports");
+    else tables.insert(tables.end(), {"PPCBodies", "PPCExactCallees", "PPCSymbols", "PPCUpdate"});
+    for (const char* table : tables) exports += Fmt("    %s DATA\n", table);
     if (!an_.cfg.layout_keys.empty()) exports += "    PPCLayout DATA\n";
     WriteIfChanged(out_ / "exports.def", library + exports);
     WriteIfChanged(out_ / "imports.def", library + exports);
@@ -338,6 +354,15 @@ bool CodeGen::Run() {
     code_base_ = an_.CodeBase();
     code_words_ = (an_.CodeEnd() - code_base_) / 4;
     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
+    if (module_) {
+        WriteShared(funcs, {});
+        Summarize(funcs);
+        WritePartitions(funcs);
+        WriteModuleTables(funcs);
+        WriteDefs();
+        WriteStats(funcs);
+        return true;
+    }
     // the executable's stubs: the base image's functions, also for a title update or another release
     std::vector<uint32_t> stubs = canon_ ? canon_->stubs : funcs;
     std::string stub_list;
@@ -351,11 +376,15 @@ bool CodeGen::Run() {
     WriteMapping(funcs, stubs, absent);
     WriteDefs();
     WriteHostBodies(stubs, absent);
+    WriteStats(funcs);
+    return true;
+}
+
+void CodeGen::WriteStats(const std::vector<uint32_t>& funcs) const {
     size_t exact = 0;
     for (uint32_t f : funcs) exact += Exact(f) != nullptr;
     std::string stats = Fmt("functions %zu\ninstructions %zu\nexact summaries %zu\n", funcs.size(), insn_count_, exact);
     for (auto& [k, v] : unimpl_) stats += Fmt("unimplemented %s %zu\n", k.c_str(), v);
     WriteIfChanged(out_ / "ppc_recomp_stats.txt", stats);
     std::fprintf(stderr, "%s", stats.c_str());
-    return true;
 }

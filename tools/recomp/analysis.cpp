@@ -183,7 +183,23 @@ void Clobber(Regs& s, const Insn& i) {
     if (UpdatesBase(i.op)) s.r[i.Ra()] = Fresh(i);
 }
 
+// a call leaves r0, r3 to r12 and ctr to the callee
+void ClobberVolatile(Regs& s, const Insn& i) {
+    for (uint32_t n = 0; n <= 12; n++)
+        if (n != 1 && n != 2) s.r[n] = Value::Symbol(Mix(Fresh(i).id, n));
+    s.ctr = Fresh(i);
+}
+
+bool IsCall(const Insn& i) {
+    bool branch = i.op == Op::b || i.op == Op::bc || i.op == Op::bclr || i.op == Op::bcctr;
+    return branch && i.Link();
+}
+
 void Step(Regs& s, const Insn& i) {
+    if (IsCall(i)) {
+        ClobberVolatile(s, i);
+        return;
+    }
     switch (i.op) {
         case Op::addis:
             s.r[i.Rt()] = Add(s.Base(i.Ra()), Value::Const(i.Uimm() << 16), i);

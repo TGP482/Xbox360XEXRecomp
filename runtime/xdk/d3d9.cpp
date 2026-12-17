@@ -590,6 +590,65 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
     }
 }
 
+// the float components of a vertex format, 0 for the others
+uint32_t FloatsOf(uint32_t format) {
+    switch (xenos::TexFormat(format & 0x3F)) {
+        case xenos::TexFormat::k_32_FLOAT: return 1;
+        case xenos::TexFormat::k_32_32_FLOAT: return 2;
+        case xenos::TexFormat::k_32_32_32_FLOAT: return 3;
+        case xenos::TexFormat::k_32_32_32_32_FLOAT: return 4;
+        default: return 0;
+    }
+}
+
+// the corner of a rectangle across from a, whose neighbours are b and c
+void FourthCorner(const gpu::StreamFetch& sf, const uint8_t* a, const uint8_t* b, const uint8_t* c, uint8_t* out) {
+    std::memcpy(out, c, sf.fetch.stride);
+    bool swap = sf.endian == 2;
+    auto read = [&](const uint8_t* from) {
+        uint32_t v;
+        std::memcpy(&v, from + sf.fetch.address, 4);
+        return std::bit_cast<float>(swap ? __builtin_bswap32(v) : v);
+    };
+    for (uint32_t i = 0; i < FloatsOf(sf.fetch.format); i++) {
+        uint32_t at = i * 4;
+        uint32_t v = std::bit_cast<uint32_t>(read(b + at) + read(c + at) - read(a + at));
+        v = swap ? __builtin_bswap32(v) : v;
+        std::memcpy(out + sf.fetch.address + at, &v, 4);
+    }
+}
+
+// a rect list gives three corners of each rectangle and the GPU finds the fourth: made quads in vertices
+void RectsToQuads(gpu::DrawArgs& a, std::vector<gpu::StreamFetch>& streams, std::vector<uint8_t>& vertices) {
+    if (a.prim != gpu::kPrimRectList || a.indices) return;
+    uint32_t rects = a.count / 3;
+    size_t total = 0;
+    for (const gpu::StreamFetch& sf : streams) total += size_t(rects) * 4 * sf.fetch.stride;
+    std::vector<uint8_t> quads(total);
+    uint8_t* to = quads.data();
+    for (gpu::StreamFetch& sf : streams) {
+        uint32_t stride = sf.fetch.stride;
+        if (!sf.data || !stride) continue;
+        uint8_t* first = to;
+        for (uint32_t i = 0; i < rects; i++, to += 4 * stride) {
+            uint64_t at = uint64_t(a.start + i * 3) * stride;
+            if (at < sf.first || at + 3 * stride > sf.size) continue;
+            const uint8_t* from = sf.data + (at - sf.first);
+            std::memcpy(to, from, 2 * stride);
+            FourthCorner(sf, from, from + stride, from + 2 * stride, to + 2 * stride);
+            std::memcpy(to + 3 * stride, from + 2 * stride, stride);
+        }
+        sf.data = first;
+        sf.first = 0;
+        sf.size = uint32_t(to - first);
+    }
+    vertices = std::move(quads);
+    a.prim = gpu::kPrimQuadList;
+    a.start = 0;
+    a.count = rects * 4;
+    a.fenced = false;
+}
+
 // Tessellated draws: the GPU cuts each triangle into smaller ones and hands the vertex shader the triangle's three
 // indices with the weights of the place in it. Here the host's indices name the triangle and the place, and the shader
 // finds the title's indices through its last fetch.
@@ -1192,6 +1251,7 @@ void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t 
         return;
     }
     if (up_stride) KeepUserData(r, up_data, up_bytes);
+    RectsToQuads(r.draw, r.streams, r.vertices);
     r.corners = std::move(corners);
 }
 
@@ -1286,6 +1346,7 @@ void FlushVertices(uint32_t dev) {
     for (gpu::StreamFetch& sf : p.draw.streams) {
         if (sf.data) sf.data = p.draw.vertices.data();
     }
+    RectsToQuads(p.draw.draw, p.draw.streams, p.draw.vertices);
     if (p.buffer) {
         g_buffers[p.buffer].Now().Add() = std::move(p.draw);
     } else {
@@ -1417,6 +1478,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     static uint32_t raw[gpu::kRegCount];  // s's registers in guest order
     static std::vector<GpuLoad> loads;  // kept from draw to draw, under g_lock
     static std::vector<gpu::StreamFetch> streams;  // kept from draw to draw, under g_lock
+    static std::vector<uint8_t> quads;  // a rect list's, under g_lock
     {
         std::lock_guard shader_lock(g_shader_lock);
         ShaderEntry* vs = nullptr;
@@ -1428,8 +1490,9 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
     ApplyLoads(loads, ~0u, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
-    a.streams = streams.data();
     a.fenced = kFencesFollowDraws && !up_stride;
+    RectsToQuads(a, streams, quads);
+    a.streams = streams.data();
     DrawTiles(backend, s, a);
 }
 

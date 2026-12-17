@@ -1,5 +1,6 @@
 // The kernel's XMA functions a title decodes with directly: each context is a host object that decodes inside the
 // calls, as far as the title's input packets and free output allow, into 16 bit big endian PCM as the console does.
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -22,6 +23,7 @@ constexpr uint32_t kBlockBytes = 256;        // the output buffer's offsets coun
 constexpr uint32_t kSubframeSamples = 128;  // per channel, the unit the output is written in
 constexpr uint32_t kSampleRates[] = {24000, 32000, 44100, 48000};
 constexpr uint32_t kPacketBits = kPacketBytes * 8;
+constexpr uint32_t kPacketHeaderBits = 32;
 constexpr uint32_t kLoopForever = 255;
 
 // XMA_CONTEXT_INIT
@@ -249,6 +251,23 @@ KERNEL_EXPORT(0x230, XMASetInputBuffer1Valid) {
 
 KERNEL_EXPORT(0x231, XMAIsInputBuffer1Valid) {
     return WithContext(a[0], 0, [](Context& c) { return uint32_t(c.input_valid[1]); });
+}
+
+// (context, bits into the input buffer); the decoder finds a packet's first whole frame itself
+KERNEL_EXPORT(0x237, XMASetInputBufferReadOffset) {
+    uint32_t packet = a[1] / kPacketBits;
+    return WithContext(a[0], kFail, [&](Context& c) {
+        // no frame starts in the packet when the offset is past the end
+        uint32_t last = std::max(c.packets[c.current], 1u) - 1;
+        c.packet = std::min(packet, last);
+        if (c.decoder) c.decoder->Jump();
+        return kOk;
+    });
+}
+
+// a packet not read yet starts past its header
+KERNEL_EXPORT(0x238, XMAGetInputBufferReadOffset) {
+    return WithContext(a[0], 0, [](Context& c) { return c.packet * kPacketBits + kPacketHeaderBits; });
 }
 
 }  // namespace kernel

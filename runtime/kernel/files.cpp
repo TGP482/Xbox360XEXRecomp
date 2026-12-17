@@ -229,7 +229,9 @@ std::string ObjectName(uint32_t attrs) { return ReadAnsiString(R32(attrs + 4)); 
 void Complete(uint32_t event, uint32_t apc, uint32_t apc_ctx, uint32_t iosb) {
     if (event)
         if (ObjectRef e = FromHandle(event)) SetEvent(*e);
-    if (apc && Current()) QueueApc(*Current(), apc, apc_ctx, iosb, 0);
+    // bit 0 is a flag ReadFileEx and WriteFileEx set on the routine
+    uint32_t routine = apc & ~1u;
+    if (routine && Current()) QueueApc(*Current(), routine, apc_ctx, iosb, 0);
 }
 
 }  // namespace

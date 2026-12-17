@@ -380,6 +380,15 @@ KERNEL_EXPORT(0xF6, NtSetEvent) {
     return kSuccess;
 }
 
+// (handle, previous state out)
+KERNEL_EXPORT(0xE2, NtPulseEvent) {
+    ObjectRef o = FromHandle(a[0]);
+    if (!o) return kInvalidHandle;
+    int32_t prev = PulseEvent(*o);
+    if (a[1]) W32(a[1], uint32_t(prev));
+    return kSuccess;
+}
+
 KERNEL_EXPORT(0xCE, NtClearEvent) {
     ObjectRef o = FromHandle(a[0]);
     if (!o) return kInvalidHandle;

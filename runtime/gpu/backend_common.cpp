@@ -89,6 +89,17 @@ void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool dee
     }
 }
 
+void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out) {
+    out.clear();
+    if (!a.streams) return;
+    // the host's own fetch of a tessellated triangle's indices has no layout
+    size_t count = vs.fetches.size() - (vs.control_points ? 1 : 0);
+    for (size_t k = 0; k < count; k++) {
+        const StreamFetch& sf = a.streams[k];
+        out.push_back({sf.fetch.format | sf.endian << 8, sf.fetch.swizzle});
+    }
+}
+
 bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo) {
     switch (prim) {
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; return true;

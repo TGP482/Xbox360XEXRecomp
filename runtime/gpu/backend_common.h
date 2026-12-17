@@ -296,6 +296,8 @@ uint64_t GuestHash(const xenos::TextureFetch& t, const std::vector<xenos::Level>
 DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t);
 // which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
 void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]);
+// the layouts of the vertex shader's fetches as the draw's streams hold them
+void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out);
 // the window scissor in the target's pixels, within w x h
 Rect GuestScissor(const State& s, uint32_t w, uint32_t h);
 // an integer destination: the host format holding it and the resolve pass's ints (range, exponent adjust)

@@ -440,8 +440,8 @@ private:
     uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
 
     // shaders and states
-    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
-    Variant* FindVariant(Shader* s, const ShaderOptions& opt);
+    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts = {});
+    Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
     ID3D11VertexShader* VertexShader(const Variant& v);
     ID3D11PixelShader* PixelShader(const Variant& v);
     bool Async() const { return app::Get().async_shaders && !cap_; }
@@ -515,7 +515,7 @@ private:
     void CapSave(ID3D11ShaderResourceView* srv, uint32_t samples, bool depth, uint32_t w, uint32_t h,
                  const std::string& name);
     void CapSave(Target& t, const std::string& name);
-    void CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v);
+    void CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v, const FetchLayouts& layouts = {});
     FILE* cap_ = nullptr;
     std::unordered_set<const Variant*> cap_shaders_;  // variants whose HLSL this capture wrote
     std::filesystem::path cap_dir_;
@@ -590,8 +590,10 @@ private:
     struct LastVariant {
         Shader* shader = nullptr;
         ShaderOptions opt;
+        FetchLayouts layouts;
         Variant* variant = nullptr;
     } last_variants_[2];
+    FetchLayouts draw_layouts_;  // the draw's, kept from draw to draw for its memory
 
     // what the last draw set on the context, set again only where a draw differs; Unbind forgets it
     struct Binds {
@@ -1049,23 +1051,25 @@ void D3D11Backend::Adopt(Shader& s, const std::string&) {
     if (!host) host = std::make_unique<DxbcShader>();
 }
 
-Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
+Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts) {
     LastVariant& last = last_variants_[s->stage == ShaderStage::Vertex ? 0 : 1];
-    if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0) {
-        last.variant = FindVariant(s, opt);
+    if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0 || last.layouts != layouts) {
+        last.variant = FindVariant(s, opt, layouts);
         last.shader = s;
         last.opt = opt;
+        last.layouts = layouts;
     }
     if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
     return last.variant->dxbc.empty() ? nullptr : last.variant;
 }
 
-Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
-    uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
+Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts) {
+    uint64_t key = Hash64(layouts.data(), layouts.size() * sizeof(FetchLayout), Hash64(&opt, sizeof(opt), s->hash));
     auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
-    std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc);
+    std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc,
+                                       layouts);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxbc, ShaderTarget::Dxbc)) return v.get();
@@ -1844,7 +1848,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep);
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep);
-    Variant* vs = EnsureVariant(s.vs, vs_opt);
+    FillFetchLayouts(a, s.vs->info, draw_layouts_);
+    Variant* vs = EnsureVariant(s.vs, vs_opt, draw_layouts_);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
     if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
@@ -1915,7 +1920,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
         std::fprintf(cap_, "%04u draw prim %u count %u into %ux%u rt %u ds %u vs %p ps %p\n", cap_i_++, a.prim,
                      count, bound.w, bound.h, rt, ds, static_cast<const void*>(vs), static_cast<const void*>(ps));
         CapState(cap_, s);
-        CapShader(s.vs, vs_opt, vs);
+        CapShader(s.vs, vs_opt, vs, draw_layouts_);
         if (s.ps) CapShader(s.ps, ps_opt, ps);
         CapConstants(cap_, "vs", s.consts, vs->info);
         CapConstants(cap_, "ps", s.consts + kConstBytes, ps_info);
@@ -2445,10 +2450,12 @@ void D3D11Backend::CapSave(ID3D11ShaderResourceView* srv, uint32_t samples, bool
 }
 
 // a shader's HLSL as the draw used it, once per capture in the shaders folder, named by its variant in draws.txt
-void D3D11Backend::CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v) {
+void D3D11Backend::CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v,
+                             const FetchLayouts& layouts) {
     if (!cap_shaders_.insert(v).second) return;
     ShaderInfo info;
-    std::string hlsl = TranslateShader(sh->stage, sh->code.data(), sh->code.size(), opt, info, ShaderTarget::Dxbc);
+    std::string hlsl = TranslateShader(sh->stage, sh->code.data(), sh->code.size(), opt, info, ShaderTarget::Dxbc,
+                                       layouts);
     std::filesystem::path dir = cap_dir_ / "shaders";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

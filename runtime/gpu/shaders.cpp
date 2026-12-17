@@ -418,11 +418,22 @@ float Comp32(uint v, uint flags) {
     return (flags & 2) ? float(v) : float(v) / 4294967295.0;
 }
 
-float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
+)";
+
+const char* kAnyLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
 
 float4 VertexFetch(uint k, float index) {
     uint4 d = g_vfetch[k];
-    uint at = d.x + uint(max(int(round(index)), 0)) * d.y;
+)";
+
+// constant formats leave the compiler only their own path; its indices must stay inside v
+const char* kKnownLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s & 3] : (s == 5 ? 1.0 : 0.0); }
+
+float4 VertexFetch(uint k, float index, uint format, uint swizzle) {
+    uint4 d = uint4(g_vfetch[k].xy, format, swizzle);
+)";
+
+const char* kVertexFetchBody = R"(    uint at = d.x + uint(max(int(round(index)), 0)) * d.y;
     uint fmt = d.z & 63;
     uint fl = (d.z >> 6) & 3;
     uint endian = (d.z >> 8) & 3;
@@ -515,8 +526,8 @@ std::string PrevBody(const std::string& body) {
 class Translator {
 public:
     Translator(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt, ShaderInfo& info,
-               ShaderTarget target)
-        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info), target_(target) {}
+               ShaderTarget target, const FetchLayouts& layouts)
+        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info), target_(target), layouts_(layouts) {}
 
     std::string Translate();
 
@@ -569,6 +580,7 @@ private:
     const ShaderOptions& opt_;
     ShaderInfo& info_;
     ShaderTarget target_;
+    const FetchLayouts& layouts_;
     std::string body_;
     int indent_ = 0;
     bool index_written_ = false;  // vertex: r0.x, where the vertex's index arrives, written
@@ -866,7 +878,8 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index});
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
-    Line(F("float4 fv = VertexFetch(%u, %s);", k, index.c_str()));
+    std::string layout = k < layouts_.size() ? F(", 0x%X, 0x%X", layouts_[k].format, layouts_[k].swizzle) : "";
+    Line(F("float4 fv = VertexFetch(%u, %s%s);", k, index.c_str(), layout.c_str()));
     EmitWrite(Reg(f.Dst(), f.DstRel()), f.DstSwizzle(), "fv");
     NoteWrite(f.Dst(), f.DstRel(), Bits(f.DstSwizzle(), 0, 3) != 7);
     Close();
@@ -1149,6 +1162,7 @@ std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
+    if (!Pixel()) stage += std::string(layouts_.empty() ? kAnyLayout : kKnownLayout) + kVertexFetchBody;
     // DXBC has no register spaces: the vertex bytes take a texture slot; SPIR-V's sit in set 0 with the constants
     if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
     if (Spirv() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, "t0");
@@ -1393,9 +1407,9 @@ std::string Translator::Translate() {
 }  // namespace
 
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info, ShaderTarget target) {
+                            ShaderInfo& info, ShaderTarget target, const FetchLayouts& layouts) {
     info = {};
-    return Translator(stage, code, dwords, opt, info, target).Translate();
+    return Translator(stage, code, dwords, opt, info, target, layouts).Translate();
 }
 
 FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords) {

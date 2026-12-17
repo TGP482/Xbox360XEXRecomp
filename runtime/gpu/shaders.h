@@ -79,6 +79,15 @@ struct ShaderOptions {
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
     uint8_t unused[3] = {};  // size a multiple of 8, as titles write options as bytes
 };
+
+// a vertex fetch's VertexFetchConstant format and swizzle, known when the shader is built
+struct FetchLayout {
+    uint32_t format = 0;
+    uint32_t swizzle = 0;
+    bool operator==(const FetchLayout&) const = default;
+};
+using FetchLayouts = std::vector<FetchLayout>;
+
 constexpr uint32_t kSamplerHeapSlots = 2048;  // D3D12's most shader visible samplers
 constexpr uint32_t kMotionTarget = 4;  // past the title's four
 
@@ -114,9 +123,11 @@ struct ShaderHooks {
 inline const ShaderHooks* g_shader_hooks = nullptr;
 
 // DXBC also reads b4, a uint4 per four textures: each texture's swizzle, 3 bits per component as the fetch
-// constant numbers them, which Direct3D 11's views can't apply
+// constant numbers them, which Direct3D 11's views can't apply. layouts, one per vertex fetch, makes a shader for those
+// formats alone; empty reads them from b3
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info, ShaderTarget target = ShaderTarget::Dxil);
+                            ShaderInfo& info, ShaderTarget target = ShaderTarget::Dxil,
+                            const FetchLayouts& layouts = {});
 
 // what a pixel shader's first instruction fetches its first texture at: an interpolator and two of its components, reg
 // -1 when that instruction is no such fetch. A ray tracer runs a draw's alpha test on that texture alone

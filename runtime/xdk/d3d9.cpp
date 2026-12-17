@@ -1669,10 +1669,18 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     return vp;
 }
 
-// a surface's copy of its texture's fetch constant, mip_min set to its level, with a GPU address
-[[maybe_unused]] void SurfaceFetch(uint32_t surface, uint32_t out[6]) {
-    for (uint32_t i = 0; i < 6; i++) out[i] = R32(surface + XDK_Texture_FetchConstant + i * 4);
+// a texture's fetch constant with a GPU address
+[[maybe_unused]] void TextureFetchOf(uint32_t texture, uint32_t out[6]) {
+    for (uint32_t i = 0; i < 6; i++) out[i] = R32(texture + XDK_Texture_FetchConstant + i * 4);
     out[1] = mem::PhysicalFromVirtual(out[1] & 0xFFFFF000) | (out[1] & 0xFFF);
+}
+
+// the same for a surface, mip_min set to its level. Without the layout key it holds its own copy of the constant
+[[maybe_unused]] void SurfaceFetch(uint32_t surface, uint32_t out[6]) {
+    if (XDK_Surface_Texture == xdk::kUnknown) return TextureFetchOf(surface, out);
+    TextureFetchOf(R32(surface + XDK_Surface_Texture), out);
+    uint32_t level = R32(surface + XDK_Surface_Texture + 4) >> 28;
+    out[4] = (out[4] & ~0x3Cu) | level << 2;  // mip_min, bits 2 to 5
 }
 
 }  // namespace
@@ -1837,7 +1845,7 @@ uint64_t LevelHash(uint32_t texture) {
 HLE_AFTER(D3DTexture_LockRect) {
     if (!a[0] || a[1]) return;
     gpu::CopyArgs c;
-    SurfaceFetch(a[0], c.src);
+    TextureFetchOf(a[0], c.src);
     std::lock_guard lock(g_lock);
     Backend()->Copy(c);
 #ifdef SUB_D3DTexture_UnlockRect
@@ -1856,7 +1864,7 @@ HLE_AFTER(D3DTexture_UnlockRect) {
     g_locked.erase(it);
     if (!wrote) return;
     gpu::CopyArgs c;
-    SurfaceFetch(a[0], c.dst);
+    TextureFetchOf(a[0], c.dst);
     Backend()->Copy(c);
 }
 #endif

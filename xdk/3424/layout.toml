@@ -59,6 +59,8 @@ Device_TileRectsAlignedStride = 8
 Device_TilingTargets = 0x30A0
 Device_TilingExtent = 0x3264
 Texture_FetchConstant = 0x1C
+# a 48 byte surface (GetSurfaceLevel 822EB880): its texture, then its level in the top 4 bits of the next word
+Surface_Texture = 0x18
 # shader objects: the block listing the float literals the library has the GPU load at the draw (822FB2B0), and the
 # CPU address their data offsets count from (vertex shader init 822E6370)
 PixelShader_Literals = 0x28

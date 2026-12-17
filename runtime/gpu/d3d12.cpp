@@ -471,8 +471,9 @@ bool Unwritten(KeptVertices& k) {
 
 // counts before protection, the copy after: a write landing between them is in the copy
 void WatchKept(KeptVertices& k, const uint8_t* bytes, uint64_t size) {
-    uint32_t va = uint32_t(bytes - mem::Base());
-    if (!mem::InPhysical(va)) return;
+    uint64_t at = uint64_t(bytes - mem::Base());
+    uint32_t va = uint32_t(at);
+    if (at != va || !mem::InPhysical(va)) return;  // the host's own bytes, or the title's elsewhere
     k.pa = va & (mem::kPhysicalSize - 1);
     k.bytes = uint32_t(size);
     k.writes_seen = mem::Writes();

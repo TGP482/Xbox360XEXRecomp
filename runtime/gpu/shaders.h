@@ -57,6 +57,9 @@ struct ShaderInfo {
     bool kills = false;
     bool memexport = false;  // left out
     bool fetch_anywhere = false;  // vertex: a fetch reads at an index the shader computed, not its own
+    // vertex: drawn tessellated, r1 holds its triangle's three indices and r0 the weights. The last of fetches is the
+    // host's own then, {indices of each triangle, 12, 0, segments a side}, see kPatchShift
+    bool control_points = false;
     uint32_t unknown = 0;    // instructions not understood, translated as zero
     uint64_t constants[2] = {};  // a bit per two float constants read, all when read relative
     // DXBC: each texture's sampler slot, textures of one fetch constant sharing one past kDxbcSamplers
@@ -165,5 +168,10 @@ struct VertexFetchConstant {
     uint32_t swizzle;  // 3 bits per component: 0 to 3 a fetched component, 4 zero, 5 one
 };
 enum : uint32_t { kFetchSigned = 1 << 6, kFetchInteger = 1 << 7 };
+
+// a tessellated vertex's index: the steps from its triangle's first corner to the second, then to the third, then the
+// triangle
+constexpr uint32_t kPatchStepBits = 5;
+constexpr uint32_t kPatchShift = 2 * kPatchStepBits;
 
 }  // namespace gpu

@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -588,6 +589,121 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
     }
 }
 
+// Tessellated draws: the GPU cuts each triangle into smaller ones and hands the vertex shader the triangle's three
+// indices with the weights of the place in it. Here the host's indices name the triangle and the place, and the shader
+// finds the title's indices through its last fetch.
+using Indices = std::vector<uint32_t>;
+
+struct KeptCorners {
+    std::shared_ptr<const Indices> corners;  // three indices a triangle
+    uint64_t used = 0;                       // the last frame that drew them
+};
+std::mutex g_corners_lock;
+std::unordered_map<uint64_t, KeptCorners> g_corners;  // by what the title drew, under g_corners_lock
+uint64_t g_corners_frame = 0;                         // under g_corners_lock
+
+constexpr uint32_t kMaxSegments = 16;
+constexpr uint32_t kMaxPatches = 1u << (32 - gpu::kPatchShift);
+
+// a draw's indices in host order, its base vertex added; a strip cut as UINT32_MAX
+[[maybe_unused]] Indices ReadIndices(const gpu::DrawArgs& d) {
+    Indices out(d.count);
+    for (uint32_t i = 0; i < d.count; i++) {
+        uint32_t v = d.start + i;
+        uint32_t cut = UINT32_MAX;
+        if (d.indices && d.index32) {
+            std::memcpy(&v, d.indices + i * 4, 4);
+            v = d.index_endian ? __builtin_bswap32(v) : v;
+        } else if (d.indices) {
+            uint16_t half;
+            std::memcpy(&half, d.indices + i * 2, 2);
+            v = d.index_endian ? __builtin_bswap16(half) : half;
+            cut = UINT16_MAX;
+        }
+        out[i] = d.indices && v == cut ? UINT32_MAX : v + uint32_t(d.base_vertex);
+    }
+    return out;
+}
+
+// the corners of each triangle of a list, strip or fan
+[[maybe_unused]] Indices CornersOf(uint32_t prim, const Indices& index) {
+    Indices out;
+    bool list = prim == gpu::kPrimTriangleList;
+    bool fan = prim == gpu::kPrimTriangleFan;
+    size_t first = 0;  // of the strip running
+    for (size_t i = 0; i + 2 < index.size(); i += list ? 3 : 1) {
+        uint32_t a = index[fan ? 0 : i];
+        uint32_t b = index[i + 1];
+        uint32_t c = index[i + 2];
+        if (c == UINT32_MAX) first = i + 3;
+        if (a == UINT32_MAX || b == UINT32_MAX || c == UINT32_MAX) continue;
+        // every other triangle of a strip winds the other way
+        if (!list && !fan && ((i - first) & 1)) std::swap(a, b);
+        out.insert(out.end(), {a, b, c});
+    }
+    return out;
+}
+
+// the draw's corners, kept while the title draws the same indices
+[[maybe_unused]] std::shared_ptr<const Indices> KeepCorners(const gpu::DrawArgs& d) {
+    const uint32_t draw[] = {d.prim, d.count, d.start, uint32_t(d.base_vertex), d.index32};
+    uint64_t key = gpu::Hash64(draw, sizeof(draw));
+    if (d.indices) key = gpu::Hash64(d.indices, size_t(d.count) * (d.index32 ? 4 : 2), key);
+    std::lock_guard lock(g_corners_lock);
+    KeptCorners& kept = g_corners[key];
+    if (!kept.corners) kept.corners = std::make_shared<const Indices>(CornersOf(d.prim, ReadIndices(d)));
+    kept.used = g_corners_frame;
+    return kept.corners;
+}
+
+// each frame: corners no draw used for a while go, those a command buffer holds with it
+void DropCorners() {
+    constexpr uint64_t kKeptFrames = 300;  // far past the frames the render thread may be behind
+    std::lock_guard lock(g_corners_lock);
+    g_corners_frame++;
+    if (g_corners_frame % kKeptFrames) return;
+    std::erase_if(g_corners, [](const auto& e) { return g_corners_frame - e.second.used > kKeptFrames; });
+}
+
+// the indices of count triangles cut into segments a side, the same for every draw, so never freed
+[[maybe_unused]] const Indices& PatchIndices(uint32_t segments, uint32_t count) {
+    static std::mutex lock;
+    static std::deque<Indices> kept[kMaxSegments + 1];
+    std::lock_guard guard(lock);
+    std::deque<Indices>& lists = kept[segments];
+    size_t per_patch = size_t(segments) * segments * 3;
+    if (!lists.empty() && lists.back().size() >= count * per_patch) return lists.back();
+    uint32_t patches = lists.empty() ? count : std::max(count, uint32_t(lists.back().size() / per_patch) * 2);
+    patches = std::min(patches, kMaxPatches);
+    Indices& out = lists.emplace_back();
+    out.reserve(patches * per_patch);
+    for (uint32_t p = 0; p < patches; p++) {
+        auto place = [p](uint32_t second, uint32_t third) {
+            return p << gpu::kPatchShift | third << gpu::kPatchStepBits | second;
+        };
+        for (uint32_t t = 0; t < segments; t++) {
+            for (uint32_t s = 0; s + t < segments; s++) {
+                out.insert(out.end(), {place(s, t), place(s + 1, t), place(s, t + 1)});
+                if (s + t + 1 == segments) continue;
+                out.insert(out.end(), {place(s + 1, t), place(s + 1, t + 1), place(s, t + 1)});
+            }
+        }
+    }
+    return out;
+}
+
+// the sides' cuts from the tessellation registers, 0 for a mode the host does not draw. The level is how many cuts a
+// side has; between two whole ones the console slides new vertices in, here the nearest is drawn
+[[maybe_unused]] uint32_t SegmentsOf(uint32_t dev) {
+    constexpr uint32_t kHosCntl = 0x2285 - 0x2280;  // bits 0 to 1: discrete, continuous, adaptive
+    constexpr uint32_t kMaxLevel = 0x2286 - 0x2280;
+    constexpr uint32_t kAdaptive = 2;
+    uint32_t registers = dev + XDK_Device_Reg2280;
+    if ((R32(registers + kHosCntl * 4) & 3) >= kAdaptive) return 0;
+    float level = std::clamp(GF(registers + kMaxLevel * 4), 0.0f, float(kMaxSegments - 1));
+    return uint32_t(level + 0.5f) + 1;
+}
+
 // the float constants a shader's compiler fixed, which the library has the GPU load from the shader's data as the
 // draw binds it: written over the device's constants, as the GPU's are
 void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t base_at) {
@@ -803,6 +919,7 @@ struct Recorded {
     std::vector<uint8_t> indices;   // and a BeginIndexedVertices draw's indices
     std::vector<GpuLoad> loads;     // read again each time it runs, as the GPU does
     uint32_t predicate = 0;         // the runs it is for, 0 for all
+    std::shared_ptr<const Indices> corners;  // a tessellated draw's
 
     // as constructed, keeping what the vectors hold allocated
     void Reset() {
@@ -823,6 +940,7 @@ struct Recorded {
         indices.clear();
         loads.clear();
         predicate = 0;
+        corners.reset();
     }
 };
 
@@ -965,6 +1083,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
             read[3] = ps_info.constants[1];
         }
         Streams(dev, *vs, up_data, up_bytes, up_stride, r.streams);
+        if (vs_info.control_points) r.streams.back() = a.corners;
         return true;
     };
     bool known = false;
@@ -1011,7 +1130,7 @@ void KeepUserData(Recorded& r, uint32_t data, uint32_t bytes) {
 // a draw on a recording device; the buffers it reads stay the title's until the command buffer ran, as on the console.
 // Built in its list, as a Recorded is 14 KB; the list is the recording thread's until the buffer runs.
 void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes,
-                uint32_t up_stride) {
+                uint32_t up_stride, std::shared_ptr<const Indices> corners) {
     if (g_pending_count.load(std::memory_order_acquire)) {
         std::lock_guard lock(g_lock);
         FlushVertices(dev);
@@ -1024,6 +1143,7 @@ void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t 
         return;
     }
     if (up_stride) KeepUserData(r, up_data, up_bytes);
+    r.corners = std::move(corners);
 }
 
 // the device's tiling a recorded command runs in, read under g_lock, and the predication bits its run selects
@@ -1235,9 +1355,10 @@ void DrawTiles(gpu::Backend* backend, gpu::State& s, const gpu::DrawArgs& a) {
     s.predicated = selected;
 }
 
-void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_bytes = 0, uint32_t up_stride = 0) {
+void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_bytes = 0, uint32_t up_stride = 0,
+          std::shared_ptr<const Indices> corners = nullptr) {
     if (uint32_t buffer = RecordingTo(dev)) {
-        RecordDraw(dev, buffer, a, up_data, up_bytes, up_stride);
+        RecordDraw(dev, buffer, a, up_data, up_bytes, up_stride, std::move(corners));
         return;
     }
     std::lock_guard lock(g_lock);
@@ -1252,6 +1373,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
         ShaderEntry* vs = nullptr;
         if (!ReadShaders(dev, s, vs)) return;
         Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
+        if (backend->Info(vs->shader).control_points) streams.back() = a.corners;
     }
     ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
@@ -1259,6 +1381,32 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     a.streams = streams.data();
     a.fenced = kFencesFollowDraws && !up_stride;
     DrawTiles(backend, s, a);
+}
+
+// a draw whose primitives are triangles the GPU cuts up; drawn as they are by a shader that takes no corners
+[[maybe_unused]] void DrawTessellated(uint32_t dev, gpu::DrawArgs d) {
+    uint32_t segments = SegmentsOf(dev);
+    bool triangles = d.prim >= gpu::kPrimTriangleList && d.prim <= gpu::kPrimTriangleStrip;
+    if (!segments || !triangles) {
+        static std::atomic<bool> logged = false;
+        if (!logged.exchange(true)) LOGR("d3d: tessellated primitive %u, %u cuts, left out", d.prim, segments);
+        return;
+    }
+    std::shared_ptr<const Indices> corners = KeepCorners(d);
+    uint32_t patches = std::min(uint32_t(corners->size() / 3), kMaxPatches);
+    if (!patches) return;
+    constexpr uint32_t kPatchBytes = 3 * 4;
+    d.corners.data = reinterpret_cast<const uint8_t*>(corners->data());
+    d.corners.size = patches * kPatchBytes;
+    d.corners.fetch = {0, kPatchBytes, 0, segments};
+    d.prim = gpu::kPrimTriangleList;
+    d.count = patches * segments * segments * 3;
+    d.start = 0;
+    d.indices = reinterpret_cast<const uint8_t*>(PatchIndices(segments, patches).data());
+    d.index32 = true;
+    d.index_endian = 0;
+    d.base_vertex = 0;
+    Draw(dev, d, 0, 0, 0, std::move(corners));
 }
 
 // the library writes its own fences once the device is in the mode that does not wait on a GPU
@@ -1430,12 +1578,11 @@ HLE_FUNC(D3DDevice_DrawVertices) {
     return 0;
 }
 
-// (device, primitive, base vertex, start index, index count)
-HLE_FUNC(D3DDevice_DrawIndexedVertices) {
+// (device, primitive, base vertex, start index, index count); false without an index buffer
+static bool IndexedArgs(const Args& a, gpu::DrawArgs& d) {
     uint32_t ib = R32(a[0] + kDevIndices);
-    if (!ib) return 0;
+    if (!ib) return false;
     uint32_t format = R32(ib + XDK_IndexBuffer_Format);
-    gpu::DrawArgs d;
     d.prim = a[1];
     d.base_vertex = int32_t(a[2]);
     d.count = a[4];
@@ -1449,7 +1596,12 @@ HLE_FUNC(D3DDevice_DrawIndexedVertices) {
     // the buffer keeps its CPU address, the library converts it for the GPU itself
     uint32_t first = R32(ib + XDK_IndexBuffer_Address) + a[3] * (d.index32 ? 4 : 2);
     d.indices = static_cast<const uint8_t*>(HostPtr(first));
-    Draw(a[0], d);
+    return true;
+}
+
+HLE_FUNC(D3DDevice_DrawIndexedVertices) {
+    gpu::DrawArgs d;
+    if (IndexedArgs(a, d)) Draw(a[0], d);
     return 0;
 }
 
@@ -1463,6 +1615,27 @@ HLE_FUNC(D3DDevice_DrawVerticesUP) {
 }
 
 // entry points some XDK builds lack
+#ifdef SUB_D3DDevice_DrawTessellatedVertices
+// as DrawVertices
+HLE_FUNC(D3DDevice_DrawTessellatedVertices) {
+    gpu::DrawArgs d;
+    d.prim = a[1];
+    d.start = a[2];
+    d.count = a[3];
+    DrawTessellated(a[0], d);
+    return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_DrawIndexedTessellatedVertices
+// as DrawIndexedVertices
+HLE_FUNC(D3DDevice_DrawIndexedTessellatedVertices) {
+    gpu::DrawArgs d;
+    if (IndexedArgs(a, d)) DrawTessellated(a[0], d);
+    return 0;
+}
+#endif
+
 #ifdef SUB_D3DDevice_DrawIndexedVerticesUP
 // (device, primitive, min vertex index, vertex count, index count, index data, index format, vertex data, stride)
 HLE_FUNC(D3DDevice_DrawIndexedVerticesUP) {
@@ -1724,6 +1897,7 @@ HLE_FUNC(D3DDevice_Swap) {
     app::WaitWhileUnfocused();
     app::SplashFirstFrame();
     app::HandoverSwap();
+    DropCorners();
     {
         std::lock_guard lock(g_lock);
         // another thread may swap while the title writes them

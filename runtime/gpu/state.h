@@ -109,6 +109,7 @@ struct DrawArgs {
     uint32_t index_endian = 0;  // xenos::Endian
     int32_t base_vertex = 0;
     const StreamFetch* streams = nullptr;  // one per entry of the vertex shader's ShaderInfo::fetches
+    StreamFetch corners;  // a tessellated draw's, for the last fetch of a shader with ShaderInfo::control_points
     bool fenced = false;  // buffers kept until a fence past the draw passes, else rewritten at once
     uint64_t fences = 0;  // fences passed before the draw ran, as Threaded counts them
 };

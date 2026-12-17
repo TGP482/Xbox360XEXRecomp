@@ -572,6 +572,7 @@ private:
     std::string body_;
     int indent_ = 0;
     bool index_written_ = false;  // vertex: r0.x, where the vertex's index arrives, written
+    bool corners_written_ = false;  // vertex: r1, where a tessellated triangle's indices arrive, written
     // pixel: per register the flagged texture plus one its last 2D fetch read, 0 none (CompareSite)
     uint8_t fetched_[64] = {};
     uint32_t coords_kept_ = 0;  // textures whose fetches keep their coordinates in g_tc<i>
@@ -850,6 +851,7 @@ void Translator::EmitWrite(const std::string& dst, uint32_t swizzle, const char*
 // r0.x holds the vertex's index until something writes it
 void Translator::NoteWrite(uint32_t reg, bool rel, bool x) {
     if (rel || (reg == 0 && x)) index_written_ = true;
+    if (rel || reg == 1) corners_written_ = true;
 }
 
 void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
@@ -859,6 +861,7 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     }
     bool own_index = f.Src() == 0 && !f.SrcRel() && f.IndexComponent() == 0 && !index_written_;
     if (!own_index) info_.fetch_anywhere = true;
+    if (f.Src() == 1 && !f.SrcRel() && !corners_written_) info_.control_points = true;
     uint32_t k = uint32_t(info_.fetches.size());
     info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index});
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
@@ -1220,6 +1223,18 @@ const char* kTitleClip = R"(    // VTX_W0_FMT clear: w is given as 1/w
     if (g_vtx_fmt & 2) pos.z *= pos.w;
 )";
 
+// a tessellated vertex's inputs from kPatchFetch, the fetch that holds its triangle's indices: the weights come in r0 zyx
+const char* kPatchInput = R"(void PatchInput(uint id) {
+    uint4 corners = g_vfetch[kPatchFetch];
+    uint segments = max(corners.w, 1);
+    uint second = id & 31;
+    uint third = id >> 5 & 31;
+    r[0] = float4(float3(third, second, segments - second - third) / segments, 0);
+    r[1] = float4(g_vertices.Load3(corners.x + (id >> 10) * corners.y), 0);
+}
+)";
+static_assert(kPatchStepBits == 5 && kPatchShift == 10);
+
 // a motion draw's position this frame and last, the vertex's centre: a point's corners move with it
 const char* kMotionOut = R"(    v.cur = HostClip(title);
     v.prev = g_prev == 2 ? HostClip(mul(title, g_reproject)) : 0;
@@ -1259,15 +1274,19 @@ static const float2 kCorners[6] = {float2(-1, 1), float2(1, 1), float2(-1, -1),
                                     float2(-1, -1), float2(1, 1), float2(1, -1)};
 )";
     if (motion) s += "\nfloat4 TitleClip(float4 pos) {\n" + title_clip + "    return pos;\n}\n";
+    if (info_.control_points) {
+        s += F("\nstatic const uint kPatchFetch = %zu;\n", info_.fetches.size() - 1) + kPatchInput;
+    }
     s += R"(
 VOut main(uint id : SV_VertexID) {
     // a point's index carries its corner in the low 3 bits
     uint corner = g_points ? id & 7 : 0;
     if (g_points) id >>= 3;
-    // SV_VertexID leaves out the draw's base vertex
-    r[0].x = float(int(id) + g_base_vertex);
-    Run();
 )";
+    s += info_.control_points ? "    PatchInput(id);\n"
+                              : "    // SV_VertexID leaves out the draw's base vertex\n"
+                                "    r[0].x = float(int(id) + g_base_vertex);\n";
+    s += "    Run();\n";
     s += motion ? "    float4 pos = TitleClip(o_pos);\n" : "    float4 pos = o_pos;\n" + title_clip;
     s += R"(    VOut v;
     v.clip0 = float4(dot(pos, g_clip[0]), dot(pos, g_clip[1]), dot(pos, g_clip[2]), dot(pos, g_clip[3]));
@@ -1287,7 +1306,11 @@ VOut main(uint id : SV_VertexID) {
          R"(    v.pos = pos;
     v.o = o;
 )";
-    if (motion) s += kMotionOut;
+    if (motion) {
+        std::string out = kMotionOut;
+        if (info_.control_points) out.replace(out.find("RunPrev();"), 10, "PatchInput(id);\n        RunPrev();");
+        s += out;
+    }
     return s + "    return v;\n}\n";
 }
 
@@ -1362,6 +1385,7 @@ std::string Translator::Translate() {
     if (branches) EmitDispatch(cfs);
     else EmitStraight(cfs);
     info_.kills = body_.find("Kill(") != std::string::npos;
+    if (info_.control_points) info_.fetches.push_back({UINT16_MAX, 0, 0, true});
     std::string prev = opt_.motion && !Pixel() ? "\nvoid RunPrev() {\n" + PrevBody(body_) + "}\n" : "";
     return Head() + "\nvoid Run() {\n" + body_ + "}\n" + prev + Entry();
 }

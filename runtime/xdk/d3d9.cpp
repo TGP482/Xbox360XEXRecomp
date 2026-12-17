@@ -176,7 +176,7 @@ void RequireLayout() {
 #if HAS_D3DDevice_BeginVertices || HAS_D3DDevice_BeginIndexedVertices
     XDK_REQUIRE("d3d9", XDK_KEY(Device_VerticesEnd));
 #endif
-#if HAS_D3DDevice_GpuLoadShaderConstantF4
+#if HAS_D3DDevice_GpuLoadShaderConstantF4 || HAS_D3DDevice_GpuBeginShaderConstantF4
     XDK_REQUIRE("d3d9", XDK_KEY(Device_ConstantsDirty));
 #endif
 #if HAS_D3DDevice_QueryBufferSpace
@@ -621,6 +621,8 @@ struct GpuLoad {
     uint32_t first = 0;  // register, vertex 0 to 255 then pixel
     uint32_t count = 0;
     uint32_t address = 0;
+    uint32_t predicate = 0;  // the runs it is for, 0 for all
+    std::shared_ptr<const uint32_t> room;  // the host's memory at address, freed with the last copy of the load
 };
 // by device; the map under g_loads_lock, a device's list only its own thread touches, so loads never wait on g_lock
 std::unordered_map<uint32_t, std::vector<GpuLoad>> g_loads;
@@ -661,12 +663,13 @@ void AddCleanRuns(const GpuLoad& l, const uint64_t dirty[2], std::vector<GpuLoad
             uint32_t from = std::max(r, stage_first + g * kGroup);
             uint32_t to = std::min(stage_end, stage_first + (g + run) * kGroup);
             uint32_t address = l.address + (from - l.first) * kRegBytes;
-            bool joins = !out.empty() && out.back().first + out.back().count == from &&
+            bool joins = !out.empty() && out.back().predicate == l.predicate &&
+                         out.back().first + out.back().count == from &&
                          out.back().address + out.back().count * kRegBytes == address;
             if (joins) {
                 out.back().count += to - from;
             } else {
-                out.push_back({from, to - from, address});
+                out.push_back({from, to - from, address, l.predicate, l.room});
             }
             g += run;
         }
@@ -684,8 +687,40 @@ void CleanLoads(uint32_t dev, const std::vector<GpuLoad>* loads, std::vector<Gpu
 
 void LoadsFor(uint32_t dev, std::vector<GpuLoad>& out) { CleanLoads(dev, DeviceLoads(dev), out); }
 
-void ApplyLoads(const std::vector<GpuLoad>& loads, uint8_t* consts) {
-    for (const GpuLoad& l : loads) std::memcpy(consts + l.first * kRegBytes, HostPtr(l.address), l.count * kRegBytes);
+// whether a command recorded under predicate is part of a run that selects these bits
+bool Selected(uint32_t predicate, uint32_t select) { return !predicate || (predicate & select); }
+
+void ApplyLoads(const std::vector<GpuLoad>& loads, uint32_t select, uint8_t* consts) {
+    for (const GpuLoad& l : loads) {
+        if (!Selected(l.predicate, select)) continue;
+        std::memcpy(consts + l.first * kRegBytes, HostPtr(l.address), l.count * kRegBytes);
+    }
+}
+
+// SetCommandBufferPredication's bits by device, for what it records from then on
+std::unordered_map<uint32_t, uint32_t> g_predicates;  // under g_loads_lock
+std::atomic<bool> g_predicates_used = false;
+
+uint32_t PredicateOf(uint32_t dev) {
+    if (!g_predicates_used.load(std::memory_order_acquire)) return 0;
+    std::shared_lock lock(g_loads_lock);
+    auto it = g_predicates.find(dev);
+    return it == g_predicates.end() ? 0 : it->second;
+}
+
+// a load on the device's list; an older one it covers in every run it is for is gone
+[[maybe_unused]] void AddLoad(uint32_t dev, GpuLoad load) {
+    load.predicate = PredicateOf(dev);
+    std::vector<GpuLoad>* loads = nullptr;
+    {
+        std::lock_guard lock(g_loads_lock);
+        loads = &g_loads[dev];
+    }
+    std::erase_if(*loads, [&](const GpuLoad& l) {
+        bool covered = l.first >= load.first && l.first + l.count <= load.first + load.count;
+        return covered && (!load.predicate || (l.predicate && !(l.predicate & ~load.predicate)));
+    });
+    loads->push_back(std::move(load));
 }
 
 // a draw's shaders and their link, under g_shader_lock; false when the vertex shader is not known
@@ -767,6 +802,7 @@ struct Recorded {
     std::vector<uint8_t> vertices;  // a BeginVertices draw's copy of what the title wrote
     std::vector<uint8_t> indices;   // and a BeginIndexedVertices draw's indices
     std::vector<GpuLoad> loads;     // read again each time it runs, as the GPU does
+    uint32_t predicate = 0;         // the runs it is for, 0 for all
 
     // as constructed, keeping what the vectors hold allocated
     void Reset() {
@@ -786,6 +822,7 @@ struct Recorded {
         vertices.clear();
         indices.clear();
         loads.clear();
+        predicate = 0;
     }
 };
 
@@ -949,6 +986,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     CopyBanks(r.state, read, r);
     std::copy(std::begin(read), std::end(read), t_read);
     CleanLoads(dev, loads, r.loads);
+    r.predicate = PredicateOf(dev);
     r.draw = a;
     // read where the title keeps it until a fence passes the run, as the GPU reads it; user pointer data is copied
     r.draw.fenced = kFencesFollowDraws && !up_stride;
@@ -988,11 +1026,12 @@ void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t 
     if (up_stride) KeepUserData(r, up_data, up_bytes);
 }
 
-// the device's tiling a recorded command runs in, read under g_lock
+// the device's tiling a recorded command runs in, read under g_lock, and the predication bits its run selects
 struct RunTiling {
     uint32_t width = 0;
     uint32_t height = 0;
     gpu::Rect predicated{};
+    uint32_t select = ~0u;
 };
 
 RunTiling TilingNow() {
@@ -1012,7 +1051,7 @@ void ReadyState(Recorded& r, const RunTiling& tiling, uint64_t fences) {
 }
 
 void Ready(Recorded& r, const RunTiling& tiling, uint64_t fences) {
-    ApplyLoads(r.loads, r.bank_bytes.data());
+    ApplyLoads(r.loads, tiling.select, r.bank_bytes.data());
     ReadyState(r, tiling, fences);
 }
 
@@ -1093,7 +1132,7 @@ bool VerticesEnded(uint32_t dev) {
 
 // a command buffer's list on the render thread, in order, after the BeginVertices draws its recording left; the
 // title goes on as the GPU's commands would run behind it
-void Replay(uint32_t dev, uint32_t buffer) {
+void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
     std::vector<uint32_t> recording;
@@ -1106,11 +1145,17 @@ void Replay(uint32_t dev, uint32_t buffer) {
     std::shared_ptr<Commands> list = it->second.lists[it->second.at];
     size_t size = list->size();
     RunTiling tiling = TilingNow();
-    Backend()->Run([list, size, tiling](gpu::Backend& renderer, uint64_t fences) {
+    tiling.select = select;
+    Backend()->Run([list, size, tiling, select](gpu::Backend& renderer, uint64_t fences) {
         // a run of draws goes as one batch, which the renderer may record on several threads
         for (size_t i = 0; i < size;) {
             size_t end = i;
-            while (end < size && (*list)[end].op == RecordedOp::Draw) end++;
+            auto selected = [&](const Recorded& r) { return Selected(r.predicate, select); };
+            if (!selected((*list)[i])) {
+                i++;
+                continue;
+            }
+            while (end < size && (*list)[end].op == RecordedOp::Draw && selected((*list)[end])) end++;
             if (end == i) {
                 RunRecorded(&renderer, (*list)[i++], tiling, fences);
                 continue;
@@ -1127,7 +1172,7 @@ void Replay(uint32_t dev, uint32_t buffer) {
             };
             auto finish = [&, first = i](size_t k) {
                 Recorded& r = (*list)[first + k];
-                ApplyLoads(r.loads, r.bank_bytes.data());
+                ApplyLoads(r.loads, select, r.bank_bytes.data());
             };
             renderer.DrawBatch(end - i, get, finish);
             i = end;
@@ -1210,7 +1255,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     }
     ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
-    ApplyLoads(loads, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
+    ApplyLoads(loads, ~0u, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
     a.streams = streams.data();
     a.fenced = kFencesFollowDraws && !up_stride;
     DrawTiles(backend, s, a);
@@ -1252,6 +1297,7 @@ void PassFence(uint32_t writeback, uint32_t fence) {
     if (uint32_t buffer = RecordingTo(dev)) {
         Recorded& r = g_buffers[buffer].Now().Add();
         r.op = RecordedOp::Clear;
+        r.predicate = PredicateOf(dev);
         r.state = s;
         r.flags = flags;
         std::memcpy(r.color, rgba, sizeof(rgba));
@@ -1332,6 +1378,7 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     if (uint32_t buffer = RecordingTo(dev)) {
         Recorded& rec = g_buffers[buffer].Now().Add();
         rec.op = RecordedOp::Resolve;
+        rec.predicate = PredicateOf(dev);
         rec.state = s;
         rec.resolve = r;
         return;
@@ -1734,6 +1781,7 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
         // a recording starts with every constant dirty
         std::lock_guard loads_lock(g_loads_lock);
         g_loads[dev].clear();
+        g_predicates.erase(dev);
     }
     GUEST_ORIG(D3DDevice_BeginCommandBuffer)(ctx, base);
     std::lock_guard lock(g_lock);
@@ -1742,28 +1790,55 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
 #endif
 
 #ifdef SUB_D3DDevice_RunCommandBuffer
-// (device, command buffer): what it recorded runs now; the library's packets for it go nowhere
+// (device, command buffer, predication bits): what it recorded for those bits or for every run goes now; the library's
+// packets for it go nowhere
 HLE_FUNC(D3DDevice_RunCommandBuffer) {
-    Replay(a[0], a[1]);
+    Replay(a[0], a[1], a[2]);
     return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_SetCommandBufferPredication
+PPC_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetCommandBufferPredication));
+
+// (device, tile bits, the title's bits): what is recorded next is for runs that select one of them, both 0 for every
+// run. The host draws every tile at once, so a command for some tiles is for every run.
+PPC_FUNC(GUEST(D3DDevice_SetCommandBufferPredication)) {
+    uint32_t dev = uint32_t(ctx.r[3]);
+    uint32_t tiles = uint32_t(ctx.r[4]);
+    uint32_t bits = uint32_t(ctx.r[5]);
+    GUEST_ORIG(D3DDevice_SetCommandBufferPredication)(ctx, base);
+    std::lock_guard lock(g_loads_lock);
+    g_predicates[dev] = tiles ? 0 : bits;
+    g_predicates_used.store(true, std::memory_order_release);
 }
 #endif
 
 #ifdef SUB_D3DDevice_GpuLoadShaderConstantF4
 // (device, stage 0 vertex 1 pixel, first register, data, float4 count): the GPU loads the constants from memory as
-// it reaches this, so the draws after it read the memory as it is when they run; an older load it covers is gone
+// it reaches this, so the draws after it read the memory as it is when they run
 HLE_FUNC(D3DDevice_GpuLoadShaderConstantF4) {
     uint32_t first = std::min(a[1] * kStageRegs + a[2], 2 * kStageRegs);
     uint32_t count = std::min(a[4], 2 * kStageRegs - first);
-    std::vector<GpuLoad>* list = nullptr;
-    {
-        std::lock_guard lock(g_loads_lock);
-        list = &g_loads[a[0]];
-    }
-    std::vector<GpuLoad>& loads = *list;
-    std::erase_if(loads, [&](const GpuLoad& l) { return l.first >= first && l.first + l.count <= first + count; });
-    loads.push_back({first, count, a[3]});
+    AddLoad(a[0], {first, count, a[3]});
     return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_GpuBeginShaderConstantF4
+// (device, stage, first register, float4 count): room the title writes the constants into before its next draw, for
+// the GPU to load them from
+HLE_FUNC(D3DDevice_GpuBeginShaderConstantF4) {
+    uint32_t first = std::min(a[1] * kStageRegs + a[2], 2 * kStageRegs);
+    uint32_t count = std::min(a[3], 2 * kStageRegs - first);
+    uint32_t at = mem::AllocSystem(a[3] * kRegBytes);
+    if (!at) return 0;
+    auto free_room = [](const uint32_t* room) {
+        mem::FreeSystem(*room);
+        delete room;
+    };
+    AddLoad(a[0], {first, count, at, 0, {new uint32_t(at), free_room}});
+    return at;
 }
 #endif
 

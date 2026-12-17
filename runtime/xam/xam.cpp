@@ -321,6 +321,11 @@ XAM_EXPORT(0x2C6, XamShowPlayerReviewUI) {
     return kErrorSuccess;
 }
 
+XAM_EXPORT(0x2C7, XamShowMarketplaceUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
 XAM_EXPORT(0x2D5, XamShowGamerCardUIForXUID) {
     ShowUi();
     return kErrorSuccess;
@@ -358,15 +363,18 @@ std::string ReadWideText(uint32_t va) {
     return s;
 }
 
-}  // namespace
-
 // (user, title, text, button count, buttons, focus button, flags, result out, overlapped): the focused button
-XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) {
+uint32_t AnswerMessageBox(const Args& a) {
     LOGR("message box: %s: %s, answered with button %u", ReadWideText(a[1]).c_str(), ReadWideText(a[2]).c_str(), a[5]);
     ShowUi();
     W32(a[7], a[5]);
     return Complete(a[8], kErrorSuccess);
 }
+
+}  // namespace
+
+XAM_EXPORT(0x2CA, XamShowMessageBoxUI) { return AnswerMessageBox(a); }
+XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) { return AnswerMessageBox(a); }
 
 // the console shows the error and the title ends
 XAM_EXPORT(0x2D9, XamShowDirtyDiscErrorUI) {

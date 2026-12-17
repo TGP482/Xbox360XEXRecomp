@@ -52,6 +52,9 @@ XAM_EXPORT(0x20E, XamUserGetName) {
     return kErrorSuccess;
 }
 
+// (picture key, title out, big tile out, small tile out): the offline profile has no gamer picture
+XAM_EXPORT(0x30A, XamParseGamerTileKey) { return kErrorNotFound; }
+
 // (user, privilege, result out): an offline profile has no parental limits
 XAM_EXPORT(0x212, XamUserCheckPrivilege) {
     if (!SignedIn(a[0])) return kErrorNoSuchUser;

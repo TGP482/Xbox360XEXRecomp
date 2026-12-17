@@ -35,6 +35,14 @@ FetchContent_MakeAvailable(tomlplusplus imgui SDL3 ffmpeg vulkan_headers dxc)
 file(GLOB XEX_FFMPEG_DLLS ${ffmpeg_SOURCE_DIR}/bin/avcodec-*.dll ${ffmpeg_SOURCE_DIR}/bin/avutil-*.dll
     ${ffmpeg_SOURCE_DIR}/bin/swresample-*.dll)
 
+# the game functions its sources replace, written only when they change: the generated code depends on them
+set(XEX_OVERRIDES ${CMAKE_BINARY_DIR}/overrides.txt)
+add_custom_target(xex_overrides
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DOUT=${XEX_OVERRIDES}
+            -P ${XEX_SDK_DIR}/cmake/Overrides.cmake
+    BYPRODUCTS ${XEX_OVERRIDES}
+    VERBATIM)
+
 # What the game needs to build its code on the player's PC (runtime/app/game_code.cpp), beside the executables: the
 # recompiler, clang and lld from the toolchain building this, the game's configs, the XDK layouts they include and the
 # headers the generated code includes
@@ -205,7 +213,7 @@ function(add_xex_image target xex config partitions game_dir)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/stubs.txt ${XEX_COMPILER_DIR}/config/${config_name}.stubs
         COMMAND ${XEX_LLVM_BIN}/lld-link.exe /lib /machine:x64 /def:${GEN}/imports.def /out:${GEN}/code.lib
         COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/codegen.stamp
-        DEPENDS xex_recomp ${configs} ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${update_file}
+        DEPENDS xex_recomp ${configs} ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${update_file} ${XEX_OVERRIDES}
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         COMMENT "Recompiling ${xex}"
         VERBATIM)

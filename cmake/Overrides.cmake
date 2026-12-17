@@ -1,0 +1,12 @@
+# Writes the functions SRC's files replace, PPC_FUNC(sub_X), to OUT when they changed
+file(GLOB_RECURSE sources ${SRC}/*.cpp ${SRC}/*.h)
+set(overrides)
+foreach(source ${sources})
+    file(READ ${source} text)
+    string(REGEX MATCHALL "PPC_FUNC\\(sub_[0-9A-Fa-f]+" found "${text}")
+    list(APPEND overrides ${found})
+endforeach()
+list(SORT overrides)
+list(REMOVE_DUPLICATES overrides)
+list(JOIN overrides "\n" lines)
+file(CONFIGURE OUTPUT ${OUT} CONTENT "${lines}\n" @ONLY)

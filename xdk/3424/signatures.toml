@@ -33,6 +33,7 @@ XAudioSourceVoice_Discontinuity = {len = 0x19, hash = "0x9E0F62A31AEE40DB"}
 XAudioSourceVoice_FlushPackets = {len = 0x16, hash = "0xC5DCAA864376E389", calls = [[0x19, "0xE540332A588E4C66", []]]}
 XAudioSourceVoice_GetPacketPosition = {len = 0x15, hash = "0x490A28F03F1C1B72", count = 4, nth = 0}
 XAudioSourceVoice_GetStreamPosition = {len = 0x15, hash = "0x490A28F03F1C1B72", count = 4, nth = 3}
+XAudioSourceVoice_SetFormat = {len = 0x16, hash = "0x77D9670FBE904F8", calls = [[0x1C, "0x2D2ADD08742E4816", [[0x14, "0x174A1FDEE54D848A"]]]]}
 XAudioSourceVoice_SetPacketLoopCount = {len = 0x15, hash = "0x490A28F03F1C1B72", count = 4, nth = 2}
 XAudioSourceVoice_SetPacketPosition = {len = 0x15, hash = "0x490A28F03F1C1B72", count = 4, nth = 1}
 XAudioSourceVoice_SetPitch = {len = 0x1D, hash = "0x47D6AC37D472A608"}

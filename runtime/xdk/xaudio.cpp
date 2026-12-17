@@ -626,6 +626,24 @@ uint32_t XmaChannels(uint32_t init) {
     return total;
 }
 
+// a source's format, which its init starts with
+uint32_t ReadFormat(Voice& v, uint32_t format) {
+    uint8_t type = R8(format + kSourceType);
+    bool xma = type == kTypeXma;
+    if (!xma && type != kTypePcm && type != kTypePcm8 && type != kTypeFloat) {
+        LOGE("xaudio: source voice type %u not understood", type);
+        return kInvalidArg;
+    }
+    uint32_t channels = xma ? XmaChannels(format) : R8(format + kPcmChannels);
+    uint32_t rate = R32(format + (xma ? kXmaStream : kPcmRate));
+    if (!channels || channels > kMaxChannels || !rate) return kInvalidArg;
+    v.type = type;
+    v.channels = channels;
+    v.rate = rate;
+    v.xma = xma ? std::make_unique<audio::XmaDecoder>(rate, channels) : nullptr;
+    return kOk;
+}
+
 // Voices are guest objects shaped like the library's: titles that inline a wrapper call the voice's methods through
 // its vtables, which hold the wrappers the host replaces
 
@@ -901,20 +919,7 @@ HLE_FUNC(XAudioCreateSourceVoice) {
     uint32_t init = a[0];
     auto v = std::make_unique<Voice>();
     v->source = true;
-    v->type = R8(init + kSourceType);
-    if (v->type == kTypePcm || v->type == kTypePcm8 || v->type == kTypeFloat) {
-        v->channels = R8(init + kPcmChannels);
-        v->rate = R32(init + kPcmRate);
-    } else if (v->type == kTypeXma) {
-        v->channels = XmaChannels(init);
-        v->rate = R32(init + kXmaStream);
-        if (!v->channels || v->channels > kMaxChannels) return kInvalidArg;
-        v->xma = std::make_unique<audio::XmaDecoder>(v->rate, v->channels);
-    } else {
-        LOGE("xaudio: source voice type %u not understood", v->type);
-        return kInvalidArg;
-    }
-    if (!v->channels || v->channels > kMaxChannels || !v->rate) return kInvalidArg;
+    if (uint32_t hr = ReadFormat(*v, init)) return hr;
     v->outputs = DefaultOutputs(v->channels);
     ReadEffects(ctx, *v, R32(init + kSourceEffects));
     if (kSourceDoneCallback != xdk::kUnknown && kSourceDoneContext != xdk::kUnknown) {
@@ -1132,6 +1137,23 @@ HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);
         v.ending = (flags & kSubmitLast) != 0;
+        return kOk;
+    });
+}
+#endif
+
+#ifdef SUB_XAudioSourceVoice_SetFormat
+// (voice, format, output, 0): the init's first fields again, for a voice made before its sound was known; its output
+// is the default one when null
+HLE_FUNC(XAudioSourceVoice_SetFormat) {
+    uint32_t format = a[1];
+    uint32_t output = a[2];
+    return WithVoice(a[0], [&](Voice& v) {
+        if (uint32_t hr = ReadFormat(v, format)) return hr;
+        v.frame = 0;
+        v.xma_packet = 0;
+        v.pcm.clear();
+        v.outputs = output ? ReadOutputs(output) : DefaultOutputs(v.channels);
         return kOk;
     });
 }

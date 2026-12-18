@@ -95,6 +95,9 @@ inline void AtomicStore32(uint32_t va, uint32_t v) {
 std::string ReadAnsiString(uint32_t str);
 std::string ReadCString(uint32_t va, size_t max = 4096);
 
+// a printf style call's text, its format the argument first and the values after it; for hooks on a title's prints
+std::string FormatGuest(PPCContext& ctx, uint32_t first);
+
 // Arguments of a host implementation of a guest function: r3 to r10, then 8 byte stack slots whose low word sits at
 // r1 + 0x54
 constexpr uint32_t kRegisterArgs = 8;

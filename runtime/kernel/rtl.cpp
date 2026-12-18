@@ -388,6 +388,10 @@ void WriteWide(uint32_t dst, const std::string& s, size_t count) {
 
 }  // namespace
 
+std::string FormatGuest(PPCContext& ctx, uint32_t first) {
+    return Format(ReadCString(Args{ctx}[first]), GuestArgs(ctx, first + 1), false);
+}
+
 // (buffer, format, ...)
 KERNEL_EXPORT(0x13B, sprintf) {
     std::string s = Format(ReadCString(a[1]), GuestArgs(ctx, 2), false);

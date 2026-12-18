@@ -31,6 +31,7 @@ public:
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<HeadlessBackend>(); }
 app::Renderer Renderer(app::Renderer setting) { return setting; }
 bool Supported(app::Renderer) { return true; }
+bool HdrOn() { return false; }
 void LogSupport() {}
 std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
 

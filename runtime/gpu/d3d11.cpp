@@ -58,6 +58,8 @@ constexpr uint32_t kConstBytes = 256 * 16;
 constexpr uint32_t kEdramTiles = 2048;
 constexpr uint32_t kTileRows = 16;  // samples per EDRAM tile column
 constexpr DXGI_FORMAT kSwapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the frame before HDR10 encodes it
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
 constexpr uint32_t kIdentitySwizzle = 0 | 1 << 3 | 2 << 6 | 3 << 9;
 constexpr uint32_t kRedBlueSwizzle = 2 | 1 << 3 | 0 << 6 | 3 << 9;
@@ -502,8 +504,14 @@ private:
     void RunPass(Pass p, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* src, const PassConstants& c,
                  const D3D11_VIEWPORT& vp, const RECT& scissor);
     void ResizeSwap();
-    void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h);
-    void RenderUi();
+    bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
+    bool EnsureOutTargets();
+    bool EnsureHdrShaders();
+    void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
+                    ID3D11RenderTargetView* rtv);
+    void DrawFront(const xenos::TextureFetch& t, ID3D11RenderTargetView* rtv);
+    void RenderUi(ID3D11RenderTargetView* rtv);
+    void PresentHdr(const xenos::TextureFetch& t);
     void ShowFrame(const xenos::TextureFetch& t);
     void ApplySettings();
 
@@ -541,6 +549,16 @@ private:
     uint64_t presents_ = 0;
     bool tearing_ = false;
     uint32_t swap_w_ = 0, swap_h_ = 0;
+    // HDR10 output: the window's display, the back buffers asked for and had, the frame and overlay drawn first
+    HdrDisplay hdr_;
+    bool hdr_want_ = false;
+    bool hdr_out_ = false;
+    ComPtr<ID3D11Texture2D> out_[2];
+    ComPtr<ID3D11RenderTargetView> out_rtv_[2];
+    ComPtr<ID3D11ShaderResourceView> out_srv_[2];
+    uint32_t out_w_ = 0, out_h_ = 0;
+    ComPtr<ID3D11VertexShader> hdr_vs_;
+    ComPtr<ID3D11PixelShader> hdr_ps_;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
     uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
@@ -2241,11 +2259,15 @@ void D3D11Backend::ResizeSwap() {
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    if (w == swap_w_ && h == swap_h_) return;
+    bool hdr = hdr_.on && app::Get().hdr_output;
+    if (w == swap_w_ && h == swap_h_ && hdr == hdr_want_) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     bb_rtv_.Reset();
     ctx_->Flush();
-    swap_->ResizeBuffers(kFrames, w, h, kSwapFormat, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    hdr_want_ = hdr;
+    hdr_out_ = hdr && ResizeBackBuffers(w, h, kHdr10Format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (!hdr_out_) ResizeBackBuffers(w, h, kSwapFormat, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (hdr && !hdr_out_) LOGR("Display HDR: the swap chain can't show HDR10, SDR it is");
     ComPtr<ID3D11Texture2D> bb;
     swap_->GetBuffer(0, IID_PPV_ARGS(&bb));
     dev_->CreateRenderTargetView(bb.Get(), nullptr, &bb_rtv_);
@@ -2254,8 +2276,60 @@ void D3D11Backend::ResizeSwap() {
     Unbind();
 }
 
+// false when the swap chain can't present in that colour space
+bool D3D11Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (FAILED(swap_->ResizeBuffers(kFrames, w, h, fmt, flags))) return false;
+    ComPtr<IDXGISwapChain3> swap3;
+    UINT support = 0;
+    if (FAILED(swap_.As(&swap3))) return space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    swap3->CheckColorSpaceSupport(space, &support);
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;
+    return SUCCEEDED(swap3->SetColorSpace1(space));
+}
+
+// HDR10's frame and overlay targets at the back buffers' size
+bool D3D11Backend::EnsureOutTargets() {
+    if (out_[0] && out_[1] && out_w_ == swap_w_ && out_h_ == swap_h_) return true;
+    out_w_ = swap_w_;
+    out_h_ = swap_h_;
+    const DXGI_FORMAT formats[2] = {kOutFrameFormat, kSwapFormat};
+    for (int i = 0; i < 2; i++) {
+        out_rtv_[i].Reset();
+        out_srv_[i].Reset();
+        out_[i].Reset();
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = swap_w_;
+        d.Height = swap_h_;
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = formats[i];
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &out_[i])) ||
+            FAILED(dev_->CreateRenderTargetView(out_[i].Get(), nullptr, &out_rtv_[i])) ||
+            FAILED(dev_->CreateShaderResourceView(out_[i].Get(), nullptr, &out_srv_[i]))) {
+            LOGE("D3D11: no %ux%u HDR10 output target", swap_w_, swap_h_);
+            out_[0].Reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool D3D11Backend::EnsureHdrShaders() {
+    if (hdr_ps_) return true;
+    std::vector<uint8_t> code;
+    if (!CompileHlsl(std::string("#define vs main\n") + kHdr10Hlsl, L"vs_5_0", code, ShaderTarget::Dxbc) ||
+        FAILED(dev_->CreateVertexShader(code.data(), code.size(), nullptr, &hdr_vs_))) {
+        return false;
+    }
+    if (!CompileHlsl(std::string("#define hdr10 main\n") + kHdr10Hlsl, L"ps_5_0", code, ShaderTarget::Dxbc)) return false;
+    return SUCCEEDED(dev_->CreatePixelShader(code.data(), code.size(), nullptr, &hdr_ps_));
+}
+
 // the frame over the window at FrameAspect, bars around it
-void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h) {
+void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
+                              ID3D11RenderTargetView* rtv) {
     float aspect = app::FrameAspect();
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
     float vh = vw / aspect;
@@ -2266,31 +2340,29 @@ void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, u
     c.swizzle[0] = swizzle;
     D3D11_VIEWPORT vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
-    RunPass(Pass::ResolveFilter, bb_rtv_.Get(), src, c, vp, sc);
+    RunPass(Pass::ResolveFilter, rtv, src, c, vp, sc);
 }
 
-void D3D11Backend::RenderUi() {
+void D3D11Backend::RenderUi(ID3D11RenderTargetView* rtv) {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
-    ctx_->OMSetRenderTargets(1, bb_rtv_.GetAddressOf(), nullptr);
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     Unbind();
 }
 
-// the frame and the UI into the back buffer, then shown
-void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
-    float black[4] = {0, 0, 0, 1};
-    ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
+// the title's front buffer into rtv
+void D3D11Backend::DrawFront(const xenos::TextureFetch& t, ID3D11RenderTargetView* rtv) {
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end() && resolved->second.srv) {
         Resolved& r = resolved->second;
         uint32_t w = uint32_t(std::ceil(r.width * r.scale));
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
-        BlitToSwap(r.srv.Get(), Swizzle(t), w, h);
+        BlitToSwap(r.srv.Get(), Swizzle(t), w, h, rtv);
     } else if (Texture* tex = EnsureTexture(t)) {
         if (!tex->views[0]) {
             D3D11_SHADER_RESOURCE_VIEW_DESC v{};
@@ -2299,9 +2371,55 @@ void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
             v.Texture2D.MipLevels = tex->levels;
             dev_->CreateShaderResourceView(tex->res.Get(), &v, &tex->views[0]);
         }
-        BlitToSwap(tex->views[0].Get(), Swizzle(t), t.width, t.height);
+        BlitToSwap(tex->views[0].Get(), Swizzle(t), t.width, t.height, rtv);
     }
-    RenderUi();
+}
+
+// HDR10: the frame and the overlay into their own targets, then both into the back buffer
+void D3D11Backend::PresentHdr(const xenos::TextureFetch& t) {
+    float black[4] = {0, 0, 0, 1};
+    float clear[4] = {0, 0, 0, 0};
+    ctx_->ClearRenderTargetView(out_rtv_[0].Get(), black);
+    ctx_->ClearRenderTargetView(out_rtv_[1].Get(), clear);
+    DrawFront(t, out_rtv_[0].Get());
+    RenderUi(out_rtv_[1].Get());
+    float p[8] = {hdr_.paper, hdr_.peak};
+    Reserve(consts_, kDrawConsts);
+    Alloc a = Upload(consts_, sizeof(p), kCbAlign);
+    if (a.cpu) std::memcpy(a.cpu, p, sizeof(p));
+    Unmap();
+    UINT first = a.offset / 16;
+    UINT count = kCbAlign / 16;
+    ctx_->OMSetRenderTargets(1, bb_rtv_.GetAddressOf(), nullptr);
+    ctx_->PSSetConstantBuffers1(1, 1, consts_.buffer.GetAddressOf(), &first, &count);
+    ID3D11ShaderResourceView* views[2] = {out_srv_[0].Get(), out_srv_[1].Get()};
+    ctx_->PSSetShaderResources(0, 2, views);
+    ctx_->VSSetShader(hdr_vs_.Get(), nullptr, 0);
+    ctx_->PSSetShader(hdr_ps_.Get(), nullptr, 0);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->RSSetState(pass_raster_.Get());
+    D3D11_VIEWPORT vp{0, 0, float(swap_w_), float(swap_h_), 0, 1};
+    RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
+    ctx_->RSSetViewports(1, &vp);
+    ctx_->RSSetScissorRects(1, &sc);
+    ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    ctx_->OMSetDepthStencilState(pass_depth_[0].Get(), 0);
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* none[2] = {};
+    ctx_->PSSetShaderResources(0, 2, none);
+    Unbind();
+}
+
+// the frame and the UI into the back buffer, then shown
+void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
+    float black[4] = {0, 0, 0, 1};
+    ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
+    if (hdr_out_ && EnsureOutTargets() && EnsureHdrShaders()) {
+        PresentHdr(t);
+    } else {
+        DrawFront(t, bb_rtv_.Get());
+        RenderUi(bb_rtv_.Get());
+    }
     bool vsync = app::Get().vsync;
     HRESULT hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     if (FAILED(hr) && !std::exchange(present_failed_, true)) {
@@ -2320,6 +2438,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     } else if (g_capture.exchange(false)) {
         StartCapture();
     }
+    hdr_ = UpdateHdrDisplay();
     ResizeSwap();
     Unmap();
     ShowFrame(t);

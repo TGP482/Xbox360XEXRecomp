@@ -66,6 +66,8 @@ constexpr uint32_t kPassViews = 9;    // t0 to t8
 constexpr uint32_t kPassSamplers = 2;  // s0 and s1
 constexpr uint32_t kQueries = 16384;  // per draw occlusion queries in flight, several frames of counted draws
 constexpr VkFormat kSwapFormat = VK_FORMAT_B8G8R8A8_UNORM;
+constexpr VkFormat kHdr10Format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+constexpr VkFormat kOutFrameFormat = VK_FORMAT_R16G16B16A16_UNORM;  // the frame before HDR10 encodes it
 constexpr VkFormat kDepthFormat = kVulkanDepthFormat;
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadOnly = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -693,7 +695,7 @@ struct PassConstants {
     float ints[4] = {};  // an integer resolve's range and exponent adjust (IntegerResolve)
 };
 
-enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Count };
+enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Hdr10, Count };
 
 // XEX_PERF: what one second of frames cost, logged once a second
 struct Perf {
@@ -945,10 +947,15 @@ private:
                  const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1,
                  uint32_t level = 0);
     bool ResizeSwap();
+    bool HdrWanted() const;
+    void PickSwapFormat();
+    bool EnsureOutTargets();
     bool Acquire(uint32_t& index);
-    void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, uint32_t index);
-    void ClearSwapImage(Image& bb);
-    void RenderUi(uint32_t index);
+    void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst);
+    void DrawFront(const xenos::TextureFetch& t, Image& dst);
+    void ClearSwapImage(Image& bb, float alpha = 1);
+    void RenderUi(Image& dst);
+    void EncodeHdr10(Image& bb);
     void ShowFrame(const xenos::TextureFetch& t);
     void ApplySettings();
     VkPresentModeKHR PresentMode(bool vsync) const;
@@ -1021,6 +1028,10 @@ private:
     std::vector<VkSemaphore> rendered_;  // per swap chain image, waited by its present
     VkFormat swap_format_ = kSwapFormat;
     VkColorSpaceKHR swap_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    // HDR10 output: the window's display, the swap chain asked for, the frame and overlay drawn first
+    HdrDisplay hdr_;
+    bool hdr_want_ = false;
+    Image out_[2];
     uint32_t swap_w_ = 0;
     uint32_t swap_h_ = 0;
     bool vsync_ = true;
@@ -1204,6 +1215,7 @@ VulkanBackend::~VulkanBackend() {
         vkDestroySampler(device_, linear_, nullptr);
         vkDestroySampler(device_, point_, nullptr);
         for (Image& d : dummy_) DestroyImage(d);
+        for (Image& o : out_) DestroyImage(o);
         vkDestroySemaphore(device_, timeline_, nullptr);
         vkDestroyQueryPool(device_, query_pool_, nullptr);
         vkDestroyPipelineCache(device_, cache_, nullptr);
@@ -1486,6 +1498,7 @@ bool VulkanBackend::CreateSwapChain() {
     }
     if (!w || !h) return true;
     vsync_ = app::Get().vsync;
+    PickSwapFormat();
     VkSwapchainKHR old = swapchain_;
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = surface_;
@@ -2500,9 +2513,10 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     uint64_t key = uint64_t(p) | uint64_t(format) << 8 | uint64_t(samples) << 40;
     auto [it, added] = pass_pipelines_.try_emplace(key, VK_NULL_HANDLE);
     if (!added) return it->second;
-    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit"};
+    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "hdr10"};
     std::string defs = std::string("#define MS ") + (p == Pass::ResolveMs ? "1" : "0") + "\n#define FILTER " +
                        (p == Pass::ResolveFilter ? "1" : "0") + "\n";
+    std::string body = p == Pass::Hdr10 ? std::string(kHdr10Hlsl) : defs + kPassHlsl;
     auto module = [&](const std::string& src, const wchar_t* profile) {
         uint64_t hash = Hash64(src.data(), src.size(), uint64_t(profile[0]));
         VkShaderModule& m = pass_modules_[hash];
@@ -2510,8 +2524,8 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
         if (!m && CompileHlsl(src, profile, code, ShaderTarget::Spirv)) m = Module(code);
         return m;
     };
-    VkShaderModule vs = module(defs + "#define vs main\n" + kPassHlsl, L"vs_6_0");
-    VkShaderModule ps = module(defs + "#define " + kEntries[size_t(p)] + " main\n" + kPassHlsl, L"ps_6_0");
+    VkShaderModule vs = module("#define vs main\n" + body, L"vs_6_0");
+    VkShaderModule ps = module(std::string("#define ") + kEntries[size_t(p)] + " main\n" + body, L"ps_6_0");
     if (!vs || !ps) return VK_NULL_HANDLE;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
@@ -3764,7 +3778,8 @@ bool VulkanBackend::ResizeSwap() {
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
     if (!w || !h) return false;
-    bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || swap_stale_ || !swapchain_;
+    bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || swap_stale_ || !swapchain_ ||
+                   HdrWanted() != hdr_want_;
     if (!changed) return true;
     vkDeviceWaitIdle(device_);
     return CreateSwapChain() && swapchain_;
@@ -3782,8 +3797,45 @@ bool VulkanBackend::Acquire(uint32_t& index) {
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
 
-// the frame over the window at FrameAspect, bars around it
-void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, uint32_t index) {
+bool VulkanBackend::HdrWanted() const { return hdr_.on && app::Get().hdr_output; }
+
+// HDR10 where the display and the surface have it, else 8 bit sRGB
+void VulkanBackend::PickSwapFormat() {
+    hdr_want_ = HdrWanted();
+    swap_format_ = kSwapFormat;
+    swap_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    if (!hdr_want_) return;
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &n, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(n);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &n, formats.data());
+    for (const VkSurfaceFormatKHR& f : formats) {
+        if (f.format == kHdr10Format && f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+            swap_format_ = f.format;
+            swap_space_ = f.colorSpace;
+            return;
+        }
+    }
+    LOGR("Display HDR: the swap chain can't show HDR10, SDR it is");
+}
+
+// HDR10's frame and overlay images at the swap chain's size
+bool VulkanBackend::EnsureOutTargets() {
+    if (out_[0].image && out_[1].image && out_[0].w == swap_w_ && out_[0].h == swap_h_) return true;
+    const VkFormat formats[2] = {kOutFrameFormat, kSwapFormat};
+    for (int i = 0; i < 2; i++) {
+        if (out_[i].image) Retire(out_[i]);
+        ImageDesc d{formats[i], swap_w_, swap_h_, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+        if (!CreateImage(d, out_[i])) {
+            LOGE("Vulkan: no %ux%u HDR10 output image", swap_w_, swap_h_);
+            return false;
+        }
+    }
+    return true;
+}
+
+// the frame over dst at FrameAspect, bars around it
+void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst) {
     float aspect = app::FrameAspect();
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
     float vh = vw / aspect;
@@ -3794,29 +3846,73 @@ void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, ui
     c.swizzle[0] = swizzle;
     VkViewport vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
-    Image& bb = swap_images_[index];
-    RunPass(Pass::ResolveFilter, bb, bb.attach, swap_format_, src, c, vp, sc);
+    RunPass(Pass::ResolveFilter, dst, dst.attach, dst.format, src, c, vp, sc);
 }
 
 // black where the frame's box leaves bars; a swap chain image is an attachment alone
-void VulkanBackend::ClearSwapImage(Image& bb) {
+void VulkanBackend::ClearSwapImage(Image& bb, float alpha) {
     BeginRendering(bb, bb.attach);
     VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
-    a.clearValue.color = {{0, 0, 0, 1}};
+    a.clearValue.color = {{0, 0, 0, alpha}};
     VkClearRect cr{{{0, 0}, {bb.w, bb.h}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &a, 1, &cr);
 }
 
-void VulkanBackend::RenderUi(uint32_t index) {
+void VulkanBackend::RenderUi(Image& dst) {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
-    Image& bb = swap_images_[index];
-    BeginRendering(bb, bb.attach);
+    BeginRendering(dst, dst.attach);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Cmd());
+    Unbind();
+}
+
+// the title's front buffer into dst
+void VulkanBackend::DrawFront(const xenos::TextureFetch& t, Image& dst) {
+    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
+    if (resolved != resolved_.end() && resolved->second.img.image) {
+        Resolved& r = resolved->second;
+        uint32_t w = uint32_t(std::ceil(r.width * r.scale));
+        uint32_t h = uint32_t(std::ceil(r.height * r.scale));
+        Transition(r.img, kReadOnly);
+        BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), w, h, dst);
+    } else if (Texture* tex = EnsureTexture(t)) {
+        BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, dst);
+    }
+}
+
+// the frame and the overlay, both drawn first, as HDR10 into bb
+void VulkanBackend::EncodeHdr10(Image& bb) {
+    VkPipeline pipeline = EnsurePass(Pass::Hdr10, bb.format);
+    float p[8] = {hdr_.paper, hdr_.peak};
+    Alloc cb = Take(CurrentFrame().consts, sizeof(p), ubo_align_);
+    if (!pipeline || !cb.cpu) return;
+    std::memcpy(cb.cpu, p, sizeof(p));
+    Transition(out_[0], kReadOnly);
+    Transition(out_[1], kReadOnly);
+    BeginRendering(bb, bb.attach);
+    vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    SetViewport(0, 0, float(swap_w_), float(swap_h_));
+    VkRect2D sc{{0, 0}, {swap_w_, swap_h_}};
+    vkCmdSetScissor(Cmd(), 0, 1, &sc);
+    VkDescriptorBufferInfo buffer{cb.buffer, cb.offset, sizeof(p)};
+    VkDescriptorImageInfo views[2] = {{VK_NULL_HANDLE, out_[0].view, kReadOnly},
+                                      {VK_NULL_HANDLE, out_[1].view, kReadOnly}};
+    VkWriteDescriptorSet w[2] = {};
+    for (VkWriteDescriptorSet& x : w) x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstBinding = 1;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w[0].pBufferInfo = &buffer;
+    w[1].dstBinding = kSpirvPassTexture;
+    w[1].descriptorCount = 2;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[1].pImageInfo = views;
+    vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pass_layout_, 0, 2, w);
+    vkCmdDraw(Cmd(), 4, 1, 0, 0);
     Unbind();
 }
 
@@ -3831,17 +3927,16 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     Image& bb = swap_images_[index];
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     ClearSwapImage(bb);
-    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
-    if (resolved != resolved_.end() && resolved->second.img.image) {
-        Resolved& r = resolved->second;
-        uint32_t w = uint32_t(std::ceil(r.width * r.scale));
-        uint32_t h = uint32_t(std::ceil(r.height * r.scale));
-        Transition(r.img, kReadOnly);
-        BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), w, h, index);
-    } else if (Texture* tex = EnsureTexture(t)) {
-        BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, index);
+    if (swap_format_ == kHdr10Format && EnsureOutTargets()) {
+        ClearSwapImage(out_[0]);
+        ClearSwapImage(out_[1], 0);
+        DrawFront(t, out_[0]);
+        RenderUi(out_[1]);
+        EncodeHdr10(bb);
+    } else {
+        DrawFront(t, bb);
+        RenderUi(bb);
     }
-    RenderUi(index);
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     Presenting p{CurrentFrame().acquired, rendered_[index]};
     Submit(false, &p);
@@ -3865,6 +3960,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     } else if (g_capture.exchange(false)) {
         StartCapture();
     }
+    hdr_ = UpdateHdrDisplay();
     ShowFrame(t);
     latency::Submitted(latency_fence_, value_);
     presents_++;

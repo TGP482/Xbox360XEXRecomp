@@ -103,6 +103,10 @@ constexpr uint32_t kTileRows = 16;  // samples per EDRAM tile column
 constexpr DXGI_FORMAT kSwapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kNullRtv = kRtvCount + kFrames;  // a target slot between bound ones, written nowhere
 constexpr DXGI_FORMAT kNullRtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the frame before HDR10 encodes it
+constexpr uint32_t kOutRtv = kNullRtv + 1;  // HDR10's frame and overlay targets
+constexpr uint32_t kOutTargets = 2;
 
 enum : uint32_t {
     kRootVsConsts,
@@ -855,9 +859,13 @@ private:
 
     // present
     void ResizeSwap();
+    bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
+    bool EnsureOutTargets();
     void BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping, uint32_t w,
-                    uint32_t h);
+                    uint32_t h, DXGI_FORMAT rtv);
+    void DrawFront(const xenos::TextureFetch& t, DXGI_FORMAT rtv);
     void RenderUi();
+    void PresentHdr(const xenos::TextureFetch& t, D3D12_CPU_DESCRIPTOR_HANDLE bb);
     void ShowFrame(const xenos::TextureFetch& t);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void LatchCpuRead(const uint32_t fetch[6]);
@@ -919,6 +927,13 @@ private:
     uint64_t presents_ = 0;
     bool tearing_ = false;
     uint32_t swap_w_ = 0, swap_h_ = 0;
+    // HDR10 output: the window's display, the back buffers asked for and had, the frame and overlay drawn first
+    HdrDisplay hdr_;
+    bool hdr_want_ = false;
+    bool hdr_out_ = false;
+    ComPtr<ID3D12Resource> out_[kOutTargets];
+    D3D12_RESOURCE_STATES out_state_[kOutTargets] = {};
+    uint32_t out_w_ = 0, out_h_ = 0;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
     uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
@@ -1231,7 +1246,7 @@ void D3D12Backend::CreateHeaps() {
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
         for (uint32_t i = 0; i < kSamplerCount; i++) dev_->CreateSampler(&fill, {cpu.ptr + SIZE_T(i) * sampler_inc_});
     }
-    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kNullRtv + 1, false, rtv_heap_);
+    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kOutRtv + kOutTargets, false, rtv_heap_);
     dsv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPsTextures + kFrames, false, copy_heap_);
@@ -3839,10 +3854,14 @@ void D3D12Backend::ResizeSwap() {
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    if (w == swap_w_ && h == swap_h_) return;
+    bool hdr = hdr_.on && app::Get().hdr_output;
+    if (w == swap_w_ && h == swap_h_ && hdr == hdr_want_) return;
     Submit(true);
     for (auto& b : bb_) b.Reset();
-    swap_->ResizeBuffers(kFrames, w, h, kSwapFormat, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    hdr_want_ = hdr;
+    hdr_out_ = hdr && ResizeBackBuffers(w, h, kHdr10Format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (!hdr_out_) ResizeBackBuffers(w, h, kSwapFormat, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (hdr && !hdr_out_) LOGR("Display HDR: the swap chain can't show HDR10, SDR it is");
     for (int i = 0; i < kFrames; i++) {
         swap_->GetBuffer(i, IID_PPV_ARGS(&bb_[i]));
         dev_->CreateRenderTargetView(bb_[i].Get(), nullptr, Rtv(kRtvCount + i));
@@ -3851,10 +3870,44 @@ void D3D12Backend::ResizeSwap() {
     swap_h_ = h;
 }
 
+// false when the swap chain can't present in that colour space
+bool D3D12Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (FAILED(swap_->ResizeBuffers(kFrames, w, h, fmt, flags))) return false;
+    UINT support = 0;
+    swap_->CheckColorSpaceSupport(space, &support);
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;
+    return SUCCEEDED(swap_->SetColorSpace1(space));
+}
+
+// HDR10's frame and overlay targets at the back buffers' size
+bool D3D12Backend::EnsureOutTargets() {
+    if (out_[0] && out_[1] && out_w_ == swap_w_ && out_h_ == swap_h_) return true;
+    for (auto& o : out_) {
+        if (o) Release(std::move(o));
+    }
+    out_w_ = swap_w_;
+    out_h_ = swap_h_;
+    const DXGI_FORMAT formats[kOutTargets] = {kOutFrameFormat, kSwapFormat};
+    for (uint32_t i = 0; i < kOutTargets; i++) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC d = TextureDesc(formats[i], swap_w_, swap_h_);
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        out_state_[i] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, out_state_[i], nullptr,
+                                                 IID_PPV_ARGS(&out_[i])))) {
+            LOGE("D3D12: no %ux%u HDR10 output target", swap_w_, swap_h_);
+            return false;
+        }
+        dev_->CreateRenderTargetView(out_[i].Get(), nullptr, Rtv(kOutRtv + i));
+    }
+    return true;
+}
+
 // the frame over the window at FrameAspect, bars around it
 void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping,
-                              uint32_t w, uint32_t h) {
-    ID3D12PipelineState* pso = EnsureResolvePipeline(kSwapFormat, false, true);
+                              uint32_t w, uint32_t h, DXGI_FORMAT rtv) {
+    ID3D12PipelineState* pso = EnsureResolvePipeline(rtv, false, true);
     if (!pso) return;
     float aspect = app::FrameAspect();
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
@@ -3896,6 +3949,44 @@ void D3D12Backend::RenderUi() {
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), L().cl.Get());
 }
 
+// the title's front buffer into the bound target of format rtv
+void D3D12Backend::DrawFront(const xenos::TextureFetch& t, DXGI_FORMAT rtv) {
+    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
+    if (resolved != resolved_.end()) {
+        Resolved& r = resolved->second;
+        BlitToSwap(r.res.Get(), r.state, r.format, ComponentMapping(t), uint32_t(std::ceil(r.width * r.scale)),
+                   uint32_t(std::ceil(r.height * r.scale)), rtv);
+    } else if (Texture* tex = EnsureTexture(t)) {
+        BlitToSwap(tex->res.Get(), tex->state, tex->format, ComponentMapping(t), t.width, t.height, rtv);
+    }
+}
+
+// HDR10: the frame and the overlay into their own targets, then both into the back buffer
+void D3D12Backend::PresentHdr(const xenos::TextureFetch& t, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
+    D3D12_CPU_DESCRIPTOR_HANDLE frame = Rtv(kOutRtv);
+    D3D12_CPU_DESCRIPTOR_HANDLE panel = Rtv(kOutRtv + 1);
+    float black[4] = {0, 0, 0, 1};
+    float clear[4] = {0, 0, 0, 0};
+    for (uint32_t i = 0; i < kOutTargets; i++) {
+        Transition(out_[i].Get(), out_state_[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    L().cl->ClearRenderTargetView(frame, black, 0, nullptr);
+    L().cl->ClearRenderTargetView(panel, clear, 0, nullptr);
+    L().cl->OMSetRenderTargets(1, &frame, FALSE, nullptr);
+    DrawFront(t, kOutFrameFormat);
+    if (ext_) ext_->Presenting(*this);
+    L().cl->OMSetRenderTargets(1, &panel, FALSE, nullptr);
+    RenderUi();
+    Begin();  // RenderUi left ImGui's heap and root signature bound
+    for (uint32_t i = 0; i < kOutTargets; i++) {
+        Transition(out_[i].Get(), out_state_[i], D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    }
+    ID3D12Resource* const src[3] = {out_[0].Get(), out_[1].Get(), nullptr};
+    const DXGI_FORMAT fmt[3] = {kOutFrameFormat, kSwapFormat, kSwapFormat};
+    float p[8] = {hdr_.paper, hdr_.peak};
+    Pass(kHdr10Hlsl, "hdr10", kHdr10Format, bb, swap_w_, swap_h_, src, fmt, p, -1);
+}
+
 // the frame and the UI into the back buffer, then shown
 void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
@@ -3904,17 +3995,14 @@ void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
     D3D12_CPU_DESCRIPTOR_HANDLE rh = Rtv(kRtvCount + bi);
     float black[4] = {0, 0, 0, 1};
     L().cl->ClearRenderTargetView(rh, black, 0, nullptr);
-    L().cl->OMSetRenderTargets(1, &rh, FALSE, nullptr);
-    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
-    if (resolved != resolved_.end()) {
-        Resolved& r = resolved->second;
-        BlitToSwap(r.res.Get(), r.state, r.format, ComponentMapping(t), uint32_t(std::ceil(r.width * r.scale)),
-                   uint32_t(std::ceil(r.height * r.scale)));
-    } else if (Texture* tex = EnsureTexture(t)) {
-        BlitToSwap(tex->res.Get(), tex->state, tex->format, ComponentMapping(t), t.width, t.height);
+    if (hdr_out_ && EnsureOutTargets()) {
+        PresentHdr(t, rh);
+    } else {
+        L().cl->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+        DrawFront(t, kSwapFormat);
+        if (ext_) ext_->Presenting(*this);
+        RenderUi();
     }
-    if (ext_) ext_->Presenting(*this);
-    RenderUi();
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
     Submit(false);
     bool vsync = app::Get().vsync;
@@ -3933,6 +4021,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     } else if (g_capture.exchange(false)) {
         StartCapture();
     }
+    hdr_ = UpdateHdrDisplay();
     ResizeSwap();
     ShowFrame(t);
     latency::Submitted(latency_fence_, CurrentFrame().fence);

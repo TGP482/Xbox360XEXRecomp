@@ -40,6 +40,7 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
+    bool hdr_output = true;          // HDR10 on a display with Windows HDR on
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     uint32_t aniso = 0;              // forced on every texture in place of the game's, 0 off
     uint32_t msaa = 0;               // samples of the title's multisampled targets, 0 off

@@ -87,6 +87,18 @@ std::unique_ptr<Backend> Threaded(app::Renderer renderer);
 // tells the player no renderer starts on this PC, then quits
 [[noreturn]] void NoRenderer();
 
+// HDR10 output: a display with Windows HDR on, its peak and SDR white in nits
+struct HdrDisplay {
+    bool on = false;
+    float peak = 1000;
+    float paper = 200;
+};
+// the window's display, looked up again when the window moves to another or Windows switches HDR; render thread
+HdrDisplay UpdateHdrDisplay();
+bool HdrOn();  // what the last look up found, any thread
+// the frame (t0) and the overlay (t1) at the back buffer's size into HDR10: p0 in b1 is SDR white and peak nits
+extern const char kHdr10Hlsl[];
+
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
 

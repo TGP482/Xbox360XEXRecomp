@@ -120,6 +120,7 @@ void Load() {
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
+    s.hdr_output = t["hdr_output"].value_or(s.hdr_output);
     std::string renderer = t["renderer"].value_or(std::string(kRenderers[uint32_t(s.renderer)]));
     for (uint32_t i = 0; i < 3; i++)
         if (renderer == kRenderers[i]) s.renderer = Renderer(i);
@@ -154,6 +155,7 @@ toml::table Table() {
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
+                  {"hdr_output", s.hdr_output},
                   {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},

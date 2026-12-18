@@ -1,10 +1,16 @@
 #include "gpu/backend_common.h"
 
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
 #include <bit>
 #include <cmath>
+#include <cwchar>
 #include <fstream>
 
+#include "gpu/backend.h"
 #include "gpu/compiler.h"
+#include "core/log.h"
 
 namespace gpu {
 
@@ -24,6 +30,56 @@ IndexRange CopyIndices32(const uint8_t* in, uint32_t count, Swap swap, uint32_t*
         out[i] = v;
     }
     return {lo, hi};
+}
+
+constexpr float kSdrWhiteUnit = 0.08f;  // Windows' SDR white level: 1000 is 80 nits
+constexpr float kMaxPeakNits = 4000.0f;  // brighter is a display without calibration reporting PQ's 10000
+
+std::atomic<bool> g_hdr_on{false};
+
+bool FindOutput(IDXGIFactory1* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
+            Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+            if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc))) continue;
+            if (desc.Monitor == mon) return true;
+        }
+    }
+    return false;
+}
+
+// the SDR content brightness Windows' display settings have for the monitor
+float SdrWhiteNits(HMONITOR mon, float fallback) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    if (!GetMonitorInfoW(mon, &info)) return fallback;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) return fallback;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    LONG queried = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(),
+                                      nullptr);
+    if (queried != ERROR_SUCCESS) return fallback;
+    for (UINT32 i = 0; i < path_count; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+        if (std::wcscmp(source.viewGdiDeviceName, info.szDevice) != 0) continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white.header.size = sizeof(white);
+        white.header.adapterId = paths[i].targetInfo.adapterId;
+        white.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) break;
+        return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
+    }
+    return fallback;
 }
 
 }  // namespace
@@ -346,5 +402,62 @@ void CapStreams(FILE* out, const DrawArgs& a, const ShaderInfo& vs, uint32_t min
         std::fputc('\n', out);
     }
 }
+
+// a factory made before Windows HDR was switched no longer tells
+HdrDisplay UpdateHdrDisplay() {
+    static Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    static HMONITOR last = nullptr;
+    static HdrDisplay display;
+    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
+    if (factory && mon == last && factory->IsCurrent()) return display;
+    last = mon;
+    if (!factory || !factory->IsCurrent()) {
+        factory.Reset();
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return display = {};
+    }
+    DXGI_OUTPUT_DESC1 desc{};
+    bool found = FindOutput(factory.Get(), mon, desc);
+    HdrDisplay fresh;
+    fresh.on = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    if (found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxPeakNits) fresh.peak = desc.MaxLuminance;
+    fresh.paper = SdrWhiteNits(mon, fresh.paper);
+    display = fresh;
+    g_hdr_on = display.on;
+    LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", display.on ? "on" : "off", display.peak,
+         display.paper);
+    return display;
+}
+
+bool HdrOn() { return g_hdr_on; }
+
+// SDR is gamma 2.2 as monitors show it; inverse Reinhard on luminance keeps hues while highlights reach the peak, the
+// overlay stays at SDR white
+const char kHdr10Hlsl[] = R"(
+cbuffer P : register(b1) { float4 p0; float4 p1; };
+Texture2D frame : register(t0);
+Texture2D ui : register(t1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    float2 t = float2((id << 1) & 2, id & 2);
+    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.uv = t;
+    return o;
+}
+static const float3 kLum = float3(0.2126, 0.7152, 0.0722);
+static const float3x3 k709To2020 = {0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956};
+float3 expand(float3 c, float most) { return c / (1 - dot(c, kLum) * (1 - 1 / most)); }
+float3 pq(float3 nits) {
+    float3 y = pow(saturate(nits / 10000), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+}
+float4 hdr10(O i) : SV_Target {
+    int3 px = int3(i.p.xy, 0);
+    float3 f = min(expand(pow(saturate(frame.Load(px).rgb), 2.2), max(p0.y / p0.x, 1)) * p0.x, p0.y);
+    float4 u = ui.Load(px);
+    float3 panel = pow(u.a > 0 ? saturate(u.rgb / u.a) : 0, 2.2) * p0.x;
+    return float4(pq(mul(k709To2020, lerp(f, panel, u.a))), 1);
+}
+)";
 
 }  // namespace gpu

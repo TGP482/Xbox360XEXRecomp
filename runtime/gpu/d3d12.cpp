@@ -506,7 +506,7 @@ struct Query {
 };
 
 const char* kResolveHlsl = R"(
-cbuffer R : register(b0) { float4 src_rect; float4 opts; float4 ints; };
+cbuffer R : register(b0) { float4 src_rect; float4 opts; float4 ints; float4 mix[3]; };
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
@@ -540,6 +540,11 @@ float4 ps(O i) : SV_Target {
     c *= opts.w != 0 ? opts.w : 1;
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
     if (ints.z != 0) c = round(clamp(c, ints.x, ints.y)) * ints.z;
+#if FILTER
+    // a colour matrix on the frame's linear colour, FrameColour's rows
+    float3x3 m = float3x3(mix[0].xyz, mix[1].xyz, mix[2].xyz);
+    if (mix[0].w > 0) c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
+#endif
     return c;
 }
 )";
@@ -3921,7 +3926,8 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
     v.Texture2D.MipLevels = 1;
     Transition(src, state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     dev_->CreateShaderResourceView(src, &v, ViewCpu(views));
-    float cb[12] = {0, 0, float(w), float(h), 1};
+    float cb[24] = {0, 0, float(w), float(h), 1};
+    FrameColour(cb + 12);
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_VIEWPORT vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
     D3D12_RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};

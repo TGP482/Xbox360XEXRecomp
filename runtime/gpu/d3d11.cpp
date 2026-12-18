@@ -298,7 +298,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 // multisampled, a depth reversed back; blit samples with taps per axis, gamma encoding when asked; clear_depth writes
 // p.colour.x as depth
 const char* kPassHlsl = R"(
-cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 ints; };
+cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 ints; float4 mix[3]; };
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
@@ -337,7 +337,13 @@ float4 resolve(O i) : SV_Target {
     c *= opts.w != 0 ? opts.w : 1;
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
     if (ints.z != 0) c = round(clamp(c, ints.x, ints.y)) * ints.z;
-    return Swizzle(c);
+    c = Swizzle(c);
+#if FILTER
+    // a colour matrix on the frame's linear colour, FrameColour's rows
+    float3x3 m = float3x3(mix[0].xyz, mix[1].xyz, mix[2].xyz);
+    if (mix[0].w > 0) c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
+#endif
+    return c;
 }
 #if !MS
 float4 blit(O i) : SV_Target {
@@ -363,6 +369,7 @@ struct PassConstants {
     uint32_t swizzle[4] = {kIdentitySwizzle};
     float colour[4] = {};
     float ints[4] = {};  // an integer resolve's range and exponent adjust (IntegerResolve)
+    float mix[12] = {};  // FrameColour's rows, the shown frame only
 };
 
 enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, ClearDepth, Count };
@@ -2338,6 +2345,7 @@ void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, u
     c.rect[3] = float(h);
     c.opts[0] = 1;
     c.swizzle[0] = swizzle;
+    FrameColour(c.mix);
     D3D11_VIEWPORT vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
     RunPass(Pass::ResolveFilter, rtv, src, c, vp, sc);

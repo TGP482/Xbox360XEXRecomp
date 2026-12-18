@@ -98,6 +98,8 @@ HdrDisplay UpdateHdrDisplay();
 bool HdrOn();  // what the last look up found, any thread
 // the frame (t0) and the overlay (t1) at the back buffer's size into HDR10: p0 in b1 is SDR white and peak nits
 extern const char kHdr10Hlsl[];
+// GameInfo::frame_colour as three float4 rows, the first w 1; false leaves rows as they were
+bool FrameColour(float rows[12]);
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};

@@ -163,6 +163,7 @@ struct GameInfo {
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's
+    bool (*frame_colour)(float m[9]);  // render thread: a 3x3 matrix on the shown frame's linear colour, false for none
 };
 extern const GameInfo kGame;
 

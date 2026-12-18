@@ -428,6 +428,16 @@ HdrDisplay UpdateHdrDisplay() {
     return display;
 }
 
+bool FrameColour(float rows[12]) {
+    float m[9];
+    if (!app::kGame.frame_colour || !app::kGame.frame_colour(m)) return false;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) rows[r * 4 + c] = m[r * 3 + c];
+        rows[r * 4 + 3] = 1;
+    }
+    return true;
+}
+
 bool HdrOn() { return g_hdr_on; }
 
 // SDR is gamma 2.2 as monitors show it; inverse Reinhard on luminance keeps hues while highlights reach the peak, the

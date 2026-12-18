@@ -320,6 +320,8 @@ IndexRange CopyIndices32(const uint8_t* in, uint32_t count, xenos::Endian e, uin
 void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
     uint32_t bytes = xenos::Info(t.format).bytes;
     uint32_t log2 = uint32_t(std::countr_zero(bytes));
+    // the host holds 20e4 depth as 32 bit floats
+    bool depth = xenos::Info(t.format).convert == xenos::Convert::kDepth24Float;
     xenos::Level l = xenos::Levels(t)[0];
     uint8_t* memory = const_cast<uint8_t*>(Guest(l.address));
     uint32_t w = std::min(t.width, l.pitch_blocks);
@@ -329,6 +331,12 @@ void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos:
         for (uint32_t x = 0; x < w; x++) {
             uint8_t texel[16];
             std::memcpy(texel, row + size_t((x + 0.5f) * scale) * bytes, bytes);
+            if (depth) {
+                float d;
+                std::memcpy(&d, texel, 4);
+                uint32_t v = xenos::Depth24FloatBits(d) << 8;
+                std::memcpy(texel, &v, 4);
+            }
             xenos::SwapEndian(texel, bytes, t.endian);
             uint32_t index = t.tiled ? xenos::TiledOffset2D(x, y, l.pitch_blocks, log2) : y * l.pitch_blocks + x;
             std::memcpy(memory + (size_t(index) << log2), texel, bytes);

@@ -138,6 +138,9 @@ const FormatInfo& Info(TexFormat f);
 
 void SwapEndian(uint8_t* p, size_t n, Endian e);
 
+// 32 bit float depth as the 24 bits of a k_24_8_FLOAT texel (20e4), cut toward zero
+uint32_t Depth24FloatBits(float d);
+
 // element index of block (x, y) of a tiled 2D surface pitch blocks wide, blocks of 1 << log2_bytes bytes
 uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_bytes);
 uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes);

@@ -461,4 +461,14 @@ void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint
     }
 }
 
+uint32_t Depth24FloatBits(float d) {
+    if (!(d > 0)) return 0;
+    if (d >= 2) return 0xFFFFFF;
+    uint32_t bits = std::bit_cast<uint32_t>(d);
+    int e = int(bits >> 23) - 112;
+    // below 2^-14 the exponent is 0 and the mantissa counts steps of 2^-34
+    if (e <= 0) return uint32_t(d * 17179869184.0f);
+    return uint32_t(e) << 20 | (bits >> 3 & 0xFFFFF);
+}
+
 }  // namespace xenos

@@ -3702,7 +3702,8 @@ void VulkanBackend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, 
 void VulkanBackend::LatchCpuRead(const uint32_t fetch[6]) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
     const xenos::FormatInfo& fi = xenos::Info(t.format);
-    bool same_bytes = fi.block == 1 && fi.convert == xenos::Convert::None && fi.host_bytes == fi.bytes;
+    bool held_as_is = fi.convert == xenos::Convert::None || fi.convert == xenos::Convert::kDepth24Float;
+    bool same_bytes = fi.block == 1 && held_as_is && fi.host_bytes == fi.bytes;
     if (!t.base || t.mip_min || t.dimension != xenos::Dimension::D2 || !same_bytes) return;
     std::memcpy(cpu_reads_[t.base].fetch, fetch, sizeof(CpuRead::fetch));
 }

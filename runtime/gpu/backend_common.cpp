@@ -316,32 +316,93 @@ IndexRange CopyIndices32(const uint8_t* in, uint32_t count, xenos::Endian e, uin
     }
 }
 
-// a host copy at scale into guest memory as the texture lays it out, each title texel the host texel at its centre
-void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
-    uint32_t bytes = xenos::Info(t.format).bytes;
-    uint32_t log2 = uint32_t(std::countr_zero(bytes));
-    // the host holds 20e4 depth as 32 bit floats
-    bool depth = xenos::Info(t.format).convert == xenos::Convert::kDepth24Float;
-    xenos::Level l = xenos::Levels(t)[0];
-    uint8_t* memory = const_cast<uint8_t*>(Guest(l.address));
-    uint32_t w = std::min(t.width, l.pitch_blocks);
-    uint32_t h = std::min(t.height, l.rows_blocks);
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t* row = p + size_t((y + 0.5f) * scale) * row_pitch;
-        for (uint32_t x = 0; x < w; x++) {
-            uint8_t texel[16];
-            std::memcpy(texel, row + size_t((x + 0.5f) * scale) * bytes, bytes);
-            if (depth) {
-                float d;
-                std::memcpy(&d, texel, 4);
-                uint32_t v = xenos::Depth24FloatBits(d) << 8;
-                std::memcpy(texel, &v, 4);
-            }
-            xenos::SwapEndian(texel, bytes, t.endian);
-            uint32_t index = t.tiled ? xenos::TiledOffset2D(x, y, l.pitch_blocks, log2) : y * l.pitch_blocks + x;
-            std::memcpy(memory + (size_t(index) << log2), texel, bytes);
-        }
+namespace {
+
+// a 32 bit texel's bytes in the order SwapEndian puts them
+uint32_t SwapTexel32(uint32_t v, xenos::Endian e) {
+    switch (e) {
+        case xenos::Endian::Swap8In16: return (v >> 8 & 0x00FF00FF) | (v << 8 & 0xFF00FF00);
+        case xenos::Endian::Swap8In32: return __builtin_bswap32(v);
+        case xenos::Endian::Swap16In32: return v >> 16 | v << 16;
+        default: return v;
     }
+}
+
+// where WriteTexels puts a level's texels in guest memory
+struct TexelLayout {
+    uint8_t* memory;
+    uint32_t pitch;  // in texels
+    uint32_t log2;   // of the bytes per texel
+    bool tiled;
+    bool depth;  // the host holds 20e4 depth as 32 bit floats
+    xenos::Endian endian;
+};
+
+// row y from the host row, columns[x] the byte offset of title texel x in it
+void WriteTexelRow(const TexelLayout& out, const uint8_t* row, const std::vector<size_t>& columns, uint32_t y) {
+    uint32_t bytes = 1u << out.log2;
+    for (uint32_t x = 0; x < columns.size(); x++) {
+        uint32_t index = out.tiled ? xenos::TiledOffset2D(x, y, out.pitch, out.log2) : y * out.pitch + x;
+        uint8_t* to = out.memory + (size_t(index) << out.log2);
+        const uint8_t* from = row + columns[x];
+        if (bytes == 4) {
+            uint32_t v;
+            std::memcpy(&v, from, 4);
+            if (out.depth) v = xenos::Depth24FloatBits(std::bit_cast<float>(v)) << 8;
+            v = SwapTexel32(v, out.endian);
+            std::memcpy(to, &v, 4);
+            continue;
+        }
+        uint8_t texel[16];
+        std::memcpy(texel, from, bytes);
+        xenos::SwapEndian(texel, bytes, out.endian);
+        std::memcpy(to, texel, bytes);
+    }
+}
+
+// a host copy on its way to guest memory
+struct TexelCopy {
+    const uint8_t* p;
+    uint32_t row_pitch;
+    float scale;  // host texels per title texel
+    uint32_t height;
+    TexelLayout out;
+    std::vector<size_t> columns;  // byte offset of each title texel in a host row
+};
+
+TexelCopy MakeTexelCopy(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
+    const xenos::FormatInfo& fi = xenos::Info(t.format);
+    xenos::Level l = xenos::Levels(t)[0];
+    TexelCopy c{p, row_pitch, scale, std::min(t.height, l.rows_blocks), {}, {}};
+    c.out = {const_cast<uint8_t*>(Guest(l.address)), l.pitch_blocks, uint32_t(std::countr_zero(fi.bytes)), t.tiled,
+             fi.convert == xenos::Convert::kDepth24Float, t.endian};
+    c.columns.resize(std::min(t.width, l.pitch_blocks));
+    for (uint32_t x = 0; x < c.columns.size(); x++) c.columns[x] = size_t((x + 0.5f) * scale) * fi.bytes;
+    return c;
+}
+
+// each title texel the host texel at its centre
+void WriteTexelRows(const TexelCopy& c, uint32_t first, uint32_t end) {
+    for (uint32_t y = first; y < end; y++) {
+        WriteTexelRow(c.out, c.p + size_t((y + 0.5f) * c.scale) * c.row_pitch, c.columns, y);
+    }
+}
+
+}  // namespace
+
+void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
+    TexelCopy c = MakeTexelCopy(p, row_pitch, scale, t);
+    WriteTexelRows(c, 0, c.height);
+}
+
+void WriteTexels(WorkPool& pool, const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
+    constexpr uint32_t kBandRows = 32;
+    TexelCopy c = MakeTexelCopy(p, row_pitch, scale, t);
+    // bands write different texels
+    pool.Run((c.height + kBandRows - 1) / kBandRows, [&](size_t band) {
+        uint32_t first = uint32_t(band) * kBandRows;
+        WriteTexelRows(c, first, std::min(c.height, first + kBandRows));
+    });
 }
 
 // the registers that pick a step's targets and how it blends and tests

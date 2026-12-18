@@ -313,8 +313,9 @@ bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo);
 // 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts
 IndexRange CopyIndices16(const uint8_t* in, uint32_t count, bool swap, uint32_t* out);
 IndexRange CopyIndices32(const uint8_t* in, uint32_t count, xenos::Endian e, uint32_t* out);
-// a host copy at scale into guest memory as the texture lays it out
+// a host copy at scale into guest memory as the texture lays it out; with a pool, rows in bands side by side
 void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t);
+void WriteTexels(WorkPool& pool, const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t);
 
 // F3: draws.txt lines
 void CapState(FILE* out, const State& s);

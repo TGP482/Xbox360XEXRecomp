@@ -37,6 +37,7 @@ enum : uint32_t { kOpened = 1, kCreated = 2, kOverwritten = 3, kExists = 4, kDoe
 constexpr uint32_t kDirectoryFile = 0x1;
 constexpr uint32_t kNonDirectoryFile = 0x40;
 constexpr uint32_t kDeleteOnClose = 0x1000;
+constexpr uint32_t kSynchronousIo = 0x30;  // FILE_SYNCHRONOUS_IO_ALERT and _NONALERT
 constexpr uint32_t kAttributeDirectory = 0x10;
 constexpr uint32_t kAttributeNormal = 0x80;
 constexpr uint32_t kDiskFull = 0xC000007F;
@@ -125,6 +126,7 @@ struct File : Object {
     size_t next = 0;
     bool listed = false;
     bool delete_on_close = false;
+    bool synchronous = false;  // else a finished transfer still reports pending, as on the console
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
     File() : Object(ObjType::File) {}
     ~File() override;
@@ -427,6 +429,7 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const OpenRequest& r) {
     f->xbox = Normalize(r.name);
     f->entry = e;
     f->dir = e->dir;
+    f->synchronous = r.options & kSynchronousIo;
     W32(r.handle_out, NewHandle(f));
     IoStatus(r.iosb, kSuccess, kOpened);
     LOGI("files: open %s", r.name.c_str());
@@ -537,6 +540,7 @@ uint32_t OpenHostFile(const std::string& host, bool exists, const OpenRequest& r
     f->xbox = Normalize(r.name);
     f->fp = fp;
     f->delete_on_close = r.options & kDeleteOnClose;
+    f->synchronous = r.options & kSynchronousIo;
     {
         std::lock_guard<std::mutex> lock(g_open_lock);
         g_open.push_back(f.get());
@@ -638,7 +642,8 @@ uint32_t Transfer(const Args& a, bool write, bool segments) {
     f->pos = pos + n;
     if (write && n < len) return Finish(*f, kDiskFull, n, c);
     if (!write && len && !n) return Finish(*f, kEndOfFile, 0, c);
-    return Finish(*f, kSuccess, n, c);
+    Finish(*f, kSuccess, n, c);
+    return f->synchronous ? kSuccess : kPending;
 }
 
 }  // namespace

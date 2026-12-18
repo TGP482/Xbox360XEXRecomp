@@ -1566,7 +1566,9 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
         views[i] = TextureView(b, fetch, &resolve);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
         swizzles[i] = Swizzle(t);
-        if (resolve && resolve->faces == 1) AddResolve(resolves, i, resolve->scale, PointFiltered(b, t));
+        if (resolve && resolve->faces == 1) {
+            AddResolve(resolves, i, resolve->scale, PointFiltered(b, t), xenos::IsDepthFormat(t.format));
+        }
         uint32_t slot = i < info.sampler_slots.size() ? info.sampler_slots[i] : i;
         if (slot < kDxbcSamplers && !samplers[slot]) samplers[slot] = Sampler(b, fetch);
     }
@@ -1918,6 +1920,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     c.resolved_ps = draw_resolves_.slots;
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
+    c.depth_ps = draw_resolves_.depth;
     BindConstants(s, c);
     g_perf.draws++;
 

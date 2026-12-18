@@ -77,7 +77,8 @@ struct ShaderOptions {
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
-    uint8_t unused[3] = {};  // size a multiple of 8, as titles write options as bytes
+    bool barycentrics = false;  // pixel, DXIL at ps_6_1: inputs and their gradients from the triangle's vertices
+    uint8_t unused[2] = {};  // size a multiple of 8, as titles write options as bytes
 };
 
 // a vertex fetch's VertexFetchConstant format and swizzle, known when the shader is built
@@ -167,7 +168,8 @@ struct DrawConstants {
     float point_size[2];   // PA_SU_POINT_SIZE diameter, title pixels
     float point_limit[2];  // PA_SU_POINT_MINMAX, the diameter a vertex shader's size is held to
     float point_ndc[2];    // clip units per title pixel
-    uint32_t unused[2];  // cbuffer arrays start on 16 bytes
+    uint32_t depth_ps;  // of point_ps, depth maps, read at the title texel's centre when turned against the screen
+    uint32_t unused;    // cbuffer arrays start on 16 bytes
     float color_exp[4];  // each colour target's RB_COLOR_INFO exponent bias, its output times 2 to it
 };
 

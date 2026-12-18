@@ -2965,7 +2965,9 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         const Resolved* resolve = nullptr;
         VkImageView view = TextureView(b, fetch, &resolve);
         if (!view) view = dim == 3 ? dummy_[2].view : (dim == 2 ? dummy_[1].view : dummy_[0].view);
-        if (resolve && resolve->faces == 1) AddResolve(resolves, i, resolve->scale, PointFiltered(b, t));
+        if (resolve && resolve->faces == 1) {
+            AddResolve(resolves, i, resolve->scale, PointFiltered(b, t), xenos::IsDepthFormat(t.format));
+        }
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
     }
@@ -3432,6 +3434,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     c.resolved_ps = draw_resolves_.slots;
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
+    c.depth_ps = draw_resolves_.depth;
     BindConstants(s, c);
     VkDescriptorSet draw_set = DrawSet();
     if (!draw_set) return;

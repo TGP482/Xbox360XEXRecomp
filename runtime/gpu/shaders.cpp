@@ -289,15 +289,43 @@ cbuffer Draw : register(b2) {
     float g_vpos_scale;
     uint g_vtx_fmt;
 )";
+// an input's gradients from its triangle's vertices: the host interpolates a value as large as a world position to
+// a float's step, which at a few times the title's resolution is most of what it moves per pixel. A value equal to an
+// input as read takes that input's gradients
+const char* kGradients = R"(static float4 g_in[16];
+static float4 g_dx[16];
+static float4 g_dy[16];
+float2 Gradient(float v) {
+    float2 d = float2(ddx(v), ddy(v));
+    [unroll] for (uint k = 0; k < 16; k++) {
+        [unroll] for (uint c = 0; c < 4; c++) {
+            if (asuint(v) == asuint(g_in[k][c])) d = float2(g_dx[k][c], g_dy[k][c]);
+        }
+    }
+    return d;
+}
+float4 Gradients(float2 v) {
+    float2 x = Gradient(v.x);
+    float2 y = Gradient(v.y);
+    return float4(x, y);
+}
+)";
+
 // a point sampled resolve of s host texels per title texel: the texel the console picks for this pixel's title pixel,
 // then the host texel in it this pixel sits at, so point filtered passes stay exact at any scale. A 1:1 copy samples
-// exactly on title texel edges; 1/1024 texel takes in the host's interpolation error there
-const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
+// exactly on title texel edges; 1/1024 texel takes in the host's interpolation error there. A depth map read across
+// the screen (a shadow map) takes the host texel the console's sample lands in, the first of its title texel, as the
+// title compares against it with no bias
+const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, bool depth) {
     float2 at = floor(g_pixel);
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
-    float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
+    float2 dx = ddx_fine(uv);
+    float2 dy = ddy_fine(uv);
+    float2 back = dx * sub.x + dy * sub.y;
     float2 title = floor((uv - back) * size / s + 1.0 / 1024);
-    return (title * s + 0.5) / size + back;
+    bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
+    float2 own = floor(uv * size / s + 1.0 / 1024);
+    return depth && !aligned ? (own * s + 0.5) / size : (title * s + 0.5) / size + back;
 }
 )";
 // an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
@@ -330,6 +358,7 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     float2 g_point_size;
     float2 g_point_limit;
     float2 g_point_ndc;
+    uint g_depth_ps;
     float4 g_color_exp;
 };
 
@@ -535,6 +564,7 @@ private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
     bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
+    bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ == ShaderTarget::Dxil; }
     // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
     std::string Slot(char kind, uint32_t i) const {
         if (!Spirv()) return F("%c%u", kind, i);
@@ -956,7 +986,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
             // weights are fractions of the title's texels, read where the fetch points, not where it samples
             if (op != kGetWeights) {
-                Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+                std::string point = F("PointTexel(uv, size, 2 * h + 1, g_depth_ps >> %u & 1)", t);
+                Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - h / size;", t, point.c_str()));
             }
         } else {
             if (f.Unnormalized() && !cube) Line("uv /= size;");
@@ -978,7 +1009,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             fetch = Pixel() ? F("float4(t%u.CalculateLevelOfDetail(%s, %s), 0, 0, 0)", t, smp.c_str(), at.c_str())
                             : "(float4)0";
         } else if (op == kGetGradients) {
-            fetch = Pixel() ? "float4(ddx(tc.xy), ddy(tc.xy))" : "(float4)0";
+            // x's then y's, each across then down; per title pixel, as the console steps
+            const char* grad =
+                Barycentric() ? "Gradients(tc.xy)" : "float4(ddx(tc.x), ddy(tc.x), ddx(tc.y), ddy(tc.y))";
+            fetch = Pixel() ? F("%s / g_vpos_scale", grad) : "(float4)0";
         } else if (f.RegisterGradients()) {
             const char* g = cube || volume ? "xyz" : "xy";
             fetch = F("t%u.SampleGrad(%s, %s, grad_h.%s, grad_v.%s)", t, smp.c_str(), at.c_str(), g, g);
@@ -1222,6 +1256,7 @@ void CommitAlu() {
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
+    if (Barycentric()) s += kGradients;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = info_.textures[i].dimension & 3;
@@ -1336,12 +1371,14 @@ VOut main(uint id : SV_VertexID) {
 
 std::string Translator::Entry() const {
     if (!Pixel()) return VertexEntry();
-    std::string s = R"(
-struct PIn {
-    float4 pos : SV_Position;
-    float4 v[16] : TEXCOORD0;
-    float2 sprite : TEXCOORD16;
-)";
+    std::string s = "\nstruct PIn {\n    float4 pos : SV_Position;\n";
+    if (Barycentric()) {
+        for (uint32_t k = 0; k < 16; k++) s += F("    nointerpolation float4 v%u : TEXCOORD%u;\n", k, k);
+        s += "    float3 bary : SV_Barycentrics;\n";
+    } else {
+        s += "    float4 v[16] : TEXCOORD0;\n";
+    }
+    s += "    float2 sprite : TEXCOORD16;\n";
     if (opt_.motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
     s += R"(    bool front : SV_IsFrontFace;
 };
@@ -1357,11 +1394,25 @@ struct POut {
     s += R"(};
 
 POut main(PIn i) {
-    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];
+)";
+    if (Barycentric()) {
+        for (uint32_t k = 0; k < 16; k++) {
+            s += F("    {\n        float4 v = GetAttributeAtVertex(i.v%u, 0);\n", k);
+            s += F("        float4 d1 = GetAttributeAtVertex(i.v%u, 1) - v;\n", k);
+            s += F("        float4 d2 = GetAttributeAtVertex(i.v%u, 2) - v;\n", k);
+            s += F("        r[%u] = g_in[%u] = v + i.bary.y * d1 + i.bary.z * d2;\n", k, k);
+            s += F("        g_dx[%u] = ddx_fine(i.bary.y) * d1 + ddx_fine(i.bary.z) * d2;\n", k);
+            s += F("        g_dy[%u] = ddy_fine(i.bary.y) * d1 + ddy_fine(i.bary.z) * d2;\n    }\n", k);
+        }
+        s += "    if (g_input_shift != 0) {\n";
+        s += "        [unroll] for (uint k = 0; k < 16; k++) r[k] -= (g_dx[k] + g_dy[k]) * g_input_shift;\n    }\n";
+    } else {
+        s += R"(    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];
     if (g_input_shift != 0) {
         [unroll] for (uint k = 0; k < 16; k++) r[k] -= (ddx_fine(i.v[k]) + ddy_fine(i.v[k])) * g_input_shift;
     }
 )";
+    }
     // VPOS in title pixels, whole at 1:1 and each host pixel's own place when upscaled; VFACE in the sign of x as the
     // console hands them over
     if (opt_.vpos_reg >= 0) {

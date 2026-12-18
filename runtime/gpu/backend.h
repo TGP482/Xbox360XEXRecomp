@@ -62,6 +62,8 @@ public:
     virtual void Signal(uint32_t* where, uint32_t value) { *where = value; }
     // the title waits on a fence: every one signalled so far passes now
     virtual void PassSignals() {}
+    // the oldest one not run yet passes now; true while later ones wait
+    virtual bool PassNextSignal() { return false; }
     // job runs on the renderer after the commands before it, with the fences passed by then; it may read the title's
     // fenced buffers, so a fence wait waits for it
     virtual void Run(std::function<void(Backend&, uint64_t)> job) { job(*this, 0); }

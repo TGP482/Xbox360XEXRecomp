@@ -475,23 +475,39 @@ public:
         c->job = std::move(job);
         Push(std::move(c));
     }
-    // queued draws copy what they read now, so the title never waits on the render thread behind it; a queued job
-    // can't, so it is waited for
     void PassSignals() override {
+        while (PassNextSignal()) {
+        }
+    }
+    // draws queued before the signal copy what they read now, so the title never waits on the render thread behind
+    // it; a queued job can't, so it is waited for. Draws after it keep reading the title's buffers.
+    bool PassNextSignal() override {
         uint32_t* where;
         uint32_t value;
         uint64_t reading;
+        bool more = false;
         Flush();
         {
             std::lock_guard lock(queue_lock_);
-            if (!signal_where_) return;
+            if (!signal_where_) return false;
+            auto is_signal = [](const std::unique_ptr<Command>& c) { return c->op == Op::Signal; };
+            auto signal = std::find_if(queue_.begin(), queue_.end(), is_signal);
             uint64_t job = 0;
-            for (std::unique_ptr<Command>& c : queue_) {
-                if (c->op == Op::Draw && c->draw.fenced) Detach(*c, c->state.vs->info.fetch_anywhere);
-                if (c->op == Op::Job) job = c->seq;
+            for (auto it = queue_.begin(); it != signal; ++it) {
+                Command& c = **it;
+                if (c.op == Op::Draw && c.draw.fenced) Detach(c, c.state.vs->info.fetch_anywhere);
+                if (c.op == Op::Job) job = c.seq;
             }
+            // none queued: the last one is running or ran
             where = signal_where_;
             value = signal_value_;
+            if (signal != queue_.end()) {
+                where = (*signal)->where;
+                value = (*signal)->value;
+                more = std::any_of(std::next(signal), queue_.end(), is_signal);
+                free_.push_back(std::move(*signal));
+                queue_.erase(signal);
+            }
             reading = std::max(reading_, job);
         }
         // the running batch ends sooner than a sleep and its wake would
@@ -504,6 +520,7 @@ public:
         }
         fences_.fetch_add(1, std::memory_order_release);
         PassFence(where, value);
+        return more;
     }
 
 private:
@@ -640,8 +657,15 @@ private:
         ready_.notify_one();
     }
 
+    // c's banks into state_, the register blocks written noted for Keep
+    void ApplyBanks(const Command& c) {
+        ran_banks_.Apply(c, state_);
+        written_regs_[0] |= state_.kept_regs[0];
+        written_regs_[1] |= state_.kept_regs[1];
+    }
+
     void Execute(Command& c) {
-        if (c.banks) ran_banks_.Apply(c, state_);
+        if (c.banks) ApplyBanks(c);
         switch (c.op) {
             case Op::Draw:
                 c.draw.fences = fences_.load(std::memory_order_acquire);
@@ -671,7 +695,10 @@ private:
     // constants only the blocks its shaders read
     void Keep(Command& c) {
         Kept& k = kept_[kept_count_++];
-        std::memcpy(&k.state, &state_, sizeof(State));
+        static_cast<StateRest&>(k.state) = state_;
+        // a block never written is 0 in both
+        const uint8_t* regs = reinterpret_cast<const uint8_t*>(state_.regs);
+        CopyBlocks(regs, reinterpret_cast<uint8_t*>(k.state.regs), written_regs_);
         const ShaderInfo& vs = inner_->Info(state_.vs);
         uint64_t read[4] = {vs.constants[0], vs.constants[1]};
         if (state_.ps) {
@@ -736,7 +763,7 @@ private:
             // draws in a row go to the renderer together, the rest in order between them
             for (std::unique_ptr<Command>& c : batch) {
                 if (c->op == Op::Draw && gather && kept_count_ < kBatchDraws) {
-                    if (c->banks) ran_banks_.Apply(*c, state_);
+                    if (c->banks) ApplyBanks(*c);
                     c->draw.fences = fences_.load(std::memory_order_acquire);
                     Keep(*c);
                     continue;
@@ -788,6 +815,7 @@ private:
     Banks recorded_banks_;  // as the title last recorded them
     Banks ran_banks_;       // as the render thread last ran them, for state_
     State state_;           // the command running
+    uint64_t written_regs_[4] = {};  // blocks of state_.regs any command wrote, a bit each
     // draws in a row kept with their state for DrawBatch, each its own banks as kBankAt lays them out past regs
     struct Kept {
         State state;

@@ -186,18 +186,6 @@ void SwapEndian(uint8_t* p, size_t n, Endian e) {
     }
 }
 
-// the console's 2D tiling: 32x32 block macro tiles of 8x2 micro tiles, banks and pipes interleaved by address bits
-uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_bytes) {
-    uint32_t aligned = (pitch + 31) & ~31u;
-    uint32_t macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log2_bytes + 7);
-    uint32_t micro = ((x & 7) + ((y & 6) << 2)) << log2_bytes;
-    uint32_t offset = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << (3 + log2_bytes)) + ((y & 1) << 4);
-    uint32_t bank_pipe = (((y & 8) >> 2) + (x >> 3)) & 3;
-    uint32_t bytes = ((offset & ~511u) << 3) + ((offset & 448) << 2) + (offset & 63);
-    bytes += ((y & 16) << 7) + (bank_pipe << 6);
-    return bytes >> log2_bytes;
-}
-
 // the console's 3D tiling: 32 block macro tiles over 16 rows by 4 slices, the bank flipped every 8 rows and 4 slices
 uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes) {
     uint32_t slab = (z >> 2) * (height >> 4) + (y >> 4);
@@ -459,16 +447,6 @@ void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint
             else ConvertTexel(fi.convert, block, o);
         }
     }
-}
-
-uint32_t Depth24FloatBits(float d) {
-    if (!(d > 0)) return 0;
-    if (d >= 2) return 0xFFFFFF;
-    uint32_t bits = std::bit_cast<uint32_t>(d);
-    int e = int(bits >> 23) - 112;
-    // below 2^-14 the exponent is 0 and the mantissa counts steps of 2^-34
-    if (e <= 0) return uint32_t(d * 17179869184.0f);
-    return uint32_t(e) << 20 | (bits >> 3 & 0xFFFFF);
 }
 
 }  // namespace xenos

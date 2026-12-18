@@ -2223,16 +2223,16 @@ HLE_FUNC(D3DDevice_BeginIndexedVertices) {
 #endif
 
 #ifdef SUB_D3D_WaitForGpu
-// (wait state): a turn of the library's wait on a fence, which gives up once the GPU looks hung; the fences queued
-// pass now, so the wait goes on to see them. A fence not queued yet waits for the thread that kicks it, which a turn
-// holding g_lock again and again would starve.
+// (wait state): a turn of the library's wait on a fence, which gives up once the GPU looks hung; the oldest fence
+// queued passes each turn, so the wait goes on to see them and ends at its own. A fence not queued yet waits for the
+// thread that kicks it, which a turn holding g_lock again and again would starve.
 HLE_FUNC(D3D_WaitForGpu) {
     thread_local uint32_t passed = UINT32_MAX;
     uint32_t signals = g_signals.load(std::memory_order_acquire);
     if (signals == passed) return 1;
     std::lock_guard lock(g_lock);
-    if (g_backend) g_backend->PassSignals();
-    passed = signals;
+    bool more = g_backend && g_backend->PassNextSignal();
+    if (!more) passed = signals;
     return 1;
 }
 #endif

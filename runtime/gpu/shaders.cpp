@@ -295,11 +295,7 @@ cbuffer Draw : register(b2) {
 const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
     float2 at = floor(g_pixel);
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
-    float2 dx = ddx_fine(uv);
-    float2 dy = ddy_fine(uv);
-    // a screen aligned copy reads the host pixel's own texel, a turned read such as a shadow map the title texel's
-    bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
-    float2 back = aligned ? dx * sub.x + dy * sub.y : 0;
+    float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
     float2 title = floor((uv - back) * size / s + 1.0 / 1024);
     return (title * s + 0.5) / size + back;
 }

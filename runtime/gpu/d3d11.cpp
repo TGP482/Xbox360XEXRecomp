@@ -333,6 +333,9 @@ float4 resolve(O i) : SV_Target {
 #endif
     // depth is held reversed
     c = opts.y != 0 ? 1 - c.xxxx : c;
+    // a 20e4 depth texture keeps 20 mantissa bits, below 2^-14 steps of 2^-34; the console's copy cuts the rest
+    float denormal = floor(c.x * 17179869184.0) / 17179869184.0;
+    if (opts.y > 1) c = c.x < 0.00006103515625 ? denormal : asfloat(asuint(c.x) & 0xFFFFFFF8u);
     c.rgb *= opts.z != 0 ? opts.z : 1;
     c *= opts.w != 0 ? opts.w : 1;
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
@@ -2245,7 +2248,10 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     c.rect[2] = (to.right - to.left) * k;
     c.rect[3] = (to.bottom - to.top) * k;
     c.opts[0] = float(src.samples);
-    c.opts[1] = src.depth ? 1.0f : 0.0f;
+    // 2 cuts depth to the 20e4 of a k_24_8_FLOAT texture
+    float depth = src.depth ? 1.0f : 0.0f;
+    if (src.depth && xenos::TexFormat(r.dst_format) == xenos::TexFormat::k_24_8_FLOAT) depth = 2;
+    c.opts[1] = depth;
     c.opts[3] = bias;
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
     DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;

@@ -536,6 +536,9 @@ float4 ps(O i) : SV_Target {
 #endif
     // depth is held reversed
     c = opts.y != 0 ? 1 - c.xxxx : c;
+    // a 20e4 depth texture keeps 20 mantissa bits, below 2^-14 steps of 2^-34; the console's copy cuts the rest
+    float denormal = floor(c.x * 17179869184.0) / 17179869184.0;
+    if (opts.y > 1) c = c.x < 0.00006103515625 ? denormal : asfloat(asuint(c.x) & 0xFFFFFFF8u);
     c.rgb *= opts.z != 0 ? opts.z : 1;
     c *= opts.w != 0 ? opts.w : 1;
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
@@ -3822,7 +3825,10 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
     float ints[4] = {};
     if (!src.depth) IntegerResolve(r, held, ints);
-    float cb[12] = {sx, sy, sw, sh, float(src.samples), src.depth ? 1.0f : 0.0f, 0, bias,
+    // 2 cuts depth to the 20e4 of a k_24_8_FLOAT texture
+    float depth = src.depth ? 1.0f : 0.0f;
+    if (src.depth && xenos::TexFormat(r.dst_format) == xenos::TexFormat::k_24_8_FLOAT) depth = 2;
+    float cb[12] = {sx, sy, sw, sh, float(src.samples), depth, 0, bias,
                     ints[0], ints[1], ints[2], ints[3]};
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(dst.view);

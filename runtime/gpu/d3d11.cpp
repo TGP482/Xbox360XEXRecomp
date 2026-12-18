@@ -2254,9 +2254,9 @@ void D3D11Backend::ResizeSwap() {
     Unbind();
 }
 
-// the frame over the window at the console's aspect, bars around it
+// the frame over the window at FrameAspect, bars around it
 void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h) {
-    float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    float aspect = app::FrameAspect();
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
     float vh = vw / aspect;
     PassConstants c;

@@ -222,6 +222,11 @@ bool Widescreen() {
     return wide;
 }
 
+float FrameAspect() {
+    if (kGame.frame_aspect) return kGame.frame_aspect();
+    return Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+}
+
 // Output for every frame: the desktop mode lookup reads the registry, so it runs again only when the resolution
 // setting or the window's monitor changes
 Mode CachedOutput() {

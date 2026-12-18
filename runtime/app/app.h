@@ -75,6 +75,8 @@ uint32_t ResolveLanguage(uint32_t setting);
 uint32_t BootLanguage();
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
+// any thread: the shape the frame is shown at, GameInfo::frame_aspect, else the console's 16:9 or 4:3
+float FrameAspect();
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xex, from the extracted files or a disc
@@ -159,6 +161,7 @@ struct GameInfo {
     bool (*talk_key)();            // any thread: the game's push to talk key is held
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
+    float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's
 };
 extern const GameInfo kGame;
 

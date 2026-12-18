@@ -11,6 +11,7 @@
 
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
+#include <immintrin.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -1816,6 +1817,15 @@ void D3D11Backend::BindBuffer(uint32_t stages, uint32_t slot, const void* data, 
 
 // a stage's float constants: only the blocks its shader reads are compared and swapped into the ring; an upload is
 // kept while it holds every block a draw reads. Constants from 0 to the last block read go up, the others unread
+// 32 bytes of big endian floats in host order
+void SwapBlock(const uint8_t* be, uint8_t* to) {
+    const __m128i order = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(be));
+    __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(be + 16));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_shuffle_epi8(lo, order));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 16), _mm_shuffle_epi8(hi, order));
+}
+
 void D3D11Backend::BindFloats(ShaderStage stage, const uint8_t* be, const uint64_t (&read)[2]) {
     constexpr uint32_t kBlock = 32;  // two constants, a bit of read
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
@@ -1836,10 +1846,7 @@ void D3D11Backend::BindFloats(ShaderStage stage, const uint8_t* be, const uint64
         for (uint32_t w = 0; w < 2 && a.cpu; w++) {
             for (uint64_t m = read[w]; m; m &= m - 1) {
                 uint32_t at = (w * 64 + uint32_t(std::countr_zero(m))) * kBlock;
-                for (uint32_t i = 0; i < kBlock; i += 4) {
-                    uint32_t v = Be32(be + at + i);
-                    std::memcpy(a.cpu + at + i, &v, 4);
-                }
+                SwapBlock(be + at, a.cpu + at);
                 std::memcpy(const_last_[side] + at, be + at, kBlock);
             }
         }

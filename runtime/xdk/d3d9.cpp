@@ -14,6 +14,7 @@
 #include <cmath>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -2337,6 +2338,54 @@ PPC_FUNC(GUEST(D3D_InterruptHandler)) {
     } else {
         BlockVblank(ctx, dev);
     }
+}
+#endif
+
+#ifdef SUB_D3DDevice_InsertCallback
+namespace {
+
+struct GpuCallback {
+    uint32_t fn;
+    uint32_t context;
+};
+
+std::mutex g_callback_lock;
+std::condition_variable g_callback_ready;
+std::deque<GpuCallback> g_callbacks;
+std::once_flag g_callback_thread;
+
+// the callbacks the renderer has passed, one at a time on a thread of their own as the console's interrupt runs them
+void RunCallbacks(PPCContext& ctx) {
+    for (;;) {
+        GpuCallback c;
+        {
+            std::unique_lock lock(g_callback_lock);
+            g_callback_ready.wait(lock, [] { return !g_callbacks.empty(); });
+            c = g_callbacks.front();
+            g_callbacks.pop_front();
+        }
+        CallGuest(ctx, c.fn, {c.context});
+    }
+}
+
+}  // namespace
+
+// (device, hardware threads in bits 24 to 29, callback, context): the library writes packets that interrupt the CPU
+// once the GPU reaches them, which no ring here reads; the callback runs once the renderer is past the commands before
+HLE_FUNC(D3DDevice_InsertCallback) {
+    uint32_t dev = a[0];
+    GpuCallback c{a[2], a[3]};
+    std::call_once(g_callback_thread, [] { StartHostThread("gpu callbacks", RunCallbacks); });
+    std::lock_guard lock(g_lock);
+    FlushVertices(dev);
+    Backend()->Run([c](gpu::Backend&, uint64_t) {
+        {
+            std::lock_guard queue(g_callback_lock);
+            g_callbacks.push_back(c);
+        }
+        g_callback_ready.notify_one();
+    });
+    return 0;
 }
 #endif
 

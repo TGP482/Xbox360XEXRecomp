@@ -295,7 +295,11 @@ cbuffer Draw : register(b2) {
 const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
     float2 at = floor(g_pixel);
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
-    float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
+    float2 dx = ddx_fine(uv);
+    float2 dy = ddy_fine(uv);
+    // a screen aligned copy reads the host pixel's own texel, a turned read such as a shadow map the title texel's
+    bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
+    float2 back = aligned ? dx * sub.x + dy * sub.y : 0;
     float2 title = floor((uv - back) * size / s + 1.0 / 1024);
     return (title * s + 0.5) / size + back;
 }
@@ -954,7 +958,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
             if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
             if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
-            Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+            // weights are fractions of the title's texels, read where the fetch points, not where it samples
+            if (op != kGetWeights) {
+                Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+            }
         } else {
             if (f.Unnormalized() && !cube) Line("uv /= size;");
             if (!cube && (ox || oy || oz)) {
@@ -965,7 +972,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         std::string at = cube ? "CubeDir(tc)" : "uv";
         std::string smp = Sampler(t);
         std::string fetch;
-        if (op == kGetWeights) {
+        bool title_texels = Pixel() && planar && t < 32;
+        if (op == kGetWeights && title_texels) {
+            fetch = "float4(frac(uv * size / (2 * h + 1) - 0.5), 0, 0)";
+        } else if (op == kGetWeights) {
             fetch = cube ? "float4(frac((tc.xy - 1) * size - 0.5), 0, 0)"
                          : (volume ? "float4(frac(uv * size - 0.5), 0)" : "float4(frac(uv * size - 0.5), 0, 0)");
         } else if (op == kGetCompTexLod) {

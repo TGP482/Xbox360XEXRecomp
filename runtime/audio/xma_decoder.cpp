@@ -145,26 +145,28 @@ Stream& XmaDecoder::Impl::Owner(uint32_t skip) {
     return s;
 }
 
-// the rest of the open frame, the frames whole in the packet, then what runs on into the next packet
+// the rest of the open frame, the frames whole in the packet, then what runs on into the next packet; a whole frame's
+// last bit says whether another follows it in this packet, the bits after the last one are padding
 void XmaDecoder::Impl::Walk(Stream& s, const uint8_t* data) {
     uint32_t continued = ReadBits(data, kContinuedAt, kLengthBits);
     uint32_t taken = std::min(continued, kPacketBits - kHeaderBits);
     uint32_t at = kHeaderBits + taken;
+    bool more = taken == continued;
     if (!continued) s.open_bits = 0;
     if (s.open_bits) Keep(s, data, kHeaderBits, taken);
     if (s.open_bits && taken == continued) {
         Decode(s, s.open.data(), 0, s.open_bits);
         s.open_bits = 0;
     }
-    while (at < kPacketBits) {
+    while (more && at < kPacketBits) {
         uint32_t left = kPacketBits - at;
         uint32_t length = left > kLengthBits ? ReadBits(data, at, kLengthBits) : 0;
         if (length <= kLengthBits || length > left) break;
         Decode(s, data, at, length);
+        more = Bit(data, at + length - 1);
         at += length;
     }
-    // padding instead when the next packet continues nothing
-    Keep(s, data, at, kPacketBits - at);
+    if (more) Keep(s, data, at, kPacketBits - at);
 }
 
 void XmaDecoder::Impl::Keep(Stream& s, const uint8_t* data, uint32_t from, uint32_t count) {

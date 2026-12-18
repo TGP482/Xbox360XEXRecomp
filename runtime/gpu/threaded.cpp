@@ -701,10 +701,13 @@ private:
         CopyBlocks(regs, reinterpret_cast<uint8_t*>(k.state.regs), written_regs_);
         const ShaderInfo& vs = inner_->Info(state_.vs);
         uint64_t read[4] = {vs.constants[0], vs.constants[1]};
+        uint64_t fetches[4] = {};
+        AddFetchBlocks(vs, fetches[0]);
         if (state_.ps) {
             const ShaderInfo& ps = inner_->Info(state_.ps);
             read[2] = ps.constants[0];
             read[3] = ps.constants[1];
+            AddFetchBlocks(ps, fetches[0]);
         }
         uint8_t* banks = k.banks;
         if (state_.consts) {
@@ -719,7 +722,12 @@ private:
         };
         keep(state_.bools, k.state.bools, kBools);
         keep(state_.loops, k.state.loops, kLoops);
-        keep(state_.fetch, k.state.fetch, kFetch);
+        // only the sampled textures' fetch constants, as Record sends no others
+        if (state_.fetch) {
+            uint8_t* at = banks + kBankAt[kFetch] - kRegBytes;
+            CopyBlocks(state_.fetch, at, fetches);
+            k.state.fetch = at;
+        }
         k.draw = &c.draw;
         kept_last_ = c.seq;
     }

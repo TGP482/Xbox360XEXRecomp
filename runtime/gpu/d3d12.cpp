@@ -7,6 +7,7 @@
 #include "gpu/xenos_format.h"
 
 #include <dxgi1_6.h>
+#include <immintrin.h>
 
 #include <algorithm>
 #include <array>
@@ -129,6 +130,15 @@ uint32_t Be32(const uint8_t* p) {
     uint32_t v;
     std::memcpy(&v, p, 4);
     return __builtin_bswap32(v);
+}
+
+// 32 bytes of big endian floats in host order
+void SwapBlock(const uint8_t* be, uint8_t* to) {
+    const __m128i order = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(be));
+    __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(be + 16));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_shuffle_epi8(lo, order));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 16), _mm_shuffle_epi8(hi, order));
 }
 
 // GPU addresses are physical, read through the 4 KB page window
@@ -3125,10 +3135,7 @@ void D3D12Backend::BindFloats(uint32_t root, const uint8_t* be, const uint64_t (
         for (uint32_t w = 0; w < 2; w++) {
             for (uint64_t m = read[w]; m; m &= m - 1) {
                 uint32_t at = (w * 64 + uint32_t(std::countr_zero(m))) * kBlock;
-                for (uint32_t i = 0; i < kBlock; i += 4) {
-                    uint32_t v = Be32(be + at + i);
-                    std::memcpy(a.cpu + at + i, &v, 4);
-                }
+                SwapBlock(be + at, a.cpu + at);
                 std::memcpy(L().const_last[root] + at, be + at, kBlock);
             }
         }

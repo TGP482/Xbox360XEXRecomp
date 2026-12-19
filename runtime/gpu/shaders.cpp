@@ -564,7 +564,7 @@ private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
     bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
-    bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ == ShaderTarget::Dxil; }
+    bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ != ShaderTarget::Dxbc; }
     // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
     std::string Slot(char kind, uint32_t i) const {
         if (!Spirv()) return F("%c%u", kind, i);

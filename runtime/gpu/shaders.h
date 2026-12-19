@@ -77,7 +77,7 @@ struct ShaderOptions {
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
-    bool barycentrics = false;  // pixel, DXIL at ps_6_1: inputs and their gradients from the triangle's vertices
+    bool barycentrics = false;  // pixel, DXIL or SPIR-V at ps_6_1: inputs and gradients from the triangle's vertices
     uint8_t unused[2] = {};  // size a multiple of 8, as titles write options as bytes
 };
 

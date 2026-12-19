@@ -809,13 +809,13 @@ void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
     });
 }
 
-// (voice, flags): one already playing stays as it is; a title without the deferred start call starts at once
+// (voice, flags): one already playing stays as it is, a last packet stays last; a title without the deferred start call
+// starts at once
 uint64_t Start(uint32_t handle, uint32_t flags) {
 #ifndef SUB_XAudioStartDeferredVoices
     flags &= ~kStartDeferred;
 #endif
     return WithVoice(handle, [&](Voice& v) {
-        v.ending = false;
         if (v.started) return kOk;
         v.pending = (flags & kStartDeferred) != 0;
         v.started = !v.pending;

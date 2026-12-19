@@ -2952,14 +2952,25 @@ bool D3D12Backend::UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& to
     std::vector<uint32_t>& out = L().index_out;
     out.clear();
     switch (a.prim) {
-        case kPrimPointList:
-            // a quad a point, its corner in the index's low 3 bits for the vertex shader
+        case kPrimPointList: {
+            // a quad a point, its corner in the index's low 3 bits for the vertex shader, straight into the ring
             topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            Alloc ib = Upload(src.size() * 6 * 4, 4);
+            auto* quads = reinterpret_cast<uint32_t*>(ib.cpu);
+            count = 0;
+            min = UINT32_MAX;
+            max = 0;
             for (uint32_t v : src) {
                 if (v == 0xFFFFFFFF) continue;
-                for (uint32_t c = 0; c < 6; c++) out.push_back(v << 3 | c);
+                min = std::min(min, v);
+                max = std::max(max, v);
+                for (uint32_t c = 0; c < 6; c++) quads[count++] = v << 3 | c;
             }
-            break;
+            if (!count) return false;
+            D3D12_INDEX_BUFFER_VIEW view{ib.gpu, UINT(count) * 4, DXGI_FORMAT_R32_UINT};
+            L().cl->IASetIndexBuffer(&view);
+            return true;
+        }
         case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
         case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
         case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
@@ -2990,7 +3001,6 @@ bool D3D12Backend::UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& to
     max = 0;
     for (uint32_t v : list) {
         if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
-        if (a.prim == kPrimPointList) v >>= 3;
         min = std::min(min, v);
         max = std::max(max, v);
     }

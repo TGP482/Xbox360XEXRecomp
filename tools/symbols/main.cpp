@@ -195,8 +195,9 @@ struct DataRef {
     uint32_t insn = 0;
 };
 
+// a function's signatures, one per way its library was built (LTCG code differs from the same build's plain library)
 struct SigFile {
-    std::map<std::string, Sig> symbols;
+    std::map<std::string, std::vector<Sig>> symbols;
     std::map<std::string, DataRef> data;
 };
 
@@ -254,7 +255,13 @@ bool LoadSigs(const fs::path& p, SigFile& f) {
     std::optional<toml::table> parsed = ParseToml(p);
     if (!parsed) return false;
     if (auto s = (*parsed)["symbols"].as_table())
-        for (auto& [k, v] : *s) f.symbols[std::string(k.str())] = v.as_table() ? ReadSig(*v.as_table()) : Sig{};
+        for (auto& [k, v] : *s) {
+            std::vector<Sig>& sigs = f.symbols[std::string(k.str())];
+            if (auto t = v.as_table()) sigs.push_back(ReadSig(*t));
+            if (auto list = v.as_array())
+                for (auto& e : *list)
+                    if (auto t = e.as_table()) sigs.push_back(ReadSig(*t));
+        }
     if (auto s = (*parsed)["data"].as_table())
         for (auto& [k, v] : *s) {
             DataRef d;
@@ -319,7 +326,7 @@ constexpr int kCallDepth = 2;
 
 void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<std::string, uint32_t>& at) {
     for (auto& [name, va] : cfg.symbols) {
-        if (!va || sf.symbols.count(name)) continue;
+        if (!va) continue;
         const Function* f = img.At(va);
         if (!f) {
             std::fprintf(stderr, "  %s at %s is no .pdata function start\n", name.c_str(), Hex(va).c_str());
@@ -327,8 +334,11 @@ void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<st
         }
         Sig s = MakeSig(img, *f, kCallDepth);
         Rank(img, s, va);
-        sf.symbols[name] = s;
         at[name] = va;
+        std::vector<Sig>& sigs = sf.symbols[name];
+        std::string text = WriteSig(s);
+        auto same = [&](const Sig& o) { return WriteSig(o) == text; };
+        if (std::none_of(sigs.begin(), sigs.end(), same)) sigs.push_back(s);
     }
 }
 
@@ -363,14 +373,24 @@ bool SignTitle(const fs::path& cp, SigFile& sf) {
 
 std::string SigFileText(const SigFile& sf) {
     std::string s = "# XDK functions and data found by their bytes, written by xex_symbols --sign\n\n[symbols]\n";
-    for (auto& [k, v] : sf.symbols) s += k + " = " + WriteSig(v) + "\n";
+    for (auto& [k, sigs] : sf.symbols) {
+        if (sigs.size() == 1) {
+            s += k + " = " + WriteSig(sigs[0]) + "\n";
+            continue;
+        }
+        s += k + " = [";
+        for (size_t i = 0; i < sigs.size(); i++) s += (i ? ", " : "") + WriteSig(sigs[i]);
+        s += "]\n";
+    }
     s += "\n[data]\n";
     for (auto& [k, d] : sf.data) s += k + " = {in = \"" + d.in + "\", insn = " + std::to_string(d.insn) + "}\n";
     return s;
 }
 
-int Sign(const fs::path& out, const std::vector<fs::path>& configs) {
+// with add, the signatures already in out stay and the configs' differing ones join them
+int Sign(const fs::path& out, const std::vector<fs::path>& configs, bool add) {
     SigFile sf;
+    if (add && fs::exists(out) && !LoadSigs(out, sf)) return 1;
     for (auto& cp : configs)
         if (!SignTitle(cp, sf)) return 1;
     std::ofstream(out, std::ios::binary) << SigFileText(sf);
@@ -410,24 +430,35 @@ fs::path SignatureDir(const xex::Image& x, const fs::path& xdk, uint16_t& build)
     return {};
 }
 
-// one hit, or the nth of as many identical functions as the signing title had
+using HashIndex = std::map<std::pair<uint32_t, uint64_t>, std::vector<uint32_t>>;
+
+std::vector<uint32_t> Hits(const Image& img, const HashIndex& by_hash, const Sig& s) {
+    std::vector<uint32_t> hits;
+    auto it = by_hash.find({s.len, s.hash});
+    if (it != by_hash.end())
+        for (uint32_t va : it->second)
+            if (CallsMatch(img, *img.At(va), s)) hits.push_back(va);
+    return hits;
+}
+
+// one hit, or the nth of as many identical functions as the signing title had, for the first signature that fits
 std::map<std::string, uint32_t> FindSymbols(const Image& img, const SigFile& sf, std::vector<std::string>& report) {
-    std::map<std::pair<uint32_t, uint64_t>, std::vector<uint32_t>> by_hash;
+    HashIndex by_hash;
     for (const Function& f : img.functions) by_hash[{f.words, img.HashOf(f)}].push_back(f.va);
     std::map<std::string, uint32_t> found;
-    for (auto& [name, s] : sf.symbols) {
-        std::vector<uint32_t> hits;
-        auto it = by_hash.find({s.len, s.hash});
-        if (it != by_hash.end())
-            for (uint32_t va : it->second)
-                if (CallsMatch(img, *img.At(va), s)) hits.push_back(va);
-        if (hits.size() == s.count && s.nth < hits.size()) {
-            found[name] = hits[s.nth];
-            continue;
+    for (auto& [name, sigs] : sf.symbols) {
+        std::vector<uint32_t> unsure;
+        for (const Sig& s : sigs) {
+            std::vector<uint32_t> hits = Hits(img, by_hash, s);
+            if (hits.size() == s.count && s.nth < hits.size()) {
+                found[name] = hits[s.nth];
+                break;
+            }
+            if (unsure.empty()) unsure = hits;
         }
-        if (hits.empty()) continue;
+        if (found.count(name) || unsure.empty()) continue;
         std::string line = "  ambiguous " + name + ":";
-        for (uint32_t a : hits) line += " " + Hex(a);
+        for (uint32_t a : unsure) line += " " + Hex(a);
         report.push_back(line);
     }
     return found;
@@ -557,13 +588,16 @@ int main(int argc, char** argv) {
     std::string name = opt("--name");
     std::string library = opt("--library");
     std::string update = opt("--update");
+    auto add_flag = std::find(a.begin(), a.end(), "--add");
+    bool add = add_flag != a.end();
+    if (add) a.erase(add_flag);
     if (!a.empty() && a[0] == "--sign" && a.size() >= 2 && !out.empty())
-        return Sign(out, std::vector<fs::path>(a.begin() + 1, a.end()));
+        return Sign(out, std::vector<fs::path>(a.begin() + 1, a.end()), add);
     if (a.size() == 2 && a[0] == "--image" && !out.empty()) return WriteImage(a[1], update, out);
     if (a.size() != 2 || library.empty()) {
         std::fprintf(stderr,
                      "usage: xex_symbols <game.xex> <sdk>/xdk --library <exe>.dll [--out config/game.toml] [--name game]\n"
-                     "       xex_symbols --sign <config.toml>... --out signatures.toml\n"
+                     "       xex_symbols --sign <config.toml>... --out signatures.toml [--add]\n"
                      "       xex_symbols --image <game.xex> [--update <title update package>] --out image.bin\n");
         return 1;
     }

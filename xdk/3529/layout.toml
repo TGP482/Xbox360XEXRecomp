@@ -30,11 +30,15 @@ Device_DepthStencil = 0x2F98
 Device_StreamStrides = 0x2FE0
 Device_PixelShader = 0x3080
 Device_VertexShader = 0x3084
-# the command ring: write pointer, segment end, limit, base, segment size, segment start
+# BeginVertices (Gears of War 8222CFF8) keeps where the title's vertices end, DrawVerticesUP moves the ring there
+Device_VerticesEnd = 0x3314
+# the command ring: write pointer, segment end, limit, base, end, segment size, segment start
 Device_RingWrite = 0x28
 Device_RingSegmentEnd = 0x2C
 Device_RingLimit = 0x30
 Device_RingBase = 0x34AC
+# QueryBufferSpace (Gears of War 8222EF20) counts the ring as end minus base
+Device_RingEnd = 0x34B0
 Device_RingSegment = 0x34B4
 Device_RingSegmentStart = 0x34C4
 # vertical blank (interrupt handler 821F3620): callback, count, count at the swap wait's end, swap wait, swaps

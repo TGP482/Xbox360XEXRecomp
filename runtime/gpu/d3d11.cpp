@@ -218,6 +218,8 @@ constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: 
 struct CpuRead {
     uint32_t fetch[6] = {};  // from its lock, host order
     ComPtr<ID3D11Texture2D> staging[kReadSlots];
+    ComPtr<ID3D11Texture2D> texels;  // a scaled resolve at title size, read back in its place
+    ComPtr<ID3D11RenderTargetView> texels_rtv;
     bool pending[kReadSlots] = {};
     float scale[kReadSlots] = {};  // host texels per title texel in the copy
     uint32_t next = 0;
@@ -509,6 +511,8 @@ private:
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
     void LatchCpuRead(const uint32_t fetch[6]);
     void ReadBackResolve(CpuRead& read, Resolved& from);
+    bool EnsureTitleTexels(CpuRead& read, const Resolved& from);
+    void DrawTitleTexels(CpuRead& read, const Resolved& from);
     void LandCpuReads();
     void SetPass(Pass p, ID3D11ShaderResourceView* src, const PassConstants& c, const D3D11_VIEWPORT& vp,
                  const RECT& scissor);
@@ -2203,8 +2207,12 @@ void D3D11Backend::ReadBackResolve(CpuRead& read, Resolved& from) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(read.fetch);
     // another texture took the address
     if (read.pending[slot] || !from.tex || from.faces != 1 || xenos::Info(t.format).host != from.format) return;
+    bool scaled = from.scale != 1;
+    if (scaled && !EnsureTitleTexels(read, from)) return;
+    if (scaled) DrawTitleTexels(read, from);
+    ID3D11Texture2D* copy = scaled ? read.texels.Get() : from.tex.Get();
     D3D11_TEXTURE2D_DESC d{};
-    from.tex->GetDesc(&d);
+    copy->GetDesc(&d);
     ComPtr<ID3D11Texture2D>& staging = read.staging[slot];
     D3D11_TEXTURE2D_DESC have{};
     if (staging) staging->GetDesc(&have);
@@ -2218,10 +2226,41 @@ void D3D11Backend::ReadBackResolve(CpuRead& read, Resolved& from) {
         staging.Reset();
         if (FAILED(dev_->CreateTexture2D(&d, nullptr, &staging))) return;
     }
-    ctx_->CopyResource(staging.Get(), from.tex.Get());
+    ctx_->CopyResource(staging.Get(), copy);
     read.pending[slot] = true;
-    read.scale[slot] = from.scale;
+    read.scale[slot] = scaled ? 1 : from.scale;
     read.next = (slot + 1) % kReadSlots;
+}
+
+// a texture of from's title size and format
+bool D3D11Backend::EnsureTitleTexels(CpuRead& read, const Resolved& from) {
+    D3D11_TEXTURE2D_DESC have{};
+    if (read.texels) read.texels->GetDesc(&have);
+    bool same = have.Width == from.width && have.Height == from.height && have.Format == from.format;
+    if (read.texels && same) return true;
+    read.texels.Reset();
+    read.texels_rtv.Reset();
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = from.width;
+    d.Height = from.height;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = from.format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(dev_->CreateTexture2D(&d, nullptr, &read.texels))) return false;
+    return SUCCEEDED(dev_->CreateRenderTargetView(read.texels.Get(), nullptr, &read.texels_rtv));
+}
+
+// read back at title size, not at the render scale: each title texel the host texel under its centre
+void D3D11Backend::DrawTitleTexels(CpuRead& read, const Resolved& from) {
+    PassConstants c;
+    c.rect[2] = float(from.width) * from.scale;
+    c.rect[3] = float(from.height) * from.scale;
+    D3D11_VIEWPORT vp{0, 0, float(from.width), float(from.height), 0, 1};
+    RECT sc{0, 0, LONG(from.width), LONG(from.height)};
+    RunPass(Pass::Resolve, read.texels_rtv.Get(), from.srv.Get(), c, vp, sc);
 }
 
 // copies the GPU finished, oldest first per texture

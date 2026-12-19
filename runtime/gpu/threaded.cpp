@@ -27,6 +27,7 @@
 #include "gpu/backend.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
+#include "kernel/memory.h"
 
 namespace gpu {
 
@@ -81,6 +82,7 @@ struct Command {
     DrawArgs draw;
     std::vector<StreamFetch> streams;
     std::vector<uint8_t> data;  // indices, then each stream's vertices
+    bool held = false;          // its buffers held read only until it runs, in place of a copy
     ResolveArgs resolve;
     CopyArgs copy;
     uint32_t flags = 0;
@@ -313,6 +315,52 @@ void Detach(Command& c, bool whole) {
     CopyDraw(a, streams.size(), whole, c);
 }
 
+// a queued draw's buffers held read only until the render thread runs it, in place of a copy; false when any of them
+// is written too often to hold
+bool HoldDraw(const Command& c, bool whole) {
+    const DrawArgs& a = c.draw;
+    auto hold = [&](const uint8_t* bytes, uint64_t size) {
+        if (!bytes || !size) return true;
+        uint64_t at = uint64_t(bytes - mem::Base());
+        if (at != uint32_t(at) || !mem::InPhysical(uint32_t(at))) return false;
+        return mem::Hold(mem::PhysicalFromVirtual(uint32_t(at)), uint32_t(size), c.seq);
+    };
+    int64_t low = 0;
+    int64_t high = UINT32_MAX;
+    bool any = whole || VertexRange(a, low, high);
+    bool held = !a.indices || hold(a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
+    for (const StreamFetch& sf : c.streams) {
+        uint32_t stride = std::max(sf.fetch.stride, 4u);
+        uint64_t first = std::max<uint64_t>(uint64_t(std::max<int64_t>(low, 0)) * stride, sf.first);
+        uint64_t end = std::min<uint64_t>(uint64_t(std::max<int64_t>(high, 0)) * stride, sf.size);
+        if (any && end > first) held = hold(sf.data + (first - sf.first), end - first) && held;
+    }
+    return held;
+}
+
+// a write into a held page: the render thread runs on until it has run the draws reading it; its own writes go on
+std::atomic<uint64_t>* g_ran = nullptr;
+std::thread::id g_render_thread;
+std::atomic<bool> g_render_running{false};  // a stopped render thread runs nothing more, so nothing waits on it
+
+void WaitForRan(uint64_t until) {
+    if (!g_ran || std::this_thread::get_id() == g_render_thread) return;
+    auto start = std::chrono::steady_clock::now();
+    bool reported = false;
+    for (uint32_t spins = 0; g_render_running && g_ran->load(std::memory_order_acquire) < until; spins++) {
+        if (spins < kSpins) {
+            _mm_pause();
+            continue;
+        }
+        std::this_thread::yield();
+        if (!reported && std::chrono::steady_clock::now() - start > std::chrono::seconds(1)) {
+            reported = true;
+            LOGE("GPU: a write into a held page waits on draw %llu, the render thread is at %llu",
+                 (unsigned long long)until, (unsigned long long)g_ran->load());
+        }
+    }
+}
+
 // a big endian fence stored at where, unless a later one is there already
 void PassFence(uint32_t* where, uint32_t value) {
     std::atomic_ref<uint32_t> at(*where);
@@ -333,8 +381,10 @@ public:
             std::lock_guard lock(queue_lock_);
             stop_ = true;
         }
+        g_render_running = false;
         ready_.notify_all();
         if (thread_.joinable()) thread_.join();
+        g_ran = nullptr;
     }
 
     bool Init(uint32_t width, uint32_t height) override {
@@ -346,6 +396,10 @@ public:
             kernel::UseHostCores();
             Run();
         });
+        g_render_thread = thread_.get_id();
+        g_ran = &ran_;
+        g_render_running = true;
+        mem::SetHoldWait(WaitForRan);
         return true;
     }
     void Adopt(Shader& s, const std::string& hlsl) override { inner_->Adopt(s, hlsl); }
@@ -495,7 +549,11 @@ public:
             uint64_t job = 0;
             for (auto it = queue_.begin(); it != signal; ++it) {
                 Command& c = **it;
-                if (c.op == Op::Draw && c.draw.fenced) Detach(c, c.state.vs->info.fetch_anywhere);
+                if (c.op == Op::Draw && c.draw.fenced && !c.held) {
+                    bool whole = c.state.vs->info.fetch_anywhere;
+                    c.held = HoldDraw(c, whole);
+                    if (!c.held) Detach(c, whole);
+                }
                 if (c.op == Op::Job) job = c.seq;
             }
             // none queued: the last one is running or ran
@@ -633,6 +691,7 @@ private:
         c->op = op;
         c->banks = 0;
         c->changes.clear();
+        c->held = false;
         return c;
     }
 

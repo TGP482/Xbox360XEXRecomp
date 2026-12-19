@@ -75,6 +75,11 @@ bool Watch(uint32_t pa, uint32_t size);
 void Unwatch(uint32_t va, uint32_t size);  // before a host OS call writes guest memory, which cannot fault
 uint64_t Writes();                         // first writes to watched pages so far
 uint64_t WriteSum(uint32_t pa, uint32_t size);
+// a range the GPU side still reads until it passes until: true when its pages were read only already and take the
+// hold, so a write waits for it; pages not yet read only become so for the next time, unless written too often
+bool Hold(uint32_t pa, uint32_t size, uint64_t until);
+// how a write into a held page waits for the GPU side to pass the hold
+void SetHoldWait(void (*wait)(uint64_t until));
 
 uint32_t PhysicalFromVirtual(uint32_t va);
 uint32_t VirtualFromPhysical(uint32_t pa);  // in the 64 KB window, which shows physical memory at its own address

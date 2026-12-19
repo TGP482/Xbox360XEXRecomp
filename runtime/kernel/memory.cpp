@@ -578,6 +578,11 @@ static std::mutex g_watch_lock;
 static std::vector<uint8_t> g_watched(kPhysicalSize / kPage, 0);
 static std::vector<std::atomic<uint32_t>> g_page_writes(kPhysicalSize / kPage);
 static std::atomic<uint64_t> g_writes{0};
+static std::vector<uint64_t> g_hold(kPhysicalSize / kPage, 0);  // under g_watch_lock
+static void (*g_hold_wait)(uint64_t) = nullptr;
+constexpr uint32_t kRewritesHeld = 8;  // a page written more often stays open, its readers copy it
+
+void SetHoldWait(void (*wait)(uint64_t until)) { g_hold_wait = wait; }
 
 uint64_t Writes() { return g_writes.load(std::memory_order_acquire); }
 
@@ -614,10 +619,21 @@ static void ProtectPages(uint32_t page, uint32_t count, DWORD protect) {
     if (count > 1) VirtualProtect(g_base + kPhysical4k, bytes - kPage, protect, &old);
 }
 
+// with g_watch_lock held: until the page's hold has passed, the lock dropped while waiting
+static void WaitHold(std::unique_lock<std::mutex>& lock, uint32_t page) {
+    while (uint64_t until = g_hold[page]) {
+        lock.unlock();
+        g_hold_wait(until);
+        lock.lock();
+        if (g_hold[page] <= until) return;
+    }
+}
+
 // under g_watch_lock
 static void Open(uint32_t page) {
     ProtectPages(page, 1, PAGE_READWRITE);
     g_watched[page] = 0;
+    g_hold[page] = 0;
     g_page_writes[page].fetch_add(1);
     g_writes.fetch_add(1, std::memory_order_release);
 }
@@ -634,7 +650,8 @@ static LONG CALLBACK OnWatchedWrite(EXCEPTION_POINTERS* e) {
     if (at < base && at >= base - kEdge) va = kSpace - (base - at);
     if (va < kPhysical64k || va >= kSpace) return EXCEPTION_CONTINUE_SEARCH;
     uint32_t page = PhysicalFromVirtual(uint32_t(va)) / kPage;
-    std::lock_guard<std::mutex> lock(g_watch_lock);
+    std::unique_lock<std::mutex> lock(g_watch_lock);
+    if (g_watched[page]) WaitHold(lock, page);
     if (g_watched[page]) {
         Open(page);
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -668,15 +685,44 @@ bool Watch(uint32_t pa, uint32_t size) {
 void Unwatch(uint32_t va, uint32_t size) {
     if (!size || !InPhysical(va)) return;
     uint64_t end = std::min<uint64_t>(uint64_t(va) + size, kSpace);
-    std::lock_guard<std::mutex> lock(g_watch_lock);
+    std::unique_lock<std::mutex> lock(g_watch_lock);
     for (uint64_t at = va & ~(kPage - 1); at < end; at += kPage) {
         uint32_t page = PhysicalFromVirtual(uint32_t(at)) / kPage;
+        if (g_watched[page]) WaitHold(lock, page);
         if (g_watched[page]) Open(page);
     }
+}
+
+bool Hold(uint32_t pa, uint32_t size, uint64_t until) {
+    uint64_t end = uint64_t(pa) + size;
+    if (!g_hold_wait || !size || end > kPhysicalSize) return false;
+    uint32_t first = pa / kPage;
+    uint32_t last = uint32_t((end + kPage - 1) / kPage);
+    std::lock_guard<std::mutex> lock(g_watch_lock);
+    bool quiet = true;
+    for (uint32_t p = first; p < last && quiet; p++) quiet = g_watched[p] != 0;
+    if (quiet) {
+        for (uint32_t p = first; p < last; p++) g_hold[p] = std::max(g_hold[p], until);
+        return true;
+    }
+    auto protectable = [](uint32_t p) {
+        return !g_watched[p] && g_physical_committed[p] && g_page_writes[p].load() < kRewritesHeld;
+    };
+    for (uint32_t p = first; p < last;) {
+        if (!protectable(p)) {
+            p++;
+            continue;
+        }
+        uint32_t start = p;
+        while (p < last && protectable(p)) g_watched[p++] = 1;
+        ProtectPages(start, p - start, PAGE_READONLY);
+    }
+    return false;
 }
 #else
 bool Watch(uint32_t, uint32_t) { return false; }
 void Unwatch(uint32_t, uint32_t) {}
+bool Hold(uint32_t, uint32_t, uint64_t) { return false; }
 #endif
 
 Stats Query() {

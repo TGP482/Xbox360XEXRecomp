@@ -2,6 +2,7 @@
 #include "core/input.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <mutex>
 #include <utility>
@@ -59,6 +60,18 @@ SDL_Gamepad* PadOn(int port) {
     return slot >= 0 ? g_pads[slot] : nullptr;
 }
 
+// a stick held into a corner of a square gate pulled back onto the 360 pad's round one, as titles scale each axis by
+// the stick's whole length
+void Round(int16_t& x, int16_t& y) {
+    float fx = x;
+    float fy = y;
+    float length = std::sqrt(fx * fx + fy * fy);
+    if (length <= 32767.0f) return;
+    float scale = 32767.0f / length;
+    x = int16_t(std::lround(fx * scale));
+    y = int16_t(std::lround(fy * scale));
+}
+
 // the controller's report
 Pad Read(SDL_Gamepad* pad) {
     Pad p;
@@ -90,6 +103,8 @@ Pad Read(SDL_Gamepad* pad) {
     p.ly = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_LEFTY));
     p.rx = int16_t(axis(SDL_GAMEPAD_AXIS_RIGHTX));
     p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
+    Round(p.lx, p.ly);
+    Round(p.rx, p.ry);
     return p;
 }
 

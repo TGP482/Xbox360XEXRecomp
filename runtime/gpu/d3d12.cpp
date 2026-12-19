@@ -309,6 +309,7 @@ struct CpuRead {
     uint32_t row_pitch[kReadSlots] = {};
     float scale[kReadSlots] = {};  // host texels per title texel in the copy
     uint32_t next = 0;
+    Resolved title_copy;  // an upscaled resolve at title size, so only title texels come back
 };
 
 // everything a pipeline depends on beyond the root signature
@@ -889,6 +890,7 @@ private:
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void LatchCpuRead(const uint32_t fetch[6]);
     void ReadBackResolve(CpuRead& read, Resolved& from);
+    Resolved* ShrinkForRead(CpuRead& read, Resolved& from);
     void LandCpuReads();
     Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1,
                              uint32_t levels = 1);
@@ -3703,7 +3705,14 @@ void D3D12Backend::Copy(const CopyArgs& c) {
     // no source: the CPU wrote dst, guest memory holds it again and a read back would land on what it wrote
     if (!src.base) {
         DropResolved(dst.base);
-        cpu_reads_.erase(dst.base);
+        if (auto read = cpu_reads_.find(dst.base); read != cpu_reads_.end()) {
+            Resolved& title_copy = read->second.title_copy;
+            if (title_copy.res) {
+                Release(std::move(title_copy.res));
+                free_rtv_.push_back(title_copy.view);
+            }
+            cpu_reads_.erase(read);
+        }
         return;
     }
     if (dst.mip_min || src.base == dst.base) return;
@@ -3757,12 +3766,57 @@ void D3D12Backend::LatchCpuRead(const uint32_t fetch[6]) {
     std::memcpy(cpu_reads_[t.base].fetch, fetch, sizeof(CpuRead::fetch));
 }
 
-// a resolve the CPU reads: its host texels into the next readback slot, unless the GPU is a whole ring behind
-void D3D12Backend::ReadBackResolve(CpuRead& read, Resolved& from) {
+// an upscaled resolve drawn at title size, each title texel the host texel at its centre as WriteTexels takes it;
+// null when no title sized target can be made
+Resolved* D3D12Backend::ShrinkForRead(CpuRead& read, Resolved& from) {
+    Resolved& title_copy = read.title_copy;
+    bool fits = title_copy.res && title_copy.format == from.format && title_copy.width == from.width && title_copy.height == from.height;
+    if (!fits) {
+        if (title_copy.res) {
+            Release(std::move(title_copy.res));
+        } else if (!free_rtv_.empty()) {
+            title_copy.view = free_rtv_.back();
+            free_rtv_.pop_back();
+        } else {
+            return nullptr;
+        }
+        title_copy.format = from.format;
+        title_copy.width = from.width;
+        title_copy.height = from.height;
+        D3D12_RESOURCE_DESC d = TextureDesc(from.format, from.width, from.height, 1);
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        title_copy.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, title_copy.state, nullptr,
+                                                 IID_PPV_ARGS(&title_copy.res)))) {
+            return nullptr;
+        }
+        dev_->CreateRenderTargetView(title_copy.res.Get(), nullptr, Rtv(title_copy.view));
+    }
+    Transition(from.res.Get(), from.state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    Transition(title_copy.res.Get(), title_copy.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(title_copy.view);
+    L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp{0, 0, float(title_copy.width), float(title_copy.height), 0, 1};
+    D3D12_RECT sc{0, 0, LONG(title_copy.width), LONG(title_copy.height)};
+    L().cl->RSSetViewports(1, &vp);
+    L().cl->RSSetScissorRects(1, &sc);
+    // the title's texels may fill less than the host texture, which is rounded up to whole host texels
+    D3D12_RESOURCE_DESC host = from.res->GetDesc();
+    float uv[4] = {0, 0, from.width * from.scale / float(host.Width), from.height * from.scale / float(host.Height)};
+    Blit(from.res.Get(), from.format, uv, false, true, 1, 1, title_copy.format);
+    return &title_copy;
+}
+
+// a resolve the CPU reads: its texels at title size into the next readback slot, unless the GPU is a whole ring
+// behind
+void D3D12Backend::ReadBackResolve(CpuRead& read, Resolved& resolve) {
     uint32_t slot = read.next;
     xenos::TextureFetch t = xenos::DecodeTextureFetch(read.fetch);
     // another texture took the address
-    if (read.fence[slot] || !from.res || xenos::Info(t.format).host != from.format) return;
+    if (read.fence[slot] || !resolve.res || xenos::Info(t.format).host != resolve.format) return;
+    Resolved* shrunk = resolve.scale != 1 && resolve.faces == 1 ? ShrinkForRead(read, resolve) : nullptr;
+    Resolved& from = shrunk ? *shrunk : resolve;
     D3D12_RESOURCE_DESC rd = from.res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
     UINT64 bytes = 0;

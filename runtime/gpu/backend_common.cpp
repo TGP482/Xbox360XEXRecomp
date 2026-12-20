@@ -575,6 +575,11 @@ O vs(uint id : SV_VertexID) {
 }
 static const float3 kLum = float3(0.2126, 0.7152, 0.0722);
 static const float3x3 k709To2020 = {0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956};
+// sRGB's linear toe lifts the darks; Windows decodes SDR with it (p0.z)
+float3 to_linear(float3 c) {
+    if (p0.z <= 0) return pow(c, 2.2);
+    return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+}
 float3 expand(float3 c, float most) { return c / (1 - dot(c, kLum) * (1 - 1 / most)); }
 float3 pq(float3 nits) {
     float3 y = pow(saturate(nits / 10000), 0.1593017578125);
@@ -582,9 +587,9 @@ float3 pq(float3 nits) {
 }
 float4 hdr10(O i) : SV_Target {
     int3 px = int3(i.p.xy, 0);
-    float3 f = min(expand(pow(saturate(frame.Load(px).rgb), 2.2), max(p0.y / p0.x, 1)) * p0.x, p0.y);
+    float3 f = min(expand(to_linear(saturate(frame.Load(px).rgb)), max(p0.y / p0.x, 1)) * p0.x, p0.y);
     float4 u = ui.Load(px);
-    float3 panel = pow(u.a > 0 ? saturate(u.rgb / u.a) : 0, 2.2) * p0.x;
+    float3 panel = to_linear(u.a > 0 ? saturate(u.rgb / u.a) : 0) * p0.x;
     return float4(pq(mul(k709To2020, lerp(f, panel, u.a))), 1);
 }
 )";

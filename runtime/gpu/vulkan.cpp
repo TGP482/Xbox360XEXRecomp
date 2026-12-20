@@ -3972,7 +3972,8 @@ bool VulkanBackend::Acquire(uint32_t& index) {
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
 
-bool VulkanBackend::HdrWanted() const { return hdr_.on && app::Get().hdr_output; }
+// Windows HDR on: HDR10 either way, SDR encoded as Windows shows it rather than left to the driver
+bool VulkanBackend::HdrWanted() const { return hdr_.on; }
 
 // HDR10 where the display and the surface have it, else 8 bit sRGB
 void VulkanBackend::PickSwapFormat() {
@@ -4063,7 +4064,8 @@ void VulkanBackend::DrawFront(const xenos::TextureFetch& t, Image& dst) {
 // the frame and the overlay, both drawn first, as HDR10 into bb
 void VulkanBackend::EncodeHdr10(Image& bb) {
     VkPipeline pipeline = EnsurePass(Pass::Hdr10, bb.format);
-    float p[8] = {hdr_.paper, hdr_.peak};
+    bool sdr = !app::Get().hdr_output;
+    float p[8] = {hdr_.paper, sdr ? hdr_.paper : hdr_.peak, sdr ? 1.0f : 0.0f};
     Alloc cb = Take(CurrentFrame().consts, sizeof(p), ubo_align_);
     if (!pipeline || !cb.cpu) return;
     std::memcpy(cb.cpu, p, sizeof(p));

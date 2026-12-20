@@ -41,6 +41,7 @@ bool PadConnected(int slot);  // controller slot 0-3, as the settings name them
 // the controller the settings put on that port, then GameInfo::pad
 Pad Poll(int port);
 int KeyboardPort();  // the port the settings give the keyboard and mouse, -1 for none
+int ControllerSlot(uint32_t sdl_id);  // the slot an SDL joystick id holds, -1 for none
 void Rumble(int port, uint16_t left, uint16_t right);
 
 // XINPUT_KEYSTROKE flags

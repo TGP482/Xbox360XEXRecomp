@@ -205,4 +205,11 @@ int KeyboardPort() {
     return -1;
 }
 
+int ControllerSlot(uint32_t sdl_id) {
+    std::lock_guard lock(g_lock);
+    for (int i = 0; i < 4; i++)
+        if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == sdl_id) return i;
+    return -1;
+}
+
 }  // namespace input

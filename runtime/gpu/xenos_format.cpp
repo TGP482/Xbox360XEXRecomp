@@ -202,6 +202,7 @@ uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint3
 namespace {
 
 constexpr uint32_t kTileBlocks = 32;
+constexpr uint32_t kVolumeSlices = 4;  // a volume level stores this many at a time
 constexpr uint32_t kLinearRowAlign = 256;  // bytes
 constexpr uint32_t kLevelAlign = 4096;
 constexpr uint32_t kPackedTexels = 16;  // levels this small or smaller share one tile when mips are packed
@@ -219,6 +220,7 @@ uint32_t Log2(uint32_t v) { return v ? uint32_t(std::bit_width(v)) - 1 : 0; }
 
 Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_t h, uint32_t store_w,
                 uint32_t store_h, uint32_t address) {
+    bool volume = t.dimension == Dimension::D3;
     Level l;
     l.width = w;
     l.height = h;
@@ -229,9 +231,13 @@ Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_
         l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
     } else {
         l.pitch_blocks = Align(l.pitch_blocks * fi.bytes, kLinearRowAlign) / fi.bytes;
+        // an untiled volume keeps its rows 32 at a time too
+        if (volume) l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
     }
     l.address = address;
-    l.face_stride = Align(l.pitch_blocks * l.rows_blocks * fi.bytes, kLevelAlign);
+    uint32_t slice = l.pitch_blocks * l.rows_blocks * fi.bytes;
+    // a volume's slices follow each other unpadded
+    l.face_stride = volume ? slice : Align(slice, kLevelAlign);
     return l;
 }
 
@@ -286,6 +292,9 @@ std::vector<Level> Levels(const TextureFetch& t) {
             if (!in_tail) tail_length = std::max(sw, sh);
             PlaceInTail(level, fi, wide, tail_length, in_tail++);
             if (!t.tiled && in_tail == 1) level.rows_blocks += level.y;
+        } else if (t.dimension == Dimension::D3) {
+            uint32_t slices = Align(std::max(1u, NextPow2(t.depth) >> l), kVolumeSlices);
+            address += Align(level.face_stride * slices, kLevelAlign);
         } else {
             address += level.face_stride * faces;
         }

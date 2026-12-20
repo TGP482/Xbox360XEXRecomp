@@ -1974,6 +1974,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
         CapConstants(cap_, "vs", s.consts, vs->info);
         CapConstants(cap_, "ps", s.consts + kConstBytes, ps_info);
         CapStreams(cap_, a, vs->info, min, max);
+        CapBuffers(cap_, cap_dir_, cap_i_ - 1, a, vs->info, min, max);
         for (uint32_t i = 0; i < ps_info.textures.size(); i++) {
             uint32_t fetch[6];
             ReadFetch(s, ps_info.textures[i].fetch, fetch);

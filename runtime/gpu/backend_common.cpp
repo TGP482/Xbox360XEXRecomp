@@ -488,6 +488,40 @@ void CapStreams(FILE* out, const DrawArgs& a, const ShaderInfo& vs, uint32_t min
     }
 }
 
+void CapBuffers(FILE* out, const std::filesystem::path& dir, uint32_t step, const DrawArgs& a, const ShaderInfo& vs,
+                uint32_t min, uint32_t max) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir / "buffers", ec);
+    auto save = [&](const char* kind, size_t k, const uint8_t* p, uint64_t size) {
+        char name[48];
+        std::snprintf(name, sizeof(name), "%04u_%s_%zu.bin", step, kind, k);
+        std::ofstream file(dir / "buffers" / name, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(p), std::streamsize(size));
+        return std::string(name);
+    };
+    if (a.indices) {
+        std::string name = save("indices", 0, a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
+        std::fprintf(out, "     indices %u bit endian %u in %s\n", a.index32 ? 32 : 16, a.index_endian, name.c_str());
+    }
+    for (size_t k = 0; k < vs.fetches.size(); k++) {
+        const StreamFetch& sf = a.streams[k];
+        if (!sf.data) continue;
+        // fetches of one stream share the file of the first
+        size_t owner = 0;
+        while (a.streams[owner].data != sf.data) owner++;
+        // the bytes the host uploads for the draw
+        uint32_t stride = std::max(a.streams[owner].fetch.stride, 4u);
+        int64_t low = vs.fetch_anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
+        int64_t high = vs.fetch_anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
+        uint64_t first = std::max<uint64_t>(uint64_t(low) * stride, sf.first);
+        uint64_t end = std::min<uint64_t>(uint64_t(high) * stride, sf.size);
+        if (end <= first) continue;
+        if (owner == k) save("stream", k, sf.data + (first - sf.first), end - first);
+        std::fprintf(out, "     vfetch %zu in %04u_stream_%zu.bin from byte %llu\n", k, step, owner,
+                     static_cast<unsigned long long>(first));
+    }
+}
+
 // a factory made before Windows HDR was switched no longer tells
 HdrDisplay UpdateHdrDisplay() {
     static Microsoft::WRL::ComPtr<IDXGIFactory1> factory;

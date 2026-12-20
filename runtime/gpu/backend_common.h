@@ -332,5 +332,8 @@ void CapState(FILE* out, const State& s);
 void CapFetch(FILE* out, const uint32_t fetch[6], const xenos::TextureFetch& t);
 void CapConstants(FILE* out, const char* stage, const uint8_t* be, const ShaderInfo& info);
 void CapStreams(FILE* out, const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
+// F3: the draw's guest indices and the vertex bytes it reads, raw, as files under buffers that draws.txt names
+void CapBuffers(FILE* out, const std::filesystem::path& dir, uint32_t step, const DrawArgs& a, const ShaderInfo& vs,
+                uint32_t min, uint32_t max);
 
 }  // namespace gpu

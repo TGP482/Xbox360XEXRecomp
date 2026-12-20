@@ -3457,8 +3457,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     }
     if (cap_) cap_ds_ = bound.ds;
     FillKeyStates(s, bound.scale, k);
-    // a point's quad faces either way
-    if (a.prim == kPrimPointList) k.su_mode &= ~3u;
+    // a point and a rectangle face either way
+    if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!k.ds_format) k.depth_control = 0;
     D3D12_PRIMITIVE_TOPOLOGY topo;
     uint32_t count = 0;

@@ -111,6 +111,7 @@ struct DrawArgs {
     const StreamFetch* streams = nullptr;  // one per entry of the vertex shader's ShaderInfo::fetches
     StreamFetch corners;  // a tessellated draw's, for the last fetch of a shader with ShaderInfo::control_points
     bool fenced = false;  // buffers kept until a fence past the draw passes, else rewritten at once
+    bool both_faces = false;  // quads made from a rectangle list: the console culls no rectangle
     uint64_t fences = 0;  // fences passed before the draw ran, as Threaded counts them
 };
 

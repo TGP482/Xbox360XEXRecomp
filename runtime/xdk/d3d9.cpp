@@ -670,6 +670,7 @@ void RectsToQuads(gpu::DrawArgs& a, std::vector<gpu::StreamFetch>& streams, std:
     a.start = 0;
     a.count = rects * 4;
     a.fenced = false;
+    a.both_faces = true;
 }
 
 // Tessellated draws: the GPU cuts each triangle into smaller ones and hands the vertex shader the triangle's three

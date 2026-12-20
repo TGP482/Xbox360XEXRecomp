@@ -3581,8 +3581,8 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         BindTargets(s, ps_info, bound);
     }
     FillKeyStates(s, bound.scale, k);
-    // a point's quad faces either way
-    if (a.prim == kPrimPointList) k.su_mode &= ~3u;
+    // a point and a rectangle face either way
+    if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!bound.ds) k.depth_control = 0;
     DrawConstants c{};
     FillDrawConstants(s, bound.w, bound.h, bound.scale, c);

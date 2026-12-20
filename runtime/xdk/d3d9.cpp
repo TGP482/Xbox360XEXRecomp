@@ -563,6 +563,25 @@ bool TableStream(uint32_t dev, uint32_t stream, gpu::StreamFetch& sf) {
     return true;
 }
 
+// a fetch no declaration element names reads as its instruction says, from the fetch constant it names, as the GPU
+// does (titles that place their own shaders set no declaration); up_data stands in for that constant
+void InstructionStream(uint32_t dev, const gpu::VertexFetch& vf, uint32_t up_data, uint32_t up_bytes, bool up,
+                       gpu::StreamFetch& sf) {
+    constexpr uint32_t kIdentitySwizzle = 0x688;  // x y z w
+    sf.fetch = {vf.offset, vf.stride, vf.format, kIdentitySwizzle};
+    if (up) {
+        sf.data = static_cast<const uint8_t*>(HostPtr(up_data));
+        sf.size = up_bytes;
+        sf.endian = 2;  // 8 in 32, as the library's fetch constant for user pointer data
+        return;
+    }
+    uint32_t d0 = R32(dev + kDevFetch + vf.fetch * 8);
+    uint32_t d1 = R32(dev + kDevFetch + vf.fetch * 8 + 4);
+    sf.data = GpuBytes(d0 & ~3u);
+    sf.endian = d1 & 3;
+    sf.size = (d1 >> 2 & 0xFFFFFF) * 4;
+}
+
 // where each fetch of the vertex shader reads: the declaration's element for its semantic, from that element's
 // stream; up_data and up_stride stand in for stream 0 in DrawVerticesUP and DrawIndexedVerticesUP
 void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes, uint32_t up_stride,
@@ -576,7 +595,10 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
         gpu::StreamFetch& sf = out[k];
         sf.fetch.swizzle = 0x688;  // x y z w: no element reads 0, 0, 0, 1
         int32_t element = decl ? vs.decl_elements[k] : -1;
-        if (element < 0) continue;
+        if (element < 0) {
+            InstructionStream(dev, info.fetches[k], up_data, up_bytes, up_stride != 0, sf);
+            continue;
+        }
         DeclElement de = ReadElement(decl, uint32_t(element));
         if (up_stride) {
             sf.data = bytes(up_data);

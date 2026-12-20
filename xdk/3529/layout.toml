@@ -62,6 +62,12 @@ PixelShader_Literals = 0x28
 PixelShader_LiteralBase = 0x18
 VertexShader_Literals = 0x368
 VertexShader_LiteralBase = 0x20
+# where a title that places its own shaders puts the container and the microcode address, read at the draw: Gears of
+# War's 825A44C8 (pixel, +0x28 and +0x18) and 825A4360 (vertex, +0x368, then 822229D0 sets +0x20)
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
 VertexDeclaration_Count = 0x18
 VertexDeclaration_Elements = 0x34
 # index buffer: format (bit 31 32 bit indices, endian at 29), CPU address
@@ -82,9 +88,14 @@ VertexInfo_Skip = 0x18
 VertexInfo_ElementCount = 0x1C
 VertexInfo_OutputCount = 0x20
 VertexInfo_Elements = 0x24
-# XAudio source voice types past 1 (16 bit PCM): 8 bit PCM (Bink 82C74F60), XMA (DARE 8255F1A8)
+# XAudio source voice types past 1 (16 bit PCM): 8 bit PCM (Bink 82C74F60), XMA (DARE 8255F1A8), 32 bit float (XHV,
+# Gears of War 82940868 makes its submix and source voices type 0)
 XAudio_SourcePcm8 = 2
 XAudio_SourceXma = 4
+XAudio_SourceFloat = 0
+# source voice init: packet done callback and its context (XHV, Gears of War 82940868 and 8293E190)
+XAudio_SourceDoneCallback = 0x50
+XAudio_SourceDoneContext = 0x58
 
 # voices as guest objects: vtable slots read from the wrappers 823FCB58 to 823FD1F0, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

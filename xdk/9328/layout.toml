@@ -68,6 +68,12 @@ PixelShader_Literals = 0x28
 PixelShader_LiteralBase = 0x18
 VertexShader_Literals = 0x368
 VertexShader_LiteralBase = 0x20
+# shader objects: the container's copy and the microcode (pixel 8250A418 and 82508980, vertex 8250A540 and 8250A580);
+# titles place their shaders with these, so the host reads the object at its first draw
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
 VertexDeclaration_Count = 0x18
 VertexDeclaration_Elements = 0x34
 # index buffer: format (bit 31 32 bit indices, endian at 29), CPU address

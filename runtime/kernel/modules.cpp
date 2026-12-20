@@ -230,6 +230,26 @@ KERNEL_EXPORT(0x195, XexGetModuleHandle) {
     return handle ? kSuccess : kObjectNameNotFound;
 }
 
+// (module, name, address out, size out): a resource of the module's XEX, found by its name of up to 8 characters
+KERNEL_EXPORT(0x196, XexGetModuleSection) {
+    constexpr uint32_t kResourceInfo = 0x2FF;
+    constexpr uint32_t kResourceBytes = 16;  // name, address, size
+    constexpr uint32_t kNameBytes = 8;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::string name = ReadCString(a[1], kNameBytes);
+    bool image = a[0] && ModuleLibrary(a[0]) == Library::Unknown;
+    uint32_t info = image ? HeaderField(HeaderOf(a[0]), kResourceInfo) : 0;
+    uint32_t end = info ? info + R32(info) : 0;
+    for (uint32_t e = info + 4; info && e + kResourceBytes <= end; e += kResourceBytes) {
+        if (ReadCString(e, kNameBytes) != name) continue;
+        if (a[2]) W32(a[2], R32(e + kNameBytes));
+        if (a[3]) W32(a[3], R32(e + kNameBytes + 4));
+        return kSuccess;
+    }
+    LOGR("XexGetModuleSection %08X %s: no such section", a[0], name.c_str());
+    return kObjectNameNotFound;
+}
+
 // (name, flags, minimum version, handle out): a system library, always loaded, or a DLL of the title's own
 KERNEL_EXPORT(0x199, XexLoadImage) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);

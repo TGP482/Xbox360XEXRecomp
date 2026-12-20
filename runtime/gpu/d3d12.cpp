@@ -922,6 +922,7 @@ private:
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
     Target* cap_rt_ = nullptr;
+    Target* cap_ds_ = nullptr;  // the depth target of the frame's last draw
 
     ComPtr<IDXGIFactory4> factory_;
     ComPtr<ID3D12Device> dev_;
@@ -1724,6 +1725,7 @@ void D3D12Backend::DropTargets() {
     targets_.clear();
     span_clears_.clear();
     cap_rt_ = nullptr;
+    cap_ds_ = nullptr;
     Unbind();
 }
 
@@ -3453,6 +3455,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
         BindViews(s, vs->info, ps_info);
         BindTargets(s, ps_info, k, bound);
     }
+    if (cap_) cap_ds_ = bound.ds;
     FillKeyStates(s, bound.scale, k);
     // a point's quad faces either way
     if (a.prim == kPrimPointList) k.su_mode &= ~3u;
@@ -4359,6 +4362,7 @@ void D3D12Backend::StartCapture() {
     cap_ = _wfopen((cap_dir_ / "draws.txt").c_str(), L"w");
     cap_i_ = 0;
     cap_rt_ = nullptr;
+    cap_ds_ = nullptr;
     cap_shaders_.clear();
     if (cap_) LOGR("capture: frame %llu into %ls", static_cast<unsigned long long>(presents_), cap_dir_.c_str());
 }
@@ -4386,6 +4390,10 @@ bool D3D12Backend::CapStep(Target* rt) {
         char name[48];
         std::snprintf(name, sizeof(name), "%04u_%u_%ux%u", cap_i_, last->surface.base, last->width, last->height);
         CapSave(*last, name, last->range);
+        if (cap_ds_) {
+            std::snprintf(name, sizeof(name), "%04u_depth_%u", cap_i_, cap_ds_->surface.base);
+            CapSave(*cap_ds_, name, 1);
+        }
     }
     return last != nullptr;
 }
@@ -4443,11 +4451,12 @@ void D3D12Backend::CapState(const State& s) {
     uint32_t tl = s.Reg(kPaScWindowScissorTl);
     uint32_t br = s.Reg(kPaScWindowScissorBr);
     uint32_t wo = s.Reg(kPaScWindowOffset);
-    std::fprintf(cap_, "     scissor %u %u %u %u%s offset %d %d viewport %g %g %g %g vte %08X tiled %u\n",
+    std::fprintf(cap_, "     scissor %u %u %u %u%s offset %d %d viewport %g %g %g %g z %g %g vte %08X tiled %u\n",
                  Bits(tl, 0, 15), Bits(tl, 16, 15), Bits(br, 0, 15), Bits(br, 16, 15),
                  Bits(tl, 31, 1) ? " no offset" : "", SignedBits(wo, 0, 15), SignedBits(wo, 16, 15),
                  s.RegF(kPaClVportXScale), s.RegF(kPaClVportXScale + 1), s.RegF(kPaClVportXScale + 2),
-                 s.RegF(kPaClVportXScale + 3), s.Reg(kPaClVteCntl), s.tiled_height);
+                 s.RegF(kPaClVportXScale + 3), s.RegF(kPaClVportXScale + 4), s.RegF(kPaClVportXScale + 5),
+                 s.Reg(kPaClVteCntl), s.tiled_height);
     std::fprintf(cap_, "     colour control %08X alpha ref %g mode %08X clip %08X\n", s.Reg(kRbColorControl),
                  s.RegF(kRbAlphaRef), s.Reg(kPaSuScModeCntl), s.Reg(kPaClClipCntl));
 }

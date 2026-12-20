@@ -3546,8 +3546,8 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.barycentrics = barycentrics_;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
-    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep);
+    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;

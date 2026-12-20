@@ -306,8 +306,8 @@ void WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const s
 uint64_t SpanHash(const void* data, size_t n, uint64_t seed);
 uint64_t GuestHash(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels);
 DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t);
-// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]);
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch), and the components each reads as gamma
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32], uint8_t gamma[32]);
 // the layouts of the vertex shader's fetches as the draw's streams hold them
 void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out);
 // the window scissor in the target's pixels, within w x h

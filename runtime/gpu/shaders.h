@@ -79,6 +79,7 @@ struct ShaderOptions {
     uint8_t tex_flags[32] = {};  // per ShaderInfo::textures entry, an extension's (Extension::Sampled)
     bool flat[32] = {};  // per ShaderInfo::textures entry: a 3D or stacked fetch whose texture is 2D, sampled as 2D
     bool deep[32] = {};  // per ShaderInfo::textures entry: a 2D fetch whose texture is 3D, sampled as 3D
+    uint8_t gamma[32] = {};  // per ShaderInfo::textures entry: the fetched components its texture holds as gamma, a bit each
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves

@@ -2446,14 +2446,18 @@ void ReadFetch(const State& s, uint32_t index, uint32_t out[6]) {
     for (uint32_t k = 0; k < 6; k++) out[k] = Be32(s.fetch + (index * 6 + k) * 4);
 }
 
-// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]) {
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch), and the components each reads as gamma
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32], uint8_t gamma[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
-        uint8_t dim = info.textures[i].dimension;
-        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        // the sign is the stored component's, the shader sees it past the swizzle
+        for (uint32_t c = 0; c < 4; c++) {
+            if (t.swizzle[c] < 4 && t.sign[t.swizzle[c]] == xenos::Sign::Gamma) gamma[i] |= 1u << c;
+        }
+        uint8_t dim = info.textures[i].dimension;
+        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         flat[i] = FlatFetch(info.textures[i], t);
         deep[i] = DeepFetch(info.textures[i], t);
     }
@@ -3424,8 +3428,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.barycentrics = barycentrics_;
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
-    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep);
+    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
     if (ext_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);

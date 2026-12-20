@@ -1894,8 +1894,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     ShaderOptions ps_opt;
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
-    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep);
-    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep);
+    FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
+    if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
     FillFetchLayouts(a, s.vs->info, draw_layouts_);
     Variant* vs = EnsureVariant(s.vs, vs_opt, draw_layouts_);
     // no pixel shader: a depth only draw

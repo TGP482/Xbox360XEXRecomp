@@ -132,14 +132,18 @@ DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t) {
     return is_signed && fi.host_signed != DXGI_FORMAT_UNKNOWN ? fi.host_signed : fi.host;
 }
 
-// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch)
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]) {
+// which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch), and the components each reads as gamma
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32], uint8_t gamma[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
-        uint8_t dim = info.textures[i].dimension;
-        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        // the sign is the stored component's, the shader sees it past the swizzle
+        for (uint32_t c = 0; c < 4; c++) {
+            if (t.swizzle[c] < 4 && t.sign[t.swizzle[c]] == xenos::Sign::Gamma) gamma[i] |= 1u << c;
+        }
+        uint8_t dim = info.textures[i].dimension;
+        if (dim != uint8_t(xenos::Dimension::D3) && dim != uint8_t(xenos::Dimension::D2)) continue;
         flat[i] = FlatFetch(info.textures[i], t);
         deep[i] = DeepFetch(info.textures[i], t);
     }

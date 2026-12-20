@@ -338,6 +338,17 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, 
     return depth && !aligned ? (own * s + 0.5 + q) / size : (title * s + 0.5 + q) / size + back;
 }
 )";
+// a gamma texture's value made linear as the console does: four straight pieces over its 8 bits, to 10 bits
+const char* kLinear = R"(float4 Linear(float4 c, uint mask) {
+    float4 g = saturate(c) * 255;
+    float4 mid = 4 * g - 256;
+    float4 top = 8 * g - 1024;
+    float4 l = max(g, 2 * g - 64);
+    l = lerp(l, mid + floor(mid / 256), step(96, g));
+    l = lerp(l, top + floor(top / 128), step(192, g));
+    return lerp(c, saturate(l / 1023), float4(mask & 1, mask >> 1 & 1, mask >> 2 & 1, mask >> 3 & 1));
+}
+)";
 // an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
 // texel box over every host texel there, and blurs and glows built from it keep their width at any scale
 const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size) {
@@ -1051,6 +1062,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             Line("float4 ft = " + fetch + ";");
         }
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
+        if (op == kTextureFetch && t < 32 && opt_.gamma[t]) Line(F("ft = Linear(ft, %u);", opt_.gamma[t]));
         bool flagged = Pixel() && planar && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;
@@ -1273,6 +1285,11 @@ void CommitAlu() {
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
+    for (uint8_t g : opt_.gamma) {
+        if (!g) continue;
+        s += kLinear;
+        break;
+    }
     if (Barycentric()) s += kGradients;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};

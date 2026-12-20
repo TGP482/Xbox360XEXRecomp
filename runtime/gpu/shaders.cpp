@@ -248,6 +248,7 @@ struct Fetch {
     // vertex: 3 two dword constants per fetch slot
     uint32_t VertexConst() const { return Bits(w0, 20, 5) * 3 + Bits(w0, 25, 2); }
     uint32_t IndexComponent() const { return Bits(w0, 30, 2); }
+    bool IndexRounded() const { return Bits(w1, 15, 1); }  // to the nearest vertex, else cut down
     // vertex: the element as compiled, which D3D patches to the declaration's
     uint32_t VertexOffset() const { return Bits(w2, 8, 22) * 4; }
     uint32_t VertexStride() const { return Bits(w2, 0, 8) * 4; }
@@ -646,6 +647,7 @@ private:
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
     uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
+    bool full_rounded_ = false;     // and its index rounding
 };
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
@@ -931,10 +933,13 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     if (f.Src() == 1 && !f.SrcRel() && !corners_written_) info_.control_points = true;
     uint32_t k = uint32_t(info_.fetches.size());
     if (!f.VertexMini()) full_stride_ = f.VertexStride();
+    if (!f.VertexMini()) full_rounded_ = f.IndexRounded();
     info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index, f.VertexOffset(),
                              full_stride_, f.VertexFormat()});
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
+    // an index the shader worked out may hold a fraction
+    if (!own_index && !full_rounded_) index = "floor(" + index + ")";
     std::string layout = k < layouts_.size() ? F(", 0x%X, 0x%X", layouts_[k].format, layouts_[k].swizzle) : "";
     Line(F("float4 fv = VertexFetch(%u, %s%s);", k, index.c_str(), layout.c_str()));
     EmitWrite(Reg(f.Dst(), f.DstRel()), f.DstSwizzle(), "fv");

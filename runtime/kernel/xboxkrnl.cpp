@@ -295,6 +295,14 @@ KERNEL_EXPORT(0xEE, NtQueryVirtualMemory) {
 // (flags, size, protect, lowest, highest, alignment)
 KERNEL_EXPORT(0xBA, MmAllocatePhysicalMemoryEx) { return mem::AllocPhysical(a[1], a[2], a[3], a[4], a[5]); }
 
+// (size): pool memory from the system heap, 0 when it is full
+KERNEL_EXPORT(0x9, ExAllocatePool) { return mem::AllocSystem(a[0]); }
+
+KERNEL_EXPORT(0xF, ExFreePool) {
+    mem::FreeSystem(a[0]);
+    return 0;
+}
+
 // (type, address)
 KERNEL_EXPORT(0xBD, MmFreePhysicalMemory) {
     mem::FreePhysical(a[1]);

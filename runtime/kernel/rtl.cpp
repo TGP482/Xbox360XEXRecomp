@@ -570,4 +570,32 @@ KERNEL_EXPORT(0x1A5, __C_specific_handler) { ppc_trap(ctx, uint32_t(ctx.lr), "__
 // fills nothing: no exception dispatch reads it yet
 KERNEL_EXPORT(0x119, RtlCaptureContext) { return 0; }
 
+namespace {
+
+// SLIST_HEADER as one big endian 64 bit word: the first entry, then the depth and the sequence the title's inline pushes
+// raise; swapped and compared as a whole, as the title's own ldarx and stdcx do
+uint32_t ReplaceSListHead(uint32_t header, bool flush) {
+    auto* word = static_cast<uint64_t*>(HostPtr(header));
+    uint64_t seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint64_t v = __builtin_bswap64(seen);
+        uint32_t first = uint32_t(v >> 32);
+        if (!first) return 0;
+        uint64_t depth = v >> 16 & 0xFFFF;
+        uint64_t sequence = v & 0xFFFF;
+        uint64_t next = flush ? 0 : R32(first);
+        uint64_t left = flush || !depth ? 0 : depth - 1;
+        uint64_t want = __builtin_bswap64(next << 32 | left << 16 | sequence);
+        if (__atomic_compare_exchange_n(word, &seen, want, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return first;
+    }
+}
+
+}  // namespace
+
+// (header): the first entry, now off the list
+KERNEL_EXPORT(0x2C, InterlockedPopEntrySList) { return ReplaceSListHead(a[0], false); }
+
+// (header): the whole list, the header left empty
+KERNEL_EXPORT(0x2B, InterlockedFlushSList) { return ReplaceSListHead(a[0], true); }
+
 }  // namespace kernel

@@ -83,7 +83,7 @@ std::string Sha1(const std::vector<uint8_t>& data) {
 }
 
 bool FindGame(GameFiles& game) {
-    fs::path assets = FindFolder("assets");
+    fs::path assets = FindFolder(IMAGE_ASSETS);
     std::vector<fs::path> isos;
     std::error_code ec;
     if (!assets.empty())

@@ -143,6 +143,9 @@ void CodeGen::WriteSymbols(std::vector<uint32_t>& absent) const {
     const Config& cfg = SymbolConfig();
     std::string s = "#pragma once\n#include \"cpu/dispatch.h\"\n";
     s += Fmt("#define IMAGE_XEX \"%s\"\n", fs::path(cfg.xex_path).filename().string().c_str());
+    std::string assets = fs::path(cfg.xex_path).parent_path().filename().string();
+    if (assets.empty()) assets = "assets";
+    s += Fmt("#define IMAGE_ASSETS \"%s\"  // the folder the game goes in\n", assets.c_str());
     std::string updates;
     for (const Update& u : cfg.updates) updates += (updates.empty() ? "" : " ") + u.sha1;
     s += Fmt("#define IMAGE_UPDATES \"%s\"  // the title update packages it may be built with\n", updates.c_str());

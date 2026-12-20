@@ -529,7 +529,9 @@ struct ScanArgs {
 
 std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build) {
     std::string s = "# Recompiler input for " + args.xex.filename().string() + ", written by xex_symbols\n\n[xex]\n";
-    s += "path = \"assets/" + args.xex.filename().string() + "\"\n";
+    // the folder the xex was given in, so two games of one repository keep their own
+    std::string folder = args.xex.parent_path().filename().string();
+    s += "path = \"" + (folder.empty() ? "assets" : folder) + "/" + args.xex.filename().string() + "\"\n";
     s += "title = " + Hex(img.x.title_id) + "\nentry = " + Hex(img.x.entry) + "\n";
     if (build) s += "xdk = " + std::to_string(build) + "\n";
     s += "out = \"generated/" + args.name + "\"\n";

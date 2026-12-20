@@ -139,6 +139,18 @@ function(xex_gen_sources out gen partitions)
     set(${out} ${sources} PARENT_SCOPE)
 endfunction()
 
+# The folder a config's [xex] path keeps the game in: assets, or another when one repository holds two games.
+function(xex_assets_dir out config)
+    set(dir assets)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
+        file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} line REGEX "^path *=" LIMIT_COUNT 1)
+        if(line MATCHES "\"([^/\"]+)/")
+            set(dir ${CMAKE_MATCH_1})
+        endif()
+    endif()
+    set(${out} ${CMAKE_CURRENT_SOURCE_DIR}/${dir} PARENT_SCOPE)
+endfunction()
+
 # The title's own DLLs, [xex] modules in config/<config>: assets/<path> to modules/<name>.dll beside the executable,
 # in module_partitions files. One the assets lack is left out, so a build can carry some levels alone.
 function(add_xex_modules target config game_dir)
@@ -152,11 +164,12 @@ function(add_xex_modules target config game_dir)
     if(text MATCHES "\nmodule_partitions *= *([0-9]+)")
         set(partitions ${CMAKE_MATCH_1})
     endif()
+    xex_assets_dir(assets ${config})
     foreach(path ${paths})
         string(REPLACE "\"" "" path ${path})
-        set(dll ${CMAKE_CURRENT_SOURCE_DIR}/assets/${path})
+        set(dll ${assets}/${path})
         if(NOT EXISTS ${dll})
-            message(WARNING "assets/${path} is missing, its code is not built")
+            message(WARNING "${dll} is missing, its code is not built")
             continue()
         endif()
         get_filename_component(name ${path} NAME_WE)
@@ -189,7 +202,8 @@ endfunction()
 # patched by it; the executable is the same either way.
 function(add_xex_image target xex config partitions game_dir)
     set(GEN ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir})
-    file(GLOB update_file CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/TU_*)
+    xex_assets_dir(assets ${config})
+    file(GLOB update_file CONFIGURE_DEPENDS ${assets}/TU_*)
     list(SORT update_file)
     list(SUBLIST update_file 0 1 update_file)
     set(update_arg)
@@ -213,7 +227,7 @@ function(add_xex_image target xex config partitions game_dir)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/stubs.txt ${XEX_COMPILER_DIR}/config/${config_name}.stubs
         COMMAND ${XEX_LLVM_BIN}/lld-link.exe /lib /machine:x64 /def:${GEN}/imports.def /out:${GEN}/code.lib
         COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/codegen.stamp
-        DEPENDS xex_recomp ${configs} ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${update_file} ${XEX_OVERRIDES}
+        DEPENDS xex_recomp ${configs} ${assets}/${xex} ${update_file} ${XEX_OVERRIDES}
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         COMMENT "Recompiling ${xex}"
         VERBATIM)

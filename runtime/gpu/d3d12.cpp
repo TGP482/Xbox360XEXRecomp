@@ -194,6 +194,18 @@ D3D12_COMPARISON_FUNC ReversedCompare(uint32_t f) {
     return Compare(kSwap[f & 7]);
 }
 
+// D3D's blend factor is per channel: colour blended by constant alpha needs alpha in red, green and blue too
+bool ColourByConstantAlpha(const uint32_t blend[4]) {
+    bool alpha = false;
+    for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t f : {Bits(blend[i], 0, 5), Bits(blend[i], 8, 5)}) {
+            if (f == 12 || f == 13) return false;
+            alpha |= f == 14 || f == 15;
+        }
+    }
+    return alpha;
+}
+
 D3D12_BLEND BlendFactor(uint32_t f, bool alpha) {
     switch (f) {
         case 0: return D3D12_BLEND_ZERO;
@@ -3556,6 +3568,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(L().binds.scissor, sc)) L().cl->RSSetScissorRects(1, &sc);
     float blend[4];
     for (uint32_t i = 0; i < 4; i++) blend[i] = s.RegF(kRbBlendRed + i);
+    if (ColourByConstantAlpha(k.blend)) blend[0] = blend[1] = blend[2] = blend[3];
     if (Latch(L().binds.blend, blend)) L().cl->OMSetBlendFactor(blend);
     uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
     if (Latch(L().binds.stencil_ref, stencil_ref)) L().cl->OMSetStencilRef(stencil_ref);

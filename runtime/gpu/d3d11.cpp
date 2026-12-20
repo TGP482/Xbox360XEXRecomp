@@ -93,6 +93,18 @@ D3D11_COMPARISON_FUNC ReversedCompare(uint32_t f) {
     return Compare(kSwap[f & 7]);
 }
 
+// D3D's blend factor is per channel: colour blended by constant alpha needs alpha in red, green and blue too
+bool ColourByConstantAlpha(const uint32_t blend[4]) {
+    bool alpha = false;
+    for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t f : {Bits(blend[i], 0, 5), Bits(blend[i], 8, 5)}) {
+            if (f == 12 || f == 13) return false;
+            alpha |= f == 14 || f == 15;
+        }
+    }
+    return alpha;
+}
+
 D3D11_BLEND BlendFactor(uint32_t f, bool alpha) {
     switch (f) {
         case 0: return D3D11_BLEND_ZERO;
@@ -1944,6 +1956,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
 
     float factor[4];
     for (uint32_t i = 0; i < 4; i++) factor[i] = s.RegF(kRbBlendRed + i);
+    if (ColourByConstantAlpha(k.blend)) factor[0] = factor[1] = factor[2] = factor[3];
     ID3D11BlendState* blend = BlendState(k);
     bool factor_changed = Latch(binds_.blend_factor, factor);
     if (Latch(binds_.blend, blend) || factor_changed) ctx_->OMSetBlendState(blend, factor, 0xFFFFFFFF);

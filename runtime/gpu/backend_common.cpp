@@ -281,7 +281,11 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         bool on = Bits(clip, i, 1) && !Bits(clip, 16, 1);
         if (on) std::memcpy(c.clip[i], s.clip_planes[i], sizeof(c.clip[i]));
     }
-    for (uint32_t i = 0; i < 4; i++) c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
+    for (uint32_t i = 0; i < 4; i++) {
+        c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
+        bool float10 = EdramColorFormat(Bits(ColorInfo(s, i), 16, 4)) == kColor2_10_10_10Float;
+        if (float10) c.float10 |= 1u << i;
+    }
 }
 
 // PA_SU_POINT_SIZE (height low, width high) and PA_SU_POINT_MINMAX hold radii in 12.4

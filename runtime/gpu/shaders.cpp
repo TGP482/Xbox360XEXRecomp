@@ -372,6 +372,7 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     float g_resolve_centred;
     float4 g_color_exp;
     uint g_snap_centres;
+    uint g_float10;
 };
 
 static float4 r[64];
@@ -1462,7 +1463,11 @@ POut main(PIn i) {
     }
     s += "    POut o;\n";
     for (uint32_t i = 0; i < kColorTargets; i++) {
-        if (info_.exports >> i & 1) s += F("    o.c%u = oC[%u] * exp2(g_color_exp[%u]);\n", i, i, i);
+        if (!(info_.exports >> i & 1)) continue;
+        s += F("    o.c%u = oC[%u] * exp2(g_color_exp[%u]);\n", i, i, i);
+        // 7e3 floats end at 31.875 and their alpha is 2 bits of 0 to 1
+        s += F("    if (g_float10 >> %u & 1) o.c%u = float4(clamp(o.c%u.rgb, 0, 31.875), saturate(o.c%u.a));\n", i, i,
+               i, i);
     }
     if (info_.writes_depth) s += opt_.title_depth ? "    o.depth = oDepth;\n" : "    o.depth = 1 - oDepth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    o.c0 = 0;\n";

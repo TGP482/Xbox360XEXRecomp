@@ -2833,7 +2833,11 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         bool on = Bits(clip, i, 1) && !Bits(clip, 16, 1);
         if (on) std::memcpy(c.clip[i], s.clip_planes[i], sizeof(c.clip[i]));
     }
-    for (uint32_t i = 0; i < 4; i++) c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
+    for (uint32_t i = 0; i < 4; i++) {
+        c.color_exp[i] = float(SignedBits(ColorInfo(s, i), 20, 6));
+        bool float10 = EdramColorFormat(Bits(ColorInfo(s, i), 16, 4)) == kColor2_10_10_10Float;
+        if (float10) c.float10 |= 1u << i;
+    }
 }
 
 // the window scissor in the target's pixels, within w x h

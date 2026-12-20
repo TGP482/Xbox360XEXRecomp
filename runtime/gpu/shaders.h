@@ -177,7 +177,8 @@ struct DrawConstants {
     float resolve_centred;  // 1 when a resolve's title texel sits centred in its host texels, so reads stay put
     float color_exp[4];  // each colour target's RB_COLOR_INFO exponent bias, its output times 2 to it
     uint32_t snap_centres;  // a w = 1 vertex on a title pixel's centre moves to the edge the console fills from
-    uint32_t unused[3];
+    uint32_t float10;  // colour targets drawn as 2_10_10_10_FLOAT, a bit each: their outputs keep within its range
+    uint32_t unused[2];
 };
 
 // b3, per fetch instruction

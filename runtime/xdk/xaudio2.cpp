@@ -21,6 +21,7 @@
 #include "cpu/dispatch.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
+#include "xdk/layout.h"
 
 // a title with no XAudio2 named leaves the engine out
 #ifdef SUB_XAudio2Create
@@ -97,11 +98,10 @@ constexpr uint16_t kExtensibleBytes = 22;
 constexpr uint8_t kSubFormatFloat[16] = {0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10,
                                          0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
 
-// XAUDIO2_VOICE_DETAILS: creation flags, active flags, channels, rate
+// XAUDIO2_VOICE_DETAILS: creation flags, then channels and rate where the XDK build keeps them; later builds put
+// active flags in between
 constexpr uint32_t kDetailsFlags = 0x0;
 constexpr uint32_t kDetailsActiveFlags = 0x4;
-constexpr uint32_t kDetailsChannels = 0x8;
-constexpr uint32_t kDetailsRate = 0xC;
 
 // XAUDIO2_EFFECT_CHAIN {count, descriptors}, a descriptor {effect, initial state, output channels}
 constexpr uint32_t kChainCount = 0x0;
@@ -671,9 +671,9 @@ uint64_t GetVoiceDetails(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
         W32(out + kDetailsFlags, v.flags);
-        W32(out + kDetailsActiveFlags, 0);
-        W32(out + kDetailsChannels, v.channels);
-        W32(out + kDetailsRate, v.rate);
+        if (XDK_XAudio2_VoiceDetailsChannels > kDetailsActiveFlags) W32(out + kDetailsActiveFlags, 0);
+        W32(out + XDK_XAudio2_VoiceDetailsChannels, v.channels);
+        W32(out + XDK_XAudio2_VoiceDetailsRate, v.rate);
         return kOk;
     });
 }
@@ -1741,6 +1741,7 @@ void StartMixer() {
 
 // (engine out, flags, processor): made initialised and started, as the library's Initialize leaves it
 HLE_FUNC(XAudio2Create) {
+    XDK_REQUIRE("xaudio2", XDK_KEY(XAudio2_VoiceDetailsChannels), XDK_KEY(XAudio2_VoiceDetailsRate));
     uint32_t out = a[0];
     uint32_t flags = a[1];
     if (!out || (flags & ~kDebugEngine)) return kInvalidCall;

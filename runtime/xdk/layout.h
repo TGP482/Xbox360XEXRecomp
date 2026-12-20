@@ -381,3 +381,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_Device_CommandBuffer
 #define XDK_Device_CommandBuffer 0xFFFFFFFFu
 #endif
+#ifndef XDK_XAudio2_VoiceDetailsChannels
+#define XDK_XAudio2_VoiceDetailsChannels 0xFFFFFFFFu
+#endif
+#ifndef XDK_XAudio2_VoiceDetailsRate
+#define XDK_XAudio2_VoiceDetailsRate 0xFFFFFFFFu
+#endif

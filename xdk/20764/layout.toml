@@ -96,3 +96,6 @@ VertexInfo_Skip = 0x18
 VertexInfo_ElementCount = 0x1C
 VertexInfo_OutputCount = 0x20
 VertexInfo_Elements = 0x24
+# XAUDIO2_VOICE_DETAILS after its creation flags: active flags come first in this build, then channels and rate
+XAudio2_VoiceDetailsChannels = 0x8
+XAudio2_VoiceDetailsRate = 0xC

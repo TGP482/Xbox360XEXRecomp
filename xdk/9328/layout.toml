@@ -88,3 +88,7 @@ VertexInfo_Skip = 0x18
 VertexInfo_ElementCount = 0x1C
 VertexInfo_OutputCount = 0x20
 VertexInfo_Elements = 0x24
+# XAUDIO2_VOICE_DETAILS after its creation flags: channels, then the rate (DARE 831950F0 reads it at +8 and hands
+# it to CreateSubmixVoice), no active flags yet
+XAudio2_VoiceDetailsChannels = 0x4
+XAudio2_VoiceDetailsRate = 0x8

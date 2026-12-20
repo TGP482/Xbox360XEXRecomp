@@ -497,6 +497,14 @@ XAM_EXPORT(0x1, NetDll_WSAStartup) {
 XAM_EXPORT(0x2, NetDll_WSACleanup) { return 0; }
 XAM_EXPORT(0x1B, NetDll_WSAGetLastError) { return t_error; }
 
+// (error)
+XAM_EXPORT(0x1C, NetDll_WSASetLastError) {
+    t_error = a[0];
+    return 0;
+}
+
+constexpr uint32_t kWsaInvalidHandle = 6;
+
 // WSA events are kernel events, manual reset as on Windows
 XAM_EXPORT(0x1D, NetDll_WSACreateEvent) {
     auto o = std::make_shared<Object>(ObjType::Event);
@@ -504,11 +512,28 @@ XAM_EXPORT(0x1D, NetDll_WSACreateEvent) {
     return NewHandle(o);
 }
 
+// (event): 1, or 0 when the handle is not one
+XAM_EXPORT(0x1E, NetDll_WSACloseEvent) {
+    if (kernel::CloseHandle(a[0])) return 1;
+    t_error = kWsaInvalidHandle;
+    return 0;
+}
+
+// (event): 1, or 0 when the handle is not one
+XAM_EXPORT(0x20, NetDll_WSAResetEvent) {
+    ObjectRef o = FromHandle(a[0]);
+    if (!o) {
+        t_error = kWsaInvalidHandle;
+        return 0;
+    }
+    kernel::ResetEvent(*o);
+    return 1;
+}
+
 // (count, events, wait all, timeout in ms, alertable): the event's index, or WSA_WAIT_TIMEOUT, as the kernel's wait
 XAM_EXPORT(0x21, NetDll_WSAWaitForMultipleEvents) {
     constexpr uint32_t kInfinite = 0xFFFFFFFF;
     constexpr int64_t kTicksPerMs = 10000;  // relative kernel timeouts count 100 ns ticks, negative
-    constexpr uint32_t kWsaInvalidHandle = 6;
     constexpr uint32_t kWsaWaitFailed = 0xFFFFFFFF;
     std::vector<ObjectRef> events;
     for (uint32_t i = 0; i < a[0]; i++) {

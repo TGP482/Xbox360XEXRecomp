@@ -100,7 +100,7 @@ std::wstring g_failure;  // the step that failed, written by the build thread be
 HWND g_window = nullptr;
 bool g_start = false;  // the player picked Start once the game was ready
 bool g_delete_compiler = false;  // ticked on the ready page
-bool g_others_unbuilt = false;   // another executable's DLL still needs the compiler folder, so it cannot be deleted
+bool g_others_unbuilt = false;   // another executable's DLL still needs the compiler folder, so deleting it warns
 Palette g_colours;
 // how lit each ready page control is, 0 to 1, fading with the cursor over it
 struct Glow {
@@ -533,6 +533,9 @@ std::wstring Blocker(const std::vector<Target>& targets) {
     return {};
 }
 
+// the ticked box would take the compiler from an executable not built yet
+bool DeleteWarns() { return g_delete_compiler && g_others_unbuilt; }
+
 std::wstring StageText() {
     switch (g_progress.stage.load()) {
         case Stage::Translating:
@@ -544,6 +547,7 @@ std::wstring StageText() {
         case Stage::Linking:
             return L"Linking the game's code";
         default:
+            if (DeleteWarns()) return L"To compile it later you must extract the release again.";
             return L"Start the game now?";
     }
 }
@@ -619,7 +623,6 @@ void PaintButton(HDC dc, const RECT& box, const std::wstring& text, float glow) 
 void PaintChoices(HDC dc, const Layout& l, int unit) {
     PaintButton(dc, l.start, Label(L"Start", L"A"), g_glow.start);
     PaintButton(dc, l.exit, Label(L"Exit", L"B"), g_glow.exit);
-    if (g_others_unbuilt) return;
     int middle = (l.delete_toggle.top + l.delete_toggle.bottom) / 2;
     RECT box{l.delete_toggle.left, middle - unit / 2, l.delete_toggle.left + unit, middle + unit / 2};
     FillBox(dc, box, Blend(g_colours.bar_empty, g_colours.bar_full, g_glow.toggle));
@@ -637,6 +640,7 @@ void Paint(HDC dc, const RECT& client, int unit) {
     FillBox(dc, client, g_colours.background);
     SetBkMode(dc, TRANSPARENT);
     const wchar_t* heading = ready ? L"The game is ready." : L"Preparing the game for this PC. This only happens once.";
+    if (ready && DeleteWarns()) heading = L"Warning: the other executable is not compiled yet.";
     DrawLine(dc, l.heading, heading, g_colours.text, DT_LEFT);
     DrawLine(dc, l.stage, StageText(), g_colours.dim, DT_LEFT);
     FillBox(dc, l.bar, g_colours.bar_empty);
@@ -691,7 +695,7 @@ void DeleteCompiler() {
     else LOGR("Game code: compiler folder deleted");
 }
 
-void ToggleDelete() { g_delete_compiler = !g_delete_compiler && !g_others_unbuilt; }
+void ToggleDelete() { g_delete_compiler = !g_delete_compiler; }
 
 void DestroyWithFont(HWND hwnd) {
     DeleteObject(reinterpret_cast<HFONT>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)));

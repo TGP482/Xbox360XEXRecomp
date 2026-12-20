@@ -1743,10 +1743,31 @@ uint32_t EdramColorFormat(uint32_t f) {
     return f;
 }
 
+// RB_COLOR_INFO formats
+constexpr uint32_t kColor2_10_10_10 = 2;
+constexpr uint32_t kColor2_10_10_10Float = 3;
+
+// a float target's bytes copied out through their integer form: the texture keeps the float texels
+bool RawResolve(const State& s, const ResolveArgs& r, const Target& src) {
+    if (src.depth || src.surface.format != kColor2_10_10_10Float) return false;
+    return EdramColorFormat(Bits(ColorInfo(s, r.source), 16, 4)) == kColor2_10_10_10;
+}
+
 Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     uint32_t info = ColorInfo(s, i);
     Surface sf{Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
-    return EnsureTarget(sf, false, TargetWidth(s), height);
+    uint32_t width = TargetWidth(s);
+    // the integer form of a float target the title made is that target: a title saves a float target by copying
+    // its bytes out through the integer form and drawing them back
+    if (sf.format == kColor2_10_10_10) {
+        Surface held = sf;
+        held.format = kColor2_10_10_10Float;
+        uint64_t key = 0;
+        bool keyed = !ext_ || ext_->TargetKey(held, false, key);
+        auto made = targets_.find(TargetMapKey(held, false, width, key));
+        if (keyed && made != targets_.end() && made->second.res) sf = held;
+    }
+    return EnsureTarget(sf, false, width, height);
 }
 
 Target* D3D12Backend::DepthTarget(const State& s, uint32_t height) {
@@ -2778,13 +2799,21 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
     // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
-    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale. A title that
+    // draws half a pixel up and left itself moves half a title pixel, and its resolves are read where they are
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
+    bool centred = app::kGame.half_pixel_offset;
     if (whole_centres) {
-        xo += 0.5f / b.scale;
-        yo += 0.5f / b.scale;
+        float half = centred ? 0.5f : 0.5f / b.scale;
+        xo += half;
+        yo += half;
     }
     c = {};
+    c.resolve_centred = whole_centres && centred ? 1.0f : 0.0f;
+    // a pass over the screen compares no depth: bit 1 tests, bits 4 to 6 hold the function, 7 always
+    uint32_t depth_control = s.Reg(kRbDepthControl);
+    bool compares_depth = Bits(depth_control, 1, 1) && Bits(depth_control, 4, 3) != 7;
+    c.snap_centres = whole_centres && centred && !compares_depth;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;
@@ -3598,6 +3627,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         DXGI_FORMAT host = fi.host;
         float ints[4] = {};
         IntegerResolve(r, host, ints);
+        if (RawResolve(s, r, *src)) host = src->fmt;
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, r.dst_faces, r.dst_levels);
         dst.copied = -1;
         if (dst.res) CopyResolve(*src, dst, r);

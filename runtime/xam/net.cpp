@@ -963,6 +963,13 @@ XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {
     return kXnAddrEthernet;
 }
 
+// (caller, address out): the title's own address
+XAM_EXPORT(0x4A, NetDll_XNetGetDebugXnAddr) {
+    Init();
+    OwnXnAddr(static_cast<uint8_t*>(HostPtr(a[1])));
+    return kXnAddrEthernet;
+}
+
 XAM_EXPORT(0x4B, NetDll_XNetGetEthernetLinkStatus) { return kLinkUp; }
 
 // (caller, reset): flags for system link broadcasts from other versions of the title, none seen

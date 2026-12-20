@@ -331,6 +331,31 @@ XAM_EXPORT(0x2D5, XamShowGamerCardUIForXUID) {
     return kErrorSuccess;
 }
 
+XAM_EXPORT(0x2C0, XamShowMessagesUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2C5, XamShowAchievementsUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2C8, XamShowPlayersUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2CD, XamShowGameInviteUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2CE, XamShowFriendRequestUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
 // (user, flags, default text, title, description, result, result length, overlapped): the default text
 XAM_EXPORT(0x2C1, XamShowKeyboardUI) {
     ShowUi();

@@ -1377,6 +1377,11 @@ void FlushVertices(uint32_t dev) {
     }
 }
 
+// before a call that names no device
+void FlushAllVertices() {
+    while (!g_pending.empty()) FlushVertices(g_pending.begin()->first);
+}
+
 // false while the title may still be writing the device's BeginVertices draw
 bool VerticesEnded(uint32_t dev) {
     auto it = g_pending.find(dev);
@@ -2526,6 +2531,8 @@ PPC_FUNC(GUEST(D3DQuery_Issue)) {
         return;
     }
     std::lock_guard lock(g_lock);
+    // a BeginVertices draw counts in the query it was made in: a title may end its vertices inline
+    FlushAllVertices();
     gpu::Backend* backend = Backend();
     if (flags & 2) {
         uint32_t slot = g_queries.try_emplace(query, uint32_t(g_queries.size())).first->second;

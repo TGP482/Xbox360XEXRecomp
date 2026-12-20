@@ -1827,8 +1827,16 @@ HLE_FUNC(D3DDevice_Resolve) {
     return 0;
 }
 
-#ifdef SUB_D3DTexture_LockRect
-#ifdef SUB_D3DTexture_UnlockRect
+// texture locks by either name: LockRect (texture, level) or its body LockRectFace, UnlockRect or its body UnlockLevels
+#if defined(SUB_D3DTexture_LockRect) || defined(SUB_D3DTexture_LockRectFace)
+#define HLE_TEXTURE_LOCKS 1
+#endif
+#if defined(SUB_D3DTexture_UnlockRect) || defined(SUB_D3DTexture_UnlockLevels)
+#define HLE_TEXTURE_UNLOCKS 1
+#endif
+
+#ifdef HLE_TEXTURE_LOCKS
+#ifdef HLE_TEXTURE_UNLOCKS
 // level 0 of each locked texture as its lock found it
 std::unordered_map<uint32_t, uint64_t> g_locked;
 
@@ -1842,32 +1850,57 @@ uint64_t LevelHash(uint32_t texture) {
 }
 #endif
 
-// (texture, level, locked rect, rect, flags): the CPU reads level 0 from now on, so its resolves reach guest memory
-HLE_AFTER(D3DTexture_LockRect) {
-    if (!a[0] || a[1]) return;
+// the CPU reads level 0 from now on, so its resolves reach guest memory
+void LockLevel0(uint32_t texture) {
     gpu::CopyArgs c;
-    TextureFetchOf(a[0], c.src);
+    TextureFetchOf(texture, c.src);
     std::lock_guard lock(g_lock);
     Backend()->Copy(c);
-#ifdef SUB_D3DTexture_UnlockRect
-    g_locked[a[0]] = LevelHash(a[0]);
+#ifdef HLE_TEXTURE_UNLOCKS
+    g_locked[texture] = LevelHash(texture);
 #endif
 }
 #endif
 
-#if defined(SUB_D3DTexture_LockRect) && defined(SUB_D3DTexture_UnlockRect)
-// (texture, level): level 0 changed since the lock, the CPU wrote it, so its resolve gives way to guest memory
-HLE_AFTER(D3DTexture_UnlockRect) {
+#ifdef SUB_D3DTexture_LockRect
+// (texture, level, locked rect, rect, flags)
+HLE_AFTER(D3DTexture_LockRect) {
+    if (a[0] && !a[1]) LockLevel0(a[0]);
+}
+#endif
+
+#ifdef SUB_D3DTexture_LockRectFace
+// (texture, face, level, locked rect, rect, flags): LockRect's body, which LTCG titles call themselves
+HLE_AFTER(D3DTexture_LockRectFace) {
+    if (a[0] && !a[1] && !a[2]) LockLevel0(a[0]);
+}
+#endif
+
+#if defined(HLE_TEXTURE_LOCKS) && defined(HLE_TEXTURE_UNLOCKS)
+// level 0 changed since the lock, the CPU wrote it, so its resolve gives way to guest memory
+void UnlockLevel0(uint32_t texture) {
     std::lock_guard lock(g_lock);
-    auto it = g_locked.find(a[0]);
-    if (a[1] || it == g_locked.end()) return;
-    bool wrote = LevelHash(a[0]) != it->second;
+    auto it = g_locked.find(texture);
+    if (it == g_locked.end()) return;
+    bool wrote = LevelHash(texture) != it->second;
     g_locked.erase(it);
     if (!wrote) return;
     gpu::CopyArgs c;
-    TextureFetchOf(a[0], c.dst);
+    TextureFetchOf(texture, c.dst);
     Backend()->Copy(c);
 }
+
+#ifdef SUB_D3DTexture_UnlockRect
+// (texture, level)
+HLE_AFTER(D3DTexture_UnlockRect) {
+    if (!a[1]) UnlockLevel0(a[0]);
+}
+#endif
+
+#ifdef SUB_D3DTexture_UnlockLevels
+// (texture, base, mips): UnlockRect's body for every level, level 0's hash tells whether the CPU wrote it
+HLE_AFTER(D3DTexture_UnlockLevels) { UnlockLevel0(a[0]); }
+#endif
 #endif
 
 #ifdef SUB_D3DXLoadSurfaceFromSurface

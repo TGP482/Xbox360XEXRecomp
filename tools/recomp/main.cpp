@@ -266,13 +266,31 @@ static bool CheckOverrides(const Analysis& an) {
 
 // the game's host overrides by address, PPC_FUNC(sub_X) anywhere in its sources, and the list the build left
 // beside the config for the executable's own recompile, which has no sources
-static void FindOverrides(const fs::path& src, const fs::path& list, Config& cfg) {
+// src/<dir> holds the hooks of the image whose [xex] out is generated/<dir>, so another image's folder is skipped
+static std::set<std::string> OtherImageDirs(const fs::path& cfg_path, const Config& cfg) {
+    std::set<std::string> dirs;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(cfg_path.parent_path(), ec)) {
+        if (e.path().extension() != ".toml") continue;
+        try {
+            toml::table t = toml::parse_file(e.path().string());
+            std::optional<std::string> out = t["xex"]["out"].value<std::string>();
+            if (out && !t["xex"]["release_of"] && *out != cfg.out_dir) dirs.insert(fs::path(*out).filename().string());
+        } catch (const toml::parse_error&) {
+        }
+    }
+    return dirs;
+}
+
+static void FindOverrides(const fs::path& src, const fs::path& cfg_path, Config& cfg) {
     static const std::string kOverride = "PPC_FUNC(sub_";
-    std::ifstream saved(list);
+    std::ifstream saved(cfg_path.parent_path() / (cfg_path.stem().string() + ".overrides"));
     for (uint32_t va; saved >> std::hex >> va;) cfg.overridden.insert(va);
     if (!fs::is_directory(src)) return;
+    std::set<std::string> others = OtherImageDirs(cfg_path, cfg);
     for (auto& e : fs::recursive_directory_iterator(src)) {
         if (!e.is_regular_file()) continue;
+        if (others.count(e.path().lexically_relative(src).begin()->string())) continue;
         std::ifstream f(e.path(), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), {});
         for (size_t at = text.find(kOverride); at != std::string::npos; at = text.find(kOverride, at + 1)) {
@@ -430,7 +448,7 @@ static bool BuildRelease(Config& cfg, const fs::path& cfg_path, const fs::path& 
     for (auto& [name, va] : base.symbols)
         if (va) base.overridden.insert(va);
     fs::path beside = base_path.parent_path() / base_path.stem();
-    FindOverrides(src, beside.string() + ".overrides", base);
+    FindOverrides(src, base_path, base);
     Canonical canon{&base, {}, "", {}};
     std::ifstream stubs(beside.string() + ".stubs");
     for (uint32_t va; stubs >> std::hex >> va;) canon.stubs.push_back(va);
@@ -529,7 +547,7 @@ int main(int argc, char** argv) {
     if (!cfg.release_of.empty()) return BuildRelease(cfg, cfg_path, xdk_dir, root / "src", img, out_dir) ? 0 : 1;
     for (auto& [name, va] : cfg.symbols)
         if (va) cfg.overridden.insert(va);
-    FindOverrides(root / "src", cfg_path.parent_path() / (cfg_path.stem().string() + ".overrides"), cfg);
+    FindOverrides(root / "src", cfg_path, cfg);
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return 1;

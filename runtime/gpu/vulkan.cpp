@@ -2370,7 +2370,14 @@ void VulkanBackend::DropTargets() {
 Target* VulkanBackend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     uint32_t info = ColorInfo(s, i);
     Edram sf{Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
-    return EnsureTarget(sf, false, TargetWidth(s), height);
+    uint32_t width = TargetWidth(s);
+    // the integer form of a float target the title made is that target: a title saves a float target by copying
+    // its bytes out through the integer form and drawing them back
+    if (sf.format == kColor2_10_10_10) {
+        auto made = targets_.find(TargetMapKey(sf.base, kColor2_10_10_10Float, sf.samples, false, width, 0));
+        if (made != targets_.end() && made->second.img.image) sf.format = kColor2_10_10_10Float;
+    }
+    return EnsureTarget(sf, false, width, height);
 }
 
 Target* VulkanBackend::DepthTarget(const State& s, uint32_t height) {
@@ -3704,6 +3711,7 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     DXGI_FORMAT host = fi.host;
     float ints[4] = {};
     IntegerResolve(r, host, ints);
+    if (src && RawResolve(s, r, src->depth, src->surface.format)) host = ColorFormat(src->surface.format);
     bool kept = fi.block == 1 && fi.convert != xenos::Convert::Unsupported && Vk(host) != VK_FORMAT_UNDEFINED;
     if (src && kept && r.dst_level < r.dst_levels) {
         uint32_t w = std::max(r.dst_pitch, 1u);

@@ -325,9 +325,9 @@ float4 Gradients(float2 v) {
 // then the host texel in it this pixel sits at, so point filtered passes stay exact at any scale. A 1:1 copy samples
 // exactly on title texel edges; 1/1024 texel takes in the host's interpolation error there. A depth map read across
 // the screen (a shadow map) takes the host texel the console's sample lands in, the first of its title texel, as the
-// title compares against it with no bias
-const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, bool depth) {
-    float2 at = floor(g_pixel);
+// title compares against it with no bias. A title texel starts q host texels before its centre
+const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, float q, bool depth) {
+    float2 at = floor(g_pixel) - q;
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 dx = ddx_fine(uv);
     float2 dy = ddy_fine(uv);
@@ -335,7 +335,7 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, 
     float2 title = floor((uv - back) * size / s + 1.0 / 1024);
     bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
     float2 own = floor(uv * size / s + 1.0 / 1024);
-    return depth && !aligned ? (own * s + 0.5) / size : (title * s + 0.5) / size + back;
+    return depth && !aligned ? (own * s + 0.5 + q) / size : (title * s + 0.5 + q) / size + back;
 }
 )";
 // an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
@@ -369,7 +369,9 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     float2 g_point_limit;
     float2 g_point_ndc;
     uint g_depth_ps;
+    float g_resolve_centred;
     float4 g_color_exp;
+    uint g_snap_centres;
 };
 
 static float4 r[64];
@@ -995,12 +997,13 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (Pixel() && planar && t < 32) {
             resolve_fetches_ = true;
             Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
+            Line("float q = h * g_resolve_centred;");
             if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
             if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
             // weights are fractions of the title's texels, read where the fetch points, not where it samples
             if (op != kGetWeights) {
-                std::string point = F("PointTexel(uv, size, 2 * h + 1, g_depth_ps >> %u & 1)", t);
-                Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - h / size;", t, point.c_str()));
+                std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
+                Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - (h - q) / size;", t, point.c_str()));
             }
         } else {
             if (f.Unnormalized() && !cube) Line("uv /= size;");
@@ -1362,6 +1365,12 @@ VOut main(uint id : SV_VertexID) {
 )";
     if (motion) s += "    float4 title = pos;\n";
     s += R"(    pos.xyz = pos.xyz * g_ndc_scale.xyz + g_ndc_offset.xyz * pos.w;
+    // the console fills whole pixels from an edge through their centres: a screen vertex there moves half a title
+    // pixel up and left, onto their edge
+    if (g_snap_centres && pos.w == 1) {
+        float2 at = (pos.xy * float2(1, -1) + 1) / g_point_ndc;
+        pos.xy -= step(abs(frac(at) - 0.5), 1.0 / 256) * float2(0.5, -0.5) * g_point_ndc;
+    }
     v.sprite = 0;
     if (g_points) {
         float2 size = )" + std::string(info_.writes_point_size ? "clamp(o_pts.x, g_point_limit.x, g_point_limit.y)"

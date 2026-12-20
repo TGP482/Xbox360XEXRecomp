@@ -983,7 +983,14 @@ void D3D11Backend::DropTargets() {
 Target* D3D11Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     uint32_t info = ColorInfo(s, i);
     Edram sf{Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
-    return EnsureTarget(sf, false, TargetWidth(s), height);
+    uint32_t width = TargetWidth(s);
+    // the integer form of a float target the title made is that target: a title saves a float target by copying
+    // its bytes out through the integer form and drawing them back
+    if (sf.format == kColor2_10_10_10) {
+        auto made = targets_.find(TargetMapKey(sf.base, kColor2_10_10_10Float, sf.samples, false, width, 0));
+        if (made != targets_.end() && made->second.tex) sf.format = kColor2_10_10_10Float;
+    }
+    return EnsureTarget(sf, false, width, height);
 }
 
 Target* D3D11Backend::DepthTarget(const State& s, uint32_t height) {
@@ -2042,6 +2049,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         DXGI_FORMAT host = fi.host;
         float ints[4] = {};
         IntegerResolve(r, host, ints);
+        if (RawResolve(s, r, src->depth, src->surface.format)) host = ColorFormat(src->surface.format);
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), host, w, h, src->scale, r.dst_faces, r.dst_levels);
         dst.copied = -1;
         if (dst.tex) CopyResolve(*src, dst, r);

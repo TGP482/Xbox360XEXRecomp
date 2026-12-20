@@ -247,13 +247,21 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
     // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
-    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale. A title that
+    // draws half a pixel up and left itself moves half a title pixel, and its resolves are read where they are
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
+    bool centred = app::kGame.half_pixel_offset;
     if (whole_centres) {
-        xo += 0.5f / scale;
-        yo += 0.5f / scale;
+        float half = centred ? 0.5f : 0.5f / scale;
+        xo += half;
+        yo += half;
     }
     c = {};
+    c.resolve_centred = whole_centres && centred ? 1.0f : 0.0f;
+    // a pass over the screen compares no depth: bit 1 tests, bits 4 to 6 hold the function, 7 always
+    uint32_t depth_control = s.Reg(kRbDepthControl);
+    bool compares_depth = Bits(depth_control, 1, 1) && Bits(depth_control, 4, 3) != 7;
+    c.snap_centres = whole_centres && centred && !compares_depth;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;

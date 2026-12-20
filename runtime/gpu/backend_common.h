@@ -89,6 +89,16 @@ inline uint32_t EdramColorFormat(uint32_t f) {
     return f;
 }
 
+// RB_COLOR_INFO formats
+constexpr uint32_t kColor2_10_10_10 = 2;
+constexpr uint32_t kColor2_10_10_10Float = 3;
+
+// a float target's bytes copied out through their integer form: the texture keeps the float texels
+inline bool RawResolve(const State& s, const ResolveArgs& r, bool depth, uint32_t held_format) {
+    if (depth || held_format != kColor2_10_10_10Float) return false;
+    return EdramColorFormat(Bits(ColorInfo(s, r.source), 16, 4)) == kColor2_10_10_10;
+}
+
 // RB_DEPTHCONTROL bits the pipeline reads; the unread ones made a pipeline per value
 inline uint32_t PipelineDepthControl(uint32_t c) {
     uint32_t used = 0;

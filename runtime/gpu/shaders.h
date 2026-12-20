@@ -174,8 +174,10 @@ struct DrawConstants {
     float point_limit[2];  // PA_SU_POINT_MINMAX, the diameter a vertex shader's size is held to
     float point_ndc[2];    // clip units per title pixel
     uint32_t depth_ps;  // of point_ps, depth maps, read at the title texel's centre when turned against the screen
-    uint32_t unused;    // cbuffer arrays start on 16 bytes
+    float resolve_centred;  // 1 when a resolve's title texel sits centred in its host texels, so reads stay put
     float color_exp[4];  // each colour target's RB_COLOR_INFO exponent bias, its output times 2 to it
+    uint32_t snap_centres;  // a w = 1 vertex on a title pixel's centre moves to the edge the console fills from
+    uint32_t unused[3];
 };
 
 // b3, per fetch instruction

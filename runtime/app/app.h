@@ -164,6 +164,8 @@ struct GameInfo {
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's
     bool (*frame_colour)(float m[9]);  // render thread: a 3x3 matrix on the shown frame's linear colour, false for none
+    // the title draws half a pixel up and left, as Direct3D 9 on a PC wants, so its screen passes end on pixel edges
+    bool half_pixel_offset;
 };
 extern const GameInfo kGame;
 

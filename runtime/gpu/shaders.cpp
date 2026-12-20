@@ -248,6 +248,16 @@ struct Fetch {
     // vertex: 3 two dword constants per fetch slot
     uint32_t VertexConst() const { return Bits(w0, 20, 5) * 3 + Bits(w0, 25, 2); }
     uint32_t IndexComponent() const { return Bits(w0, 30, 2); }
+    // vertex: the element as compiled, which D3D patches to the declaration's
+    uint32_t VertexOffset() const { return Bits(w2, 8, 22) * 4; }
+    uint32_t VertexStride() const { return Bits(w2, 0, 8) * 4; }
+    bool VertexMini() const { return Bits(w1, 30, 1); }  // takes the stride of the full fetch before it
+    uint32_t VertexFormat() const {
+        uint32_t f = Bits(w1, 16, 6) | Bits(w1, 24, 6) << 10;
+        if (Bits(w1, 12, 1)) f |= kFetchSigned;
+        if (Bits(w1, 13, 1)) f |= kFetchInteger;
+        return f;
+    }
     // texture
     uint32_t TextureConst() const { return Bits(w0, 20, 5); }
     bool Unnormalized() const { return Bits(w0, 25, 1); }
@@ -621,6 +631,7 @@ private:
     bool weighted_ = false;     // a getWeights of a flagged texture came before
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
+    uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
 };
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
@@ -905,7 +916,9 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     if (!own_index) info_.fetch_anywhere = true;
     if (f.Src() == 1 && !f.SrcRel() && !corners_written_) info_.control_points = true;
     uint32_t k = uint32_t(info_.fetches.size());
-    info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index});
+    if (!f.VertexMini()) full_stride_ = f.VertexStride();
+    info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index, f.VertexOffset(),
+                             full_stride_, f.VertexFormat()});
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
     std::string layout = k < layouts_.size() ? F(", 0x%X, 0x%X", layouts_[k].format, layouts_[k].swizzle) : "";

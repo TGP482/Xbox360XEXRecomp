@@ -46,6 +46,11 @@ struct VertexFetch {
     uint8_t fetch = 0;     // vertex fetch constant as compiled
     uint8_t dst = 0;       // register
     bool anywhere = false;  // at an index the shader computed, not its own
+    // the element as the instruction itself reads it, for draws whose declaration names none: byte offset, stride and
+    // VertexFetchConstant format
+    uint32_t offset = 0;
+    uint32_t stride = 0;
+    uint32_t format = 0;
 };
 
 struct ShaderInfo {

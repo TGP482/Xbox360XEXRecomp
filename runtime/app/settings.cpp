@@ -256,10 +256,17 @@ float RenderScale(uint32_t guest_height) {
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 
+const std::vector<uint32_t>& Languages() {
+    const Release* release = FoundRelease();
+    return release && !release->languages.empty() ? release->languages : kGame.languages;
+}
+
 uint32_t ResolveLanguage(uint32_t setting) {
     uint32_t language = setting ? setting : SystemLanguage();
-    const std::vector<uint32_t>& shipped = kGame.languages;
-    return std::find(shipped.begin(), shipped.end(), language) != shipped.end() ? language : uint32_t(kEnglish);
+    const std::vector<uint32_t>& shipped = Languages();
+    auto ships = [&](uint32_t l) { return std::find(shipped.begin(), shipped.end(), l) != shipped.end(); };
+    if (ships(language)) return language;
+    return shipped.empty() || ships(kEnglish) ? uint32_t(kEnglish) : shipped.front();
 }
 
 uint32_t BootLanguage() {

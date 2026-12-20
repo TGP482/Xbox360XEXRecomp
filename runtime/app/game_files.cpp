@@ -66,7 +66,18 @@ void AddUpdate(const fs::path& assets, GameFiles& game) {
     }
 }
 
+const Release* g_release = nullptr;  // FindGame's
+
+// a release of this executable's xex with that SHA-1, null for none
+const Release* ReleaseWith(const std::string& sha) {
+    for (const Release& r : kGame.releases)
+        if (std::string_view(r.xex) == IMAGE_XEX && sha == r.sha1) return &r;
+    return nullptr;
+}
+
 }  // namespace
+
+const Release* FoundRelease() { return g_release; }
 
 std::string Sha1(const std::vector<uint8_t>& data) {
     alignas(8) uint8_t ctx[128];
@@ -100,10 +111,13 @@ bool FindGame(GameFiles& game) {
     fs::path other_name;
     auto consider = [&](const fs::path& name, std::vector<uint8_t> xex, std::unique_ptr<kernel::Disc> disc) {
         std::string sha = Sha1(xex);
-        bool match = sha == kImageSha1;
-        LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XEX, name.string().c_str(), sha.c_str(), match ? "" : ", another release");
+        const Release* release = sha == kImageSha1 ? nullptr : ReleaseWith(sha);
+        bool match = sha == kImageSha1 || release;
+        const char* note = match ? "" : ", another release";
+        LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XEX, name.string().c_str(), sha.c_str(), note);
         if (match) {
-            game = {assets, std::move(xex)};
+            game = {assets, std::move(xex), {}, release ? release->config : nullptr};
+            g_release = release;
             kernel::MountDisc(std::move(disc));
             return true;
         }
@@ -120,6 +134,7 @@ bool FindGame(GameFiles& game) {
     fs::path release_dir;
     std::vector<uint8_t> release_xex;
     for (const Release& r : kGame.releases) {
+        if (!r.folder || std::string_view(r.xex) != IMAGE_XEX) continue;
         fs::path folder = FindFolder(r.folder);
         if (release || folder.empty()) continue;
         std::vector<fs::path> dirs = {folder};
@@ -132,8 +147,10 @@ bool FindGame(GameFiles& game) {
             }
     }
     auto start_release = [&] {
-        LOGR("Game: %s in %s, the release %s builds", release->xex, release_dir.string().c_str(), release->config);
+        const char* config = release->config ? release->config : "the game's config";
+        LOGR("Game: %s in %s, the release %s builds", release->xex, release_dir.string().c_str(), config);
         game = {release_dir, std::move(release_xex), {}, release->config};
+        g_release = release;
         return true;
     };
 

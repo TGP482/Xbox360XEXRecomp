@@ -70,7 +70,9 @@ Mode Desktop();
 Mode Output();
 Mode CachedOutput();  // Output for every frame: looked up again only when the setting or the window's monitor changes
 float RenderScale(uint32_t guest_height);
-// the Language a language setting gives: one GameInfo::languages has, else English
+// the Language ids the found release ships, else GameInfo::languages
+const std::vector<uint32_t>& Languages();
+// the Language a language setting gives: one Languages() has, else English, or the first when it ships no English
 uint32_t ResolveLanguage(uint32_t setting);
 // the language setting as this run started, resolved: the console's language, which titles read at boot
 uint32_t BootLanguage();
@@ -129,13 +131,16 @@ struct Option {  // a setting in the settings file, flag or value
     uint32_t* value;
 };
 // another release of the game the executable runs: its xex, that xex's SHA-1, the config it builds from (one with
-// [xex] release_of), its name when the player picks between it and the game, and its folder beside assets
+// [xex] release_of, null for the game's own when only the xex header differs), its name when the player picks between
+// it and the game, and its folder beside assets (null when it goes in assets as the game does). Found in assets or a
+// disc image too, as the game is.
 struct Release {
     const char* xex;
     const char* sha1;
     const char* config;
     const wchar_t* name;
     const char* folder;
+    std::vector<uint32_t> languages;  // the Language ids it ships, empty for GameInfo::languages
 };
 struct GameInfo {
     const wchar_t* title;        // window and splash
@@ -168,6 +173,7 @@ struct GameInfo {
     bool half_pixel_offset;
 };
 extern const GameInfo kGame;
+const Release* FoundRelease();  // the release FindGame found, null for the game this executable was made from
 
 // sleeps out the rest of the frame for the fps cap
 void Pace();

@@ -544,6 +544,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 struct Query {
     uint64_t fence = 0;  // submission the result is resolved in, 0 while recording
     bool open = false;
+    float per_title = 1;  // host samples counted for each of the title's
 };
 
 const char* kResolveHlsl = R"(
@@ -3536,6 +3537,15 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
         bound.rt->draws++;
         bound.rt->soft_draws += soft;
     }
+    // an open query counts scale squared host pixels a title pixel, each with the host's samples
+    const Target* tested = bound.ds ? bound.ds : bound.rt;
+    if (open_queries_ && tested) {
+        float title_samples = float(std::max(tested->surface.samples, 1u));
+        float per_title = bound.scale * bound.scale * float(tested->samples) / title_samples;
+        for (Query& q : queries_) {
+            if (q.open) q.per_title = per_title;
+        }
+    }
     // the source factor of colour 0, 1 without blending
     uint32_t b0 = k.blend[0];
     uint32_t src_blend = (b0 & 0x1FFF1FFF) != 0x00010001 ? Bits(b0, 0, 5) : 1;
@@ -4658,7 +4668,8 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     D3D12_RANGE range{q * 8ull, q * 8ull + 8};
     uint64_t* p = nullptr;
     if (FAILED(query_read_->Map(0, &range, reinterpret_cast<void**>(&p)))) return false;
-    samples = uint32_t(std::min<uint64_t>(p[q], UINT32_MAX));
+    // as the title's own samples, a part of one still counted
+    samples = uint32_t(std::min<double>(std::ceil(double(p[q]) / query.per_title), UINT32_MAX));
     D3D12_RANGE none{0, 0};
     query_read_->Unmap(0, &none);
     return true;

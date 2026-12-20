@@ -56,6 +56,7 @@ struct VertexFetch {
 struct ShaderInfo {
     std::vector<TextureBinding> textures;
     std::vector<VertexFetch> fetches;
+    uint32_t taps = 0;  // pixel: textures entries fetched more than once, a bit each
     uint32_t exports = 0;  // vertex: interpolators written, pixel: colour targets
     bool writes_depth = false;
     bool writes_point_size = false;  // vertex: exports a point diameter
@@ -168,7 +169,8 @@ struct DrawConstants {
     uint32_t vs_samplers[32];  // each texture's sampler in the heap, with ShaderOptions::sampler_heap
     uint32_t ps_samplers[32];
     uint32_t point_ps;  // of resolved_ps, those sampled point filtered
-    uint32_t wide_ps;   // pixel textures read into a smaller target, each tap averaged over the console's texels
+    uint32_t wide_ps;   // of resolved_ps, upscaled colour resolves read filtered: a tap reading one smaller averages
+                        // the title's texels
     float wide_scale;   // host texels per title texel of those
     uint32_t points;    // a point list drawn as quads, 6 vertices a point
     float point_size[2];   // PA_SU_POINT_SIZE diameter, title pixels
@@ -179,7 +181,8 @@ struct DrawConstants {
     float color_exp[4];  // each colour target's RB_COLOR_INFO exponent bias, its output times 2 to it
     uint32_t snap_centres;  // a w = 1 vertex on a title pixel's centre moves to the edge the console fills from
     uint32_t float10;  // colour targets drawn as 2_10_10_10_FLOAT, a bit each: their outputs keep within its range
-    uint32_t unused[2];
+    uint32_t blur_ps;  // of wide_ps, blurs of what such a pass drew: a tap reading 1:1 averages its title texel
+    uint32_t unused;
 };
 
 // b3, per fetch instruction

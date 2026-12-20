@@ -243,6 +243,7 @@ struct Shown {
     D3D12_RESOURCE_STATES* state;
     float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
     bool planar = false;  // a 2D resolve
+    bool soft = false;    // Resolved::soft
 };
 
 // a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
@@ -251,7 +252,34 @@ struct ResolveShift {
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
     float shift = 0;
+    uint32_t screens = 0;  // of slots, colour resolves past scale 1
+    uint32_t soft = 0;     // of screens, Resolved::soft ones
+    uint32_t width = 0;    // the largest of screens as fetched, title texels
+    uint32_t height = 0;
+    uint32_t soft_width = 0;  // the largest of soft
+    uint32_t soft_height = 0;
 };
+
+void NoteScreen(ResolveShift& r, const xenos::TextureFetch& t, bool soft, uint32_t slot) {
+    r.screens |= 1u << slot;
+    r.width = std::max(r.width, t.width);
+    r.height = std::max(r.height, t.height);
+    if (!soft) return;
+    r.soft |= 1u << slot;
+    r.soft_width = std::max(r.soft_width, t.width);
+    r.soft_height = std::max(r.soft_height, t.height);
+}
+
+// a draw into w by h title pixels: its upscaled colour resolves read filtered take wide taps, and blur taps when
+// the shader reads a soft one more than once. True when the draw shrinks or blurs, so what it draws is soft too
+bool WidenTaps(const ResolveShift& r, uint32_t taps, uint32_t w, uint32_t h, DrawConstants& c) {
+    c.wide_ps = r.screens & ~r.point;
+    c.wide_scale = 2 * r.shift + 1;
+    c.blur_ps = c.wide_ps & r.soft & taps;
+    bool shrinks = c.wide_ps && (r.width > w || r.height > h);
+    bool grows = w > r.soft_width && h > r.soft_height;
+    return shrinks || (c.blur_ps && !grows);
+}
 
 // what a texture fetch constant points at, uploaded once per change of its guest bytes
 struct Texture {
@@ -296,6 +324,7 @@ struct Resolved {
     uint32_t faces = 1;  // 6 for a cube, a slice each
     uint32_t levels = 1;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
+    bool soft = false;    // drawn only by passes that shrank or blurred an upscaled resolve: a glow's level
 };
 
 constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: frames in flight plus one
@@ -2516,7 +2545,7 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         dev_->CreateShaderResourceView(r.res.Get(), &v, at);
         // host texel i holds title position i / s, the console's texel i title position i
         float shift = r.faces > 1 ? 0 : (r.scale - 1) / 2;
-        return {r.res.Get(), &r.state, shift, r.faces == 1};
+        return {r.res.Get(), &r.state, shift, r.faces == 1, r.soft};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -2698,9 +2727,11 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
                              D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT;
                 t.resolves.slots |= 1u << i;
                 if (point) t.resolves.point |= 1u << i;
-                bool depth = xenos::IsDepthFormat(xenos::DecodeTextureFetch(t.fetch[i]).format);
+                xenos::TextureFetch fetch = xenos::DecodeTextureFetch(t.fetch[i]);
+                bool depth = xenos::IsDepthFormat(fetch.format);
                 if (point && depth) t.resolves.depth |= 1u << i;
                 t.resolves.shift = t.shown[i].shift;
+                if (!depth && t.shown[i].shift > 0) NoteScreen(t.resolves, fetch, t.shown[i].soft, i);
             }
         }
         NullViews(t.table + first + used, slots - used);
@@ -3500,6 +3531,11 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     c.resolve_shift = L().draw_resolves[1].shift;
     c.point_ps = L().draw_resolves[1].point;
     c.depth_ps = L().draw_resolves[1].depth;
+    bool soft = WidenTaps(L().draw_resolves[1], ps_info.taps, bound.w, bound.h, c);
+    if (bound.rt) {
+        bound.rt->draws++;
+        bound.rt->soft_draws += soft;
+    }
     // the source factor of colour 0, 1 without blending
     uint32_t b0 = k.blend[0];
     uint32_t src_blend = (b0 & 0x1FFF1FFF) != 0x00010001 ? Bits(b0, 0, 5) : 1;
@@ -3524,6 +3560,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
                      a.prim, count, bound.w, bound.h, rt, ds, static_cast<unsigned long long>(k.vs),
                      static_cast<unsigned long long>(k.ps));
         CapState(s);
+        if (c.wide_ps) std::fprintf(cap_, "     taps wide %08X blur %08X soft %u\n", c.wide_ps, c.blur_ps, soft);
         CapShader(s.vs, vs_opt, k.vs);
         if (s.ps) CapShader(s.ps, ps_opt, k.ps);
         CapConstants("vs", s.consts, vs->info);
@@ -3641,6 +3678,9 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         if (RawResolve(s, r, *src)) host = src->fmt;
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, r.dst_faces, r.dst_levels);
         dst.copied = -1;
+        dst.soft = src->draws && src->soft_draws == src->draws;
+        src->draws = 0;
+        src->soft_draws = 0;
         if (dst.res) CopyResolve(*src, dst, r);
         if (cap_ && dst.res) CapRaw(dst, std::to_string(cap_i_ - 1) + "_raw_" + std::to_string(r.dst_base));
         auto read = cpu_reads_.find(r.dst_base);

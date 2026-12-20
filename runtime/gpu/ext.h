@@ -47,6 +47,8 @@ struct Target {
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
     float range = 1;       // colour held divided by it until the extension resolves the target
     uint64_t tag = ~0ull;  // the extension's
+    uint32_t draws = 0;       // since its last resolve
+    uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
 };
 
 // what the renderer lends an extension, on the thread that draws

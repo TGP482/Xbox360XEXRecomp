@@ -350,14 +350,18 @@ const char* kLinear = R"(float4 Linear(float4 c, uint mask) {
     return lerp(c, saturate(l / 1023), float4(mask & 1, mask >> 1 & 1, mask >> 2 & 1, mask >> 3 & 1));
 }
 )";
-// an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
-// texel box over every host texel there, and blurs and glows built from it keep their width at any scale
-const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size) {
-    // under 1.5 texels a pixel the pass reads 1:1, only its fetch is bigger than the target
+// an upscaled resolve read smaller: a tap blends the console texels around it, so it averages a 3 title texel box
+// over every host texel there. A blur of what such a pass drew reads 1:1 with taps about a title texel apart, so
+// each averages the title texel under it. Blurs and glows built this way keep their width at any scale
+const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size, bool blur) {
     float2 foot = max(abs(ddx_fine(uv)), abs(ddy_fine(uv))) * size;
-    if (max(foot.x, foot.y) < 1.5) return t.SampleLevel(s, uv, 0);
-    int n = (int)ceil(1.5 * g_wide_scale);
-    float2 gap = 3 * g_wide_scale / (n * size);
+    float texels = max(foot.x, foot.y);  // host texels a pixel
+    bool smaller = texels >= 1.5;
+    // a magnified read stays as it is, and so does a 1:1 read that is no blur
+    if (!smaller && !(blur && texels > 0.75)) return t.SampleLevel(s, uv, 0);
+    float span = smaller ? 3 : 1;
+    int n = (int)ceil(span * g_wide_scale / (smaller ? 2 : 1));
+    float2 gap = span * g_wide_scale / (n * size);
     float4 c = 0;
     for (int y = 0; y < n; y++) {
         for (int x = 0; x < n; x++) c += t.SampleLevel(s, uv + gap * (float2(x, y) - (n - 1) * 0.5), 0);
@@ -385,6 +389,7 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     float4 g_color_exp;
     uint g_snap_centres;
     uint g_float10;
+    uint g_blur_ps;
 };
 
 static float4 r[64];
@@ -958,9 +963,11 @@ uint32_t Translator::Binding(const Fetch& f) {
     auto& list = info_.textures;
     for (uint32_t i = 0; i < list.size(); i++) {
         const TextureBinding& o = list[i];
-        if (o.fetch == b.fetch && o.dimension == b.dimension && o.mag == b.mag && o.min == b.min && o.mip == b.mip &&
-            o.aniso == b.aniso)
-            return i;
+        bool same = o.fetch == b.fetch && o.dimension == b.dimension && o.mag == b.mag && o.min == b.min &&
+                    o.mip == b.mip && o.aniso == b.aniso;
+        if (!same) continue;
+        if (i < 32) info_.taps |= 1u << i;
+        return i;
     }
     list.push_back(b);
     if (Dxbc()) info_.sampler_slots.push_back(DxbcSampler(b));
@@ -1061,7 +1068,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (wide) {
             // a branch, as a ternary would run both
             Line("float4 ft;");
-            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size);", t, t, smp.c_str()));
+            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, t,
+                   smp.c_str(), t));
             Line("else ft = " + fetch + ";");
         } else {
             Line("float4 ft = " + fetch + ";");

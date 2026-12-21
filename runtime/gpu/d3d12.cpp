@@ -83,9 +83,6 @@ constexpr uint64_t kDrawUploads = 16ull << 20;  // a draw's indices, vertices an
 constexpr uint64_t kTexelChunk = 32ull << 20;  // texture data per frame, more chunks while a burst lasts
 constexpr uint32_t kViewsPerFrame = 1u << 18;
 constexpr uint32_t kLanes = 8;  // the render thread's and seven that record batches of draws (DrawBatch)
-// the render thread's lane takes half of a frame's descriptors, the batch lanes share the rest
-constexpr uint32_t kRenderLaneViews = kViewsPerFrame / 2;
-constexpr uint32_t kBatchLaneViews = (kViewsPerFrame - kRenderLaneViews) / (kLanes - 1);
 // a batch lane's upload ring chunks; above kDrawUploads, the room each draw makes, or every draw takes a new one
 constexpr uint64_t kLaneChunk = kDrawUploads * 2;
 constexpr size_t kLaneDraws = 64;  // fewest draws a lane takes; smaller batches stay on the render thread
@@ -1120,9 +1117,6 @@ private:
         ComPtr<ID3D12GraphicsCommandList> cl;
         ComPtr<ID3D12CommandAllocator> allocs[kFrames];  // lanes_[0] records with Frame::alloc
         UploadChunks rings[kFrames];
-        uint32_t views[kFrames] = {};  // used of its slice of each frame's descriptors
-        uint32_t view_base = 0;
-        uint32_t view_count = kRenderLaneViews;
         uint64_t chunk_size = kUploadSize;
         uint64_t unbinds = 0;  // unbinds_ as of its last batch
         Binds binds;
@@ -1166,6 +1160,7 @@ private:
     std::vector<std::unique_ptr<Lane>> lanes_ = MakeLanes();
     uint64_t unbinds_ = 0;  // the render thread's Unbinds, which lanes follow at their next batch
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
+    std::atomic<uint32_t> views_used_[kFrames] = {};  // of each frame's descriptors, by every lane
     std::shared_mutex shared_lock_;  // variants, pipelines, samplers and texture views, which lanes find or make
     WorkPool lane_pool_;  // after what its jobs use, so it stops first
     Lane& L() const { return t_lane_ ? *t_lane_ : *lanes_[0]; }
@@ -1175,7 +1170,8 @@ private:
     void RecycleLanes();
     void Prepare(const State& s);
     void PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
-    void RecordLane(Lane& lane, size_t first, size_t end, const DrawFinish& finish);
+    void RecordLane(Lane& lane, size_t base, size_t first, size_t end, const DrawFinish& finish);
+    size_t DrawOnLanes(size_t first, size_t left, const DrawSource& get, const DrawFinish& finish);
 
 
     ComPtr<ID3D12QueryHeap> query_heap_;
@@ -1595,21 +1591,15 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::HeldConstants(uint32_t root, const void*
     return lane.const_gpu[root];
 }
 
+// a lane never finds them used up: DrawOnLanes makes room for its tables first
 uint32_t D3D12Backend::AllocViews(uint32_t n) {
-    uint32_t& used = L().views[frame_ % kFrames];
-    if (used + n > L().view_count && OnRenderThread()) {
+    std::atomic<uint32_t>& used = views_used_[frame_ % kFrames];
+    if (OnRenderThread() && used + n > kViewsPerFrame) {
         static bool logged = false;
         if (!std::exchange(logged, true)) LOGR("D3D12: descriptor ring full within a frame, waiting for the GPU");
         Submit(true);
-    } else if (used + n > L().view_count) {
-        // a lane starts its slice over; tables it made early in the frame may still be read
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true)) LOGR("D3D12: a draw batch ran out of descriptors");
-        used = 0;
     }
-    uint32_t i = uint32_t(frame_ % kFrames) * kViewsPerFrame + L().view_base + used;
-    used += n;
-    return i;
+    return uint32_t(frame_ % kFrames) * kViewsPerFrame + used.fetch_add(n);
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12Backend::ViewCpu(uint32_t i) const {
@@ -3289,11 +3279,7 @@ std::vector<std::unique_ptr<D3D12Backend::Lane>> D3D12Backend::MakeLanes() {
     std::vector<std::unique_ptr<Lane>> lanes;
     for (uint32_t i = 0; i < kLanes; i++) {
         lanes.push_back(std::make_unique<Lane>());
-        if (i) {
-            lanes.back()->view_base = kRenderLaneViews + (i - 1) * kBatchLaneViews;
-            lanes.back()->view_count = kBatchLaneViews;
-            lanes.back()->chunk_size = kLaneChunk;
-        }
+        if (i) lanes.back()->chunk_size = kLaneChunk;
     }
     return lanes;
 }
@@ -3305,10 +3291,10 @@ void D3D12Backend::RecycleLanes() {
     uint32_t f = uint32_t(frame_ % kFrames);
     for (auto& lane : lanes_) {
         Recycle(lane->rings[f]);
-        lane->views[f] = 0;
         lane->upload_epoch++;
         if (lane->allocs[f]) lane->allocs[f]->Reset();
     }
+    views_used_[f] = 0;
 }
 
 // a batch draw's targets made, cleared and drawable, its textures uploaded and readable, its samplers made
@@ -3409,38 +3395,40 @@ void D3D12Backend::ClearPrepared() {
     prepared_generation_ = 1;
 }
 
-// on a pool thread: draws first to end of batch_ into the lane's own list
-void D3D12Backend::RecordLane(Lane& lane, size_t first, size_t end, const DrawFinish& finish) {
+// on a pool thread: draws first to end of batch_ into the lane's own list; base is the caller's number for draw 0
+void D3D12Backend::RecordLane(Lane& lane, size_t base, size_t first, size_t end, const DrawFinish& finish) {
     t_lane_ = &lane;
     lane.cl->Reset(lane.allocs[frame_ % kFrames].Get(), nullptr);
     Rebind();
     if (lane.unbinds != unbinds_) Unbind();
     lane.unbinds = unbinds_;
     for (size_t i = first; i < end; i++) {
-        if (finish) finish(i);
+        if (finish) finish(base + i);
         Draw(*batch_[i].first, *batch_[i].second);
     }
     lane.cl->Close();
     t_lane_ = nullptr;
 }
 
-void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) {
+// the batch's draws from first on over the lanes, no more than a frame's descriptors hold; 0 when too few are left
+size_t D3D12Backend::DrawOnLanes(size_t first, size_t left, const DrawSource& get, const DrawFinish& finish) {
+    constexpr size_t kDrawViews = 1 + kVsTextures + kPsTextures;  // BindTextures' two tables
+    size_t count = std::min<size_t>(left, kViewsPerFrame / kDrawViews);
     size_t lanes = std::min<size_t>(kLanes - 1, count / kLaneDraws);
-    if (lanes < 2 || !BatchesDraws()) {
-        Backend::DrawBatch(count, get, finish);
-        return;
-    }
+    if (lanes < 2 || !BatchesDraws()) return 0;
     batch_.resize(count);
     // textures and resolves may have changed since the last batch
     for (auto& stage : prepared_) std::fill(std::begin(stage), std::end(stage), PreparedSlot{});
     targets_prepared_ = false;
     ClearPrepared();
     for (size_t i = 0; i < count; i++) {
-        get(i, batch_[i].first, batch_[i].second);
+        get(first + i, batch_[i].first, batch_[i].second);
         Prepare(*batch_[i].first);
     }
+    // a lane cannot wait for the GPU: room for every draw's tables at their largest before the lanes start
+    if (views_used_[frame_ % kFrames] + count * kDrawViews > kViewsPerFrame) Submit(true);
     lane_pool_.Run(lanes, [&](size_t i) {
-        RecordLane(*lanes_[i + 1], i * count / lanes, (i + 1) * count / lanes, finish);
+        RecordLane(*lanes_[i + 1], first, i * count / lanes, (i + 1) * count / lanes, finish);
     });
     // the render thread's list so far runs first, then each lane's share in draw order
     ID3D12CommandList* lists[kLanes] = {};
@@ -3450,6 +3438,20 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
     queue_->ExecuteCommandLists(UINT(lanes + 1), lists);
     L().cl->Reset(CurrentFrame().alloc.Get(), nullptr);
     Rebind();
+    return count;
+}
+
+// on the lanes, in parts when one frame's descriptors cannot hold it; the render thread draws a rest too short to split
+void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) {
+    size_t first = 0;
+    while (size_t taken = DrawOnLanes(first, count - first, get, finish)) first += taken;
+    for (size_t i = first; i < count; i++) {
+        const State* s = nullptr;
+        const DrawArgs* a = nullptr;
+        get(i, s, a);
+        if (finish) finish(i);
+        Draw(*s, *a);
+    }
 }
 
 void D3D12Backend::Draw(const State& s, const DrawArgs& a) {

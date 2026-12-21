@@ -4,6 +4,7 @@
 // unless its textures changed.
 #include "gpu/backend.h"
 #include "gpu/backend_common.h"
+#include "gpu/capture.h"
 #include "gpu/compiler.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
@@ -1012,12 +1013,14 @@ private:
     // saved as the frame leaves it
     void StartCapture();
     void FinishCapture(const xenos::TextureFetch& front);
+    void CapCounts();
     bool CapStep(Target* rt);
     void CapSave(Image& src, VkImageView view, uint32_t samples, bool depth, uint32_t w, uint32_t h,
                  const std::string& name);
     void CapSave(Target& t, const std::string& name);
     void CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v);
     FILE* cap_ = nullptr;
+    std::vector<std::pair<uint32_t, uint32_t>> cap_counted_;  // each draw's step and query
     std::unordered_set<const Variant*> cap_shaders_;  // variants whose HLSL this capture wrote
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
@@ -3554,9 +3557,13 @@ VkPrimitiveTopology TopologyClass(VkPrimitiveTopology t) {
 }
 
 void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
-    if (!s.vs || !s.consts || !s.fetch || !a.count) return;
+    auto skip = [&](const char* why) {
+        if (cap_) CapSkip(cap_, cap_i_++, s, a, why);
+    };
+    if (!s.vs || !s.consts || !s.fetch) return skip("no shader or constants");
+    if (!a.count) return skip("no vertices");
     // a cull of both faces draws nothing
-    if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return;
+    if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     ShaderOptions ps_opt;
@@ -3568,12 +3575,13 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
-    if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
+    if (!vs || (s.ps && !ps)) return skip("shader still building or failed");
+    if (!vs->info.fetches.empty() && !a.streams) return skip("no vertex streams");
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
     bool exporting = vs->info.memexport || ps_info.memexport;
     VkDescriptorSet exports = exporting ? ExportSet(s) : VK_NULL_HANDLE;
-    if (exporting && !exports) return;
+    if (exporting && !exports) return skip("no memory export stream");
 
     // the draw's uploads fit before either chunk moves on
     ReserveData(kDrawData);
@@ -3586,14 +3594,15 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     uint32_t count = 0;
     uint32_t min = 0;
     uint32_t max = 0;
-    if (!UploadIndices(a, topo, count, min, max)) return;
+    if (!UploadIndices(a, topo, count, min, max)) return skip("no indices");
     UploadStreams(a, vs->info, min, max);
     // textures before the targets: their barriers end the instance the targets open
     VkDescriptorSet vs_set = BindTextures(s, vs->info, ShaderStage::Vertex, kVsTextures);
     VkDescriptorSet ps_set = BindTextures(s, ps_info, ShaderStage::Pixel, kPsTextures);
     StateKey k;
     Bound bound;
-    if (!vs_set || !ps_set || !BindTargets(s, ps_info, bound)) return;
+    if (!vs_set || !ps_set) return skip("no descriptor sets");
+    if (!BindTargets(s, ps_info, bound)) return skip("no target written");
     // saving the last target drew passes over what this draw set
     if (cap_ && bound.rt && CapStep(bound.rt)) {
         vs_set = BindTextures(s, vs->info, ShaderStage::Vertex, kVsTextures);
@@ -3614,7 +3623,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     c.depth_ps = draw_resolves_.depth;
     BindConstants(s, c);
     VkDescriptorSet draw_set = DrawSet();
-    if (!draw_set) return;
+    if (!draw_set) return skip("no descriptor sets");
 
     PipelineKey pk;
     pk.vs = vs->key;
@@ -3628,7 +3637,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     pk.topology = uint32_t(TopologyClass(topo));
     pk.wireframe = wireframe_ && Bits(k.su_mode, 3, 2) && Bits(k.su_mode, 5, 3) == 1;
     VkPipeline pipeline = EnsurePipeline(pk, *vs, ps);
-    if (!pipeline) return;
+    if (!pipeline) return skip("pipeline still building or failed");
     g_perf.draws++;
 
     VkCommandBuffer cmd = Cmd();
@@ -3650,6 +3659,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     uint32_t query = BeginCountedDraw();
     vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
     EndCountedDraw(query);
+    if (cap_ && query != UINT32_MAX) cap_counted_.emplace_back(cap_i_, query);
     binds_.valid = true;
     if (cap_) {
         uint32_t rt = bound.rt ? bound.rt->surface.base : 0;
@@ -3657,6 +3667,8 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         std::fprintf(cap_, "%04u draw prim %u count %u into %ux%u rt %u ds %u vs %p ps %p\n", cap_i_++, a.prim,
                      count, bound.w, bound.h, rt, ds, static_cast<const void*>(vs), static_cast<const void*>(ps));
         CapState(cap_, s);
+        CapCode(cap_, cap_dir_, "vs", *s.vs);
+        if (s.ps) CapCode(cap_, cap_dir_, "ps", *s.ps);
         CapShader(s.vs, vs_opt, vs);
         if (s.ps) CapShader(s.ps, ps_opt, ps);
         CapConstants(cap_, "vs", s.consts, vs->info);
@@ -3717,7 +3729,8 @@ void VulkanBackend::ReadExports(uint32_t) {
     Begin();
     for (auto& [base, x] : exports_) {
         if (!x.pending) continue;
-        PackExports(x.stream, x.buffer.mem.map);
+        uint32_t written = PackExports(x.stream, x.buffer.mem.map);
+        if (cap_) CapExports(cap_, cap_i_++, x.stream, written);
         std::memset(x.buffer.mem.map, kExportUnwritten, x.stream.Bytes());
         x.pending = false;
     }
@@ -4245,16 +4258,14 @@ void VulkanBackend::ApplySettings() {
 // Capture
 
 void VulkanBackend::StartCapture() {
-    // without XEX_CAPTURE_DIR, beside the exe
-    std::filesystem::path root = diag::CaptureDir();
-    if (root.empty()) root = app::ExeDir() / "captures";
-    cap_dir_ = root / ("frame_" + std::to_string(presents_));
+    cap_dir_ = CaptureFolder(presents_);
     std::error_code ec;
     std::filesystem::create_directories(cap_dir_, ec);
     cap_ = _wfopen((cap_dir_ / "draws.txt").c_str(), L"w");
     cap_i_ = 0;
     cap_rt_ = nullptr;
     cap_shaders_.clear();
+    cap_counted_.clear();
     if (cap_) LOGR("capture: frame %llu into %ls", static_cast<unsigned long long>(presents_), cap_dir_.c_str());
 }
 
@@ -4268,9 +4279,24 @@ void VulkanBackend::FinishCapture(const xenos::TextureFetch& front) {
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         CapSave(r.img, View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), 1, false, w, h, "present");
     }
+    CapCounts();
     std::fclose(cap_);
     cap_ = nullptr;
     LOGR("capture: %u steps saved", cap_i_);
+}
+
+void VulkanBackend::CapCounts() {
+    if (cap_counted_.empty()) return;
+    Submit(true);
+    Begin();
+    std::vector<std::pair<uint32_t, uint64_t>> draws;
+    for (auto [step, query] : cap_counted_) {
+        uint64_t passed = 0;
+        VkResult r = vkGetQueryPoolResults(device_, query_pool_, query, 1, sizeof(passed), &passed, sizeof(passed),
+                                           VK_QUERY_RESULT_64_BIT);
+        if (r == VK_SUCCESS) draws.emplace_back(step, passed);
+    }
+    CapPassed(cap_, draws);
 }
 
 // the frame moves to another colour target: save the one it leaves
@@ -4343,7 +4369,7 @@ void VulkanBackend::CapShader(const Shader* sh, const ShaderOptions& opt, const 
 // a query of the pool for this draw while any of the title's is open; one the GPU has not run since its last use
 // leaves the draw uncounted
 uint32_t VulkanBackend::BeginCountedDraw() {
-    if (open_queries_.empty() || !query_pool_) return UINT32_MAX;
+    if ((open_queries_.empty() && !cap_) || !query_pool_) return UINT32_MAX;
     uint32_t q = query_next_;
     if (query_value_[q] > Completed()) return UINT32_MAX;
     query_next_ = (query_next_ + 1) % kQueries;

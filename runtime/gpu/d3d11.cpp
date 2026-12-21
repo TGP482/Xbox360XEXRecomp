@@ -3,6 +3,7 @@
 // through a ring of constant buffers bound by offset, which Direct3D 11.1 allows.
 #include "gpu/backend.h"
 #include "gpu/backend_common.h"
+#include "gpu/capture.h"
 #include "gpu/compiler.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
@@ -559,12 +560,14 @@ private:
     // saved as the frame leaves it
     void StartCapture();
     void FinishCapture(const xenos::TextureFetch& front);
+    void CapCounts();
     bool CapStep(Target* rt);
     void CapSave(ID3D11ShaderResourceView* srv, uint32_t samples, bool depth, uint32_t w, uint32_t h,
                  const std::string& name);
     void CapSave(Target& t, const std::string& name);
     void CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v, const FetchLayouts& layouts = {});
     FILE* cap_ = nullptr;
+    std::vector<std::pair<uint32_t, ComPtr<ID3D11Query>>> cap_counted_;  // each draw's step and samples
     std::unordered_set<const Variant*> cap_shaders_;  // variants whose HLSL this capture wrote
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
@@ -1912,9 +1915,13 @@ void D3D11Backend::BindConstants(const State& s, const DrawConstants& c) {
 void D3D11Backend::Unbind() { binds_ = {}; }
 
 void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
-    if (!s.vs || !s.consts || !s.fetch || !a.count) return;
+    auto skip = [&](const char* why) {
+        if (cap_) CapSkip(cap_, cap_i_++, s, a, why);
+    };
+    if (!s.vs || !s.consts || !s.fetch) return skip("no shader or constants");
+    if (!a.count) return skip("no vertices");
     // a cull of both faces draws nothing
-    if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return;
+    if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     ShaderOptions ps_opt;
@@ -1926,19 +1933,20 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     Variant* vs = EnsureVariant(s.vs, vs_opt, draw_layouts_);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
-    if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
+    if (!vs || (s.ps && !ps)) return skip("shader still building or failed");
+    if (!vs->info.fetches.empty() && !a.streams) return skip("no vertex streams");
     ID3D11VertexShader* vso = VertexShader(*vs);
     ID3D11PixelShader* pso = ps ? PixelShader(*ps) : nullptr;
-    if (!vso || (ps && !pso)) return;
+    if (!vso || (ps && !pso)) return skip("shader failed");
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
     bool exporting = vs->info.memexport || ps_info.memexport;
     ID3D11UnorderedAccessView* exports = exporting ? ExportView(s) : nullptr;
-    if (exporting && !exports) return;
+    if (exporting && !exports) return skip("no memory export stream");
 
     StateKey k;
     Bound bound;
-    if (!BindTargets(s, ps_info, k, bound)) return;
+    if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
     // saving the last target drew passes over what this draw set
     if (cap_ && bound.rt && CapStep(bound.rt)) BindTargets(s, ps_info, k, bound);
     FillKeyStates(s, bound.scale, k);
@@ -1956,7 +1964,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     uint32_t count = 0;
     uint32_t min = 0;
     uint32_t max = 0;
-    if (!UploadIndices(a, topo, count, min, max)) return;
+    if (!UploadIndices(a, topo, count, min, max)) return skip("no indices");
     UploadStreams(a, vs->info, min, max);
     BindTextures(s, vs->info, ShaderStage::Vertex, kVsTextures);
     BindTextures(s, ps_info, ShaderStage::Pixel, kPsTextures);
@@ -1992,7 +2000,14 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(binds_.topology, topo)) ctx_->IASetPrimitiveTopology(topo);
     Unmap();
     if (exports) SetExports(exports);
+    ComPtr<ID3D11Query> counted;
+    D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
+    if (cap_ && SUCCEEDED(dev_->CreateQuery(&qd, &counted))) ctx_->Begin(counted.Get());
     ctx_->DrawIndexed(count, 0, 0);
+    if (counted) {
+        ctx_->End(counted.Get());
+        cap_counted_.emplace_back(cap_i_, counted);
+    }
     if (exports) SetExports(nullptr);
     binds_.valid = true;
     if (cap_) {
@@ -2001,6 +2016,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
         std::fprintf(cap_, "%04u draw prim %u count %u into %ux%u rt %u ds %u vs %p ps %p\n", cap_i_++, a.prim,
                      count, bound.w, bound.h, rt, ds, static_cast<const void*>(vs), static_cast<const void*>(ps));
         CapState(cap_, s);
+        CapCode(cap_, cap_dir_, "vs", *s.vs);
+        if (s.ps) CapCode(cap_, cap_dir_, "ps", *s.ps);
         CapShader(s.vs, vs_opt, vs, draw_layouts_);
         if (s.ps) CapShader(s.ps, ps_opt, ps);
         CapConstants(cap_, "vs", s.consts, vs->info);
@@ -2074,7 +2091,8 @@ void D3D11Backend::ReadExports(uint32_t) {
         ctx_->CopyResource(x.staging.Get(), x.buffer.Get());
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(ctx_->Map(x.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) continue;
-        PackExports(x.stream, static_cast<const uint8_t*>(m.pData));
+        uint32_t written = PackExports(x.stream, static_cast<const uint8_t*>(m.pData));
+        if (cap_) CapExports(cap_, cap_i_++, x.stream, written);
         ctx_->Unmap(x.staging.Get(), 0);
         const UINT unwritten[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
         ctx_->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
@@ -2646,16 +2664,14 @@ void D3D11Backend::ApplySettings() {
 // Capture
 
 void D3D11Backend::StartCapture() {
-    // without XEX_CAPTURE_DIR, beside the exe
-    std::filesystem::path root = diag::CaptureDir();
-    if (root.empty()) root = app::ExeDir() / "captures";
-    cap_dir_ = root / ("frame_" + std::to_string(presents_));
+    cap_dir_ = CaptureFolder(presents_);
     std::error_code ec;
     std::filesystem::create_directories(cap_dir_, ec);
     cap_ = _wfopen((cap_dir_ / "draws.txt").c_str(), L"w");
     cap_i_ = 0;
     cap_rt_ = nullptr;
     cap_shaders_.clear();
+    cap_counted_.clear();
     if (cap_) LOGR("capture: frame %llu into %ls", static_cast<unsigned long long>(presents_), cap_dir_.c_str());
 }
 
@@ -2669,9 +2685,22 @@ void D3D11Backend::FinishCapture(const xenos::TextureFetch& front) {
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         CapSave(r.srv.Get(), 1, false, w, h, "present");
     }
+    CapCounts();
     std::fclose(cap_);
     cap_ = nullptr;
     LOGR("capture: %u steps saved", cap_i_);
+}
+
+void D3D11Backend::CapCounts() {
+    std::vector<std::pair<uint32_t, uint64_t>> draws;
+    for (auto& [step, query] : cap_counted_) {
+        UINT64 passed = 0;
+        HRESULT hr;
+        while ((hr = ctx_->GetData(query.Get(), &passed, sizeof(passed), 0)) == S_FALSE) std::this_thread::yield();
+        if (hr == S_OK) draws.emplace_back(step, passed);
+    }
+    cap_counted_.clear();
+    CapPassed(cap_, draws);
 }
 
 // the frame moves to another colour target: save the one it leaves

@@ -1,6 +1,8 @@
 #include "gpu/capture.h"
 
 #include <cstdarg>
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -42,6 +44,63 @@ void CallLog::Add(const char* fmt, ...) {
         for (const kernel::GuestFrame& f : kernel::GuestStack(*t->ctx, kCallers)) std::fprintf(out_, " %08X", f.returns_to);
     }
     std::fputc('\n', out_);
+}
+
+void CapSkip(std::FILE* out, uint32_t step, const State& s, const DrawArgs& a, const char* why) {
+    auto hash = [](const Shader* sh) { return static_cast<unsigned long long>(sh ? sh->hash : 0); };
+    std::fprintf(out, "%04u skipped draw prim %u count %u, %s: vs code %016llx ps code %016llx\n", step, a.prim, a.count,
+                 why, hash(s.vs), hash(s.ps));
+}
+
+void CapCode(std::FILE* out, const std::filesystem::path& dir, const char* stage, const Shader& s) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(s.hash));
+    std::fprintf(out, "     %s code %s", stage, name);
+    if (s.info.unknown) std::fprintf(out, " instructions left out %u", s.info.unknown);
+    if (s.info.memexport) std::fprintf(out, " exports memory by c%d", s.info.export_stream);
+    std::fputc('\n', out);
+    std::filesystem::path file = dir / "shaders" / (std::string(name) + ".ucode");
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) return;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::vector<uint32_t> code = s.code;
+    for (uint32_t& w : code) w = __builtin_bswap32(w);
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(code.data()), code.size() * 4);
+}
+
+void CapExports(std::FILE* out, uint32_t step, const ExportStream& e, uint32_t written) {
+    std::fprintf(out, "%04u memory exports read: %u of %u elements written at %08X, format %u\n", step, written, e.count,
+                 e.base, e.format);
+}
+
+void CapNotFinite(std::FILE* out, DXGI_FORMAT format, const uint8_t* rows, size_t pitch, size_t row_bytes, uint32_t count) {
+    bool half = format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    size_t size = half ? 2 : 4;
+    uint32_t exponent = half ? 0x7C00 : 0x7F800000;
+    uint64_t bad = 0;
+    size_t first_value = 0;
+    uint32_t first_row = 0;
+    for (uint32_t y = 0; y < count; y++) {
+        for (size_t at = 0; at < row_bytes; at += size) {
+            uint32_t v = 0;
+            std::memcpy(&v, rows + y * pitch + at, size);
+            if ((v & exponent) != exponent) continue;
+            if (!bad++) {
+                first_value = at / size;
+                first_row = y;
+            }
+        }
+    }
+    if (!bad) return;
+    std::fprintf(out, "     %llu values not finite, first in row %u, value %zu\n", static_cast<unsigned long long>(bad),
+                 first_row, first_value);
+}
+
+void CapPassed(std::FILE* out, const std::vector<std::pair<uint32_t, uint64_t>>& draws) {
+    std::fprintf(out, "host samples each draw passed\n");
+    for (auto [step, passed] : draws) {
+        std::fprintf(out, "%04u passed %llu\n", step, static_cast<unsigned long long>(passed));
+    }
 }
 
 }  // namespace gpu

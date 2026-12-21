@@ -85,7 +85,8 @@ ExportStream FindExportStream(const State& s) {
     return e;
 }
 
-void PackExports(const ExportStream& e, const uint8_t* elements) {
+uint32_t PackExports(const ExportStream& e, const uint8_t* elements) {
+    uint32_t written = 0;
     Layout l = LayoutOf(e.format);
     uint32_t bytes = l.Bytes();
     uint8_t* memory = const_cast<uint8_t*>(Guest(0));
@@ -93,6 +94,7 @@ void PackExports(const ExportStream& e, const uint8_t* elements) {
     for (uint32_t i = 0; i < e.count; i++) {
         __m128i element = _mm_loadu_si128(reinterpret_cast<const __m128i*>(elements + size_t(i) * 16));
         if (_mm_movemask_epi8(_mm_cmpeq_epi8(element, unwritten)) == 0xFFFF) continue;
+        written++;
         float v[4];
         _mm_storeu_si128(reinterpret_cast<__m128i*>(v), element);
         if (e.swap) std::swap(v[0], v[2]);
@@ -112,6 +114,7 @@ void PackExports(const ExportStream& e, const uint8_t* elements) {
         uint32_t at = e.base + i * bytes;
         for (uint32_t b = 0; b < bytes; b++) memory[(at + b) ^ e.flip] = out[b];
     }
+    return written;
 }
 
 }  // namespace gpu

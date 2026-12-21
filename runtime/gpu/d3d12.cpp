@@ -1,4 +1,5 @@
 #include "gpu/backend.h"
+#include "gpu/capture.h"
 #include "gpu/compiler.h"
 #include "gpu/ext.h"
 #include "gpu/latency.h"
@@ -92,6 +93,7 @@ constexpr uint32_t kSamplerHeaps = 8;  // a full heap is used again once the GPU
 constexpr uint32_t kRtvCount = 1024;
 constexpr uint32_t kDsvCount = 256;
 constexpr uint32_t kQueryCount = kQuerySlots;
+constexpr uint32_t kCapQueries = 16384;  // draws a capture counts samples for
 constexpr uint32_t kVsTextures = 16;
 constexpr uint32_t kPsTextures = 32;
 constexpr uint32_t kTextureViews = 16384;  // made views kept for copying, started over when full
@@ -966,12 +968,17 @@ private:
                  uint32_t w, uint32_t h, float mul, const std::string& name);
     void CapSave(Target& t, const std::string& name, float mul);
     void CapRaw(Resolved& r, const std::string& name);
+    bool CapQuery();
+    void CapCounts();
     void CapState(const State& s);
     void CapFetch(const uint32_t fetch[6], const xenos::TextureFetch& t);
     void CapShader(const Shader* sh, const ShaderOptions& opt, uint64_t key);
     void CapConstants(const char* stage, const uint8_t* be, const ShaderInfo& info);
     void CapStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
     FILE* cap_ = nullptr;
+    ComPtr<ID3D12QueryHeap> cap_heap_;
+    ComPtr<ID3D12Resource> cap_passed_;
+    std::vector<uint32_t> cap_counted_;  // the step of each query of cap_heap_ the capture used
     std::unordered_set<uint64_t> cap_shaders_;  // variant keys whose HLSL this capture wrote
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
@@ -3493,9 +3500,13 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
 }
 
 void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
-    if (!s.vs || !s.consts || !s.fetch || !a.count) return;
+    auto skip = [&](const char* why) {
+        if (cap_) CapSkip(cap_, cap_i_++, s, a, why);
+    };
+    if (!s.vs || !s.consts || !s.fetch) return skip("no shader or constants");
+    if (!a.count) return skip("no vertices");
     // a cull of both faces draws nothing
-    if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return;
+    if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     // EndDraw on every way out
     struct DrawScope {
         Extension* ext;
@@ -3523,14 +3534,14 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
     if (!vs || (s.ps && !ps)) {
         LeaveOut(s);
-        return;
+        return skip("shader still building or failed");
     }
-    if (!vs->info.fetches.empty() && !a.streams) return;
+    if (!vs->info.fetches.empty() && !a.streams) return skip("no vertex streams");
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
     bool exporting = vs->info.memexport || ps_info.memexport;
     D3D12_GPU_VIRTUAL_ADDRESS exports = exporting ? ExportBuffer(s) : 0;
-    if (exporting && !exports) return;
+    if (exporting && !exports) return skip("no memory export stream");
     // the draw's vertices land in the chunk its vertex view covers
     RingRoom(kDrawUploads, 16);
     BindViews(s, vs->info, ps_info);
@@ -3540,10 +3551,10 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     k.ps = ps ? ps->key : 0;
     Bound bound;
     PipelineKey unbound = k;
-    if (!BindTargets(s, ps_info, k, bound)) return;
+    if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
     if (ext_ && ext_->Bound(*this, s, bound.rt, bound.ds)) {
         k = unbound;
-        if (!BindTargets(s, ps_info, k, bound)) return;
+        if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
     }
     // saving the last target submitted the list this draw's views and targets were set on
     if (cap_ && bound.rt && CapStep(bound.rt)) {
@@ -3563,7 +3574,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
         L().draw_fences = a.fences;
         L().upload_epoch++;
     }
-    if (!UploadIndices(a, topo, count, min, max)) return;
+    if (!UploadIndices(a, topo, count, min, max)) return skip("no indices");
     k.topology = TopologyType(topo);
     bool strip = topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
     // PA_SU_SC_MODE_CNTL multi_prim_ib_ena: strips restart at an all ones index
@@ -3571,7 +3582,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     ID3D12PipelineState* pso = EnsurePipeline(k, *vs, ps);
     if (!pso) {
         Flag(bound, &Target::waited);
-        return;
+        return skip("pipeline still building or failed");
     }
     g_perf.draws++;
     Flag(bound, &Target::drawn);
@@ -3626,7 +3637,13 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(L().binds.pso, pso)) L().cl->SetPipelineState(pso);
     if (Latch(L().binds.topology, topo)) L().cl->IASetPrimitiveTopology(topo);
     if (exports) L().cl->SetGraphicsRootUnorderedAccessView(kRootExports, exports);
+    bool counted = cap_ && CapQuery();
+    if (counted) L().cl->BeginQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
     L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
+    if (counted) {
+        L().cl->EndQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
+        cap_counted_.push_back(cap_i_);
+    }
     L().binds.valid = true;
     if (cap_) {
         uint32_t rt = bound.rt ? bound.rt->surface.base : 0;
@@ -3636,6 +3653,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
                      static_cast<unsigned long long>(k.ps));
         CapState(s);
         if (c.wide_ps) std::fprintf(cap_, "     taps wide %08X blur %08X soft %u\n", c.wide_ps, c.blur_ps, soft);
+        CapCode(cap_, cap_dir_, "vs", *s.vs);
+        if (s.ps) CapCode(cap_, cap_dir_, "ps", *s.ps);
         CapShader(s.vs, vs_opt, k.vs);
         if (s.ps) CapShader(s.ps, ps_opt, k.ps);
         CapConstants("vs", s.consts, vs->info);
@@ -3693,7 +3712,8 @@ void D3D12Backend::ReadExports(uint32_t) {
     WaitFence(fence_value_);
     for (auto& [base, x] : exports_) {
         if (!x.pending) continue;
-        PackExports(x.stream, x.map);
+        uint32_t written = PackExports(x.stream, x.map);
+        if (cap_) CapExports(cap_, cap_i_++, x.stream, written);
         std::memset(x.map, kExportUnwritten, x.stream.Bytes());
         x.pending = false;
     }
@@ -4515,10 +4535,7 @@ void D3D12Backend::Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3
 // Capture
 
 void D3D12Backend::StartCapture() {
-    // without XEX_CAPTURE_DIR, beside the exe
-    std::filesystem::path root = diag::CaptureDir();
-    if (root.empty()) root = app::ExeDir() / "captures";
-    cap_dir_ = root / ("frame_" + std::to_string(presents_));
+    cap_dir_ = CaptureFolder(presents_);
     std::error_code ec;
     std::filesystem::create_directories(cap_dir_, ec);
     cap_ = _wfopen((cap_dir_ / "draws.txt").c_str(), L"w");
@@ -4526,6 +4543,7 @@ void D3D12Backend::StartCapture() {
     cap_rt_ = nullptr;
     cap_ds_ = nullptr;
     cap_shaders_.clear();
+    cap_counted_.clear();
     if (cap_) LOGR("capture: frame %llu into %ls", static_cast<unsigned long long>(presents_), cap_dir_.c_str());
 }
 
@@ -4539,9 +4557,35 @@ void D3D12Backend::FinishCapture(const xenos::TextureFetch& front) {
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         CapSave(r.res.Get(), r.state, r.format, 1, false, w, h, 1, "present");
     }
+    CapCounts();
     std::fclose(cap_);
     cap_ = nullptr;
     LOGR("capture: %u steps saved", cap_i_);
+}
+
+// one more query for a draw's samples; made at the first capture
+bool D3D12Backend::CapQuery() {
+    if (cap_counted_.size() == kCapQueries) return false;
+    if (cap_passed_) return true;
+    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_OCCLUSION, kCapQueries, 0};
+    D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd = BufferDesc(kCapQueries * sizeof(uint64_t));
+    return SUCCEEDED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&cap_heap_))) &&
+           SUCCEEDED(dev_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&cap_passed_)));
+}
+
+void D3D12Backend::CapCounts() {
+    if (cap_counted_.empty()) return;
+    L().cl->ResolveQueryData(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0, UINT(cap_counted_.size()),
+                             cap_passed_.Get(), 0);
+    Submit(true);
+    uint64_t* passed = nullptr;
+    if (FAILED(cap_passed_->Map(0, nullptr, reinterpret_cast<void**>(&passed)))) return;
+    std::vector<std::pair<uint32_t, uint64_t>> draws;
+    for (size_t i = 0; i < cap_counted_.size(); i++) draws.emplace_back(cap_counted_[i], passed[i]);
+    cap_passed_->Unmap(0, nullptr);
+    CapPassed(cap_, draws);
 }
 
 // the frame moves to another colour target: save the one it leaves
@@ -4589,6 +4633,7 @@ void D3D12Backend::CapRaw(Resolved& r, const std::string& name) {
                        std::to_string(uint32_t(r.format)) + ".raw";
     std::ofstream out(cap_dir_ / file, std::ios::binary);
     for (UINT y = 0; y < rows; y++) out.write(reinterpret_cast<const char*>(p + y * fp.Footprint.RowPitch), row_bytes);
+    CapNotFinite(cap_, r.format, p, fp.Footprint.RowPitch, size_t(row_bytes), rows);
     readback->Unmap(0, nullptr);
 }
 

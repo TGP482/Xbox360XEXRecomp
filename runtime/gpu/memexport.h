@@ -23,7 +23,7 @@ constexpr int kExportUnwritten = 0xFF;  // every byte of an element no shader wr
 
 // where the draw's exports go; no count when it has none or the stream is not one the SDK packs
 ExportStream FindExportStream(const State& s);
-// the written elements into guest memory
-void PackExports(const ExportStream& e, const uint8_t* elements);
+// the written elements into guest memory; how many
+uint32_t PackExports(const ExportStream& e, const uint8_t* elements);
 
 }  // namespace gpu

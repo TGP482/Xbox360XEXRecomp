@@ -189,7 +189,7 @@ function(add_xex_modules target config game_dir)
         add_dependencies(${target}_${name} recompile_${target}_${name})
         set_target_properties(${target}_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules)
         add_custom_command(TARGET ${target}_${name} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E rm -f ${XEX_COMPILER_DIR}/work/${target}/modules/${name}/built.txt)
+            COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:${target}_${name}>/${name}_built.txt)
     endforeach()
 endfunction()
 
@@ -261,6 +261,6 @@ function(add_xex_image target xex config partitions game_dir)
     add_dependencies(${target}_code recompile_${target})
     # a stamp from an earlier build on the executable's first start would outrank this DLL
     add_custom_command(TARGET ${target}_code POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E rm -f ${XEX_COMPILER_DIR}/work/${target}/built.txt)
+        COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:${target}_code>/${target}_built.txt)
     add_xex_modules(${target} ${config} ${game_dir})
 endfunction()

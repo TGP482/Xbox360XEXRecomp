@@ -170,7 +170,8 @@ fs::path WorkDir(const Image& image) {
 fs::path CodeDll(const Image& image) {
     return image.module.empty() ? ExeDir() / (image.exe + L".dll") : ExeDir() / "modules" / (image.module + L".dll");
 }
-fs::path StampFile(const Image& image) { return WorkDir(image) / "built.txt"; }
+// beside the DLL, so deleting the compiler folder keeps it
+fs::path StampFile(const Image& image) { return CodeDll(image).replace_extension() += L"_built.txt"; }
 bool IsThisExe(const Image& image) {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);

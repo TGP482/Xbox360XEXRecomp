@@ -6,6 +6,7 @@ For original Xbox games, see [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE
 
 This tool was originally created for porting [Far Cry Instincts: Predator](https://github.com/TGP482/FCIP-XEXRecomp) and was later used to port:
 - [Saints Row](https://github.com/TGP482/SaintsRow-XEXRecomp)
+- [Call of Duty 3](https://github.com/TGP482/CallofDuty3-XEXRecomp)
 
 > [!NOTE]
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.

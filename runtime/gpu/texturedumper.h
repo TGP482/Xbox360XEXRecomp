@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 #include <dxgiformat.h>
@@ -43,6 +44,8 @@ uint64_t Key(const xenos::TextureFetch& t, const Level& top);
 bool WantsDump(uint64_t key);
 // once per key: PNG level 0, or DDS with every level in the format the host holds
 void Dump(uint64_t key, Image img);
+// level 0 of any host format whatever the settings: a PNG where dumps write one, else a DDS
+void Save(const std::filesystem::path& stem, Image img);
 
 // Ready moves the image into out; the first ask starts loading it off the calling thread.
 // None: replacement off, no pack image for key, or its file did not load

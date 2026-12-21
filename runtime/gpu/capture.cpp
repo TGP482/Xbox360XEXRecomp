@@ -5,10 +5,13 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 #include "app/app.h"
 #include "core/diag.h"
+#include "gpu/backend_common.h"
+#include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -24,15 +27,26 @@ void CallLog::Open(const std::filesystem::path& dir) {
     Close();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    std::lock_guard lock(lock_);
     out_ = _wfopen((dir / "calls.txt").c_str(), L"w");
     calls_ = 0;
+    on_ = out_ != nullptr;
 }
 
 void CallLog::Close() {
+    std::lock_guard lock(lock_);
+    on_ = false;
     if (out_) std::fclose(std::exchange(out_, nullptr));
 }
 
+void CallLog::AddPart(const std::string& text) {
+    std::lock_guard lock(lock_);
+    if (out_) std::fprintf(out_, "     %s\n", text.c_str());
+}
+
 void CallLog::Add(const char* fmt, ...) {
+    std::lock_guard lock(lock_);
+    if (!out_) return;
     std::fprintf(out_, "%04u ", calls_++);
     va_list args;
     va_start(args, fmt);
@@ -71,6 +85,28 @@ void CapCode(std::FILE* out, const std::filesystem::path& dir, const char* stage
 void CapExports(std::FILE* out, uint32_t step, const ExportStream& e, uint32_t written) {
     std::fprintf(out, "%04u memory exports read: %u of %u elements written at %08X, format %u\n", step, written, e.count,
                  e.base, e.format);
+}
+
+void CapTexture(const std::filesystem::path& dir, const xenos::TextureFetch& t) {
+    static std::filesystem::path last;
+    static std::unordered_set<std::string> saved;  // of the capture in last, on the render thread
+    if (std::exchange(last, dir) != dir) saved.clear();
+    const xenos::FormatInfo& info = xenos::Info(t.format);
+    if (!t.base || info.convert == xenos::Convert::Unsupported) return;
+    xenos::Level top = xenos::Levels(t)[0];
+    uint64_t end = uint64_t(top.address) + uint64_t(top.pitch_blocks) * top.rows_blocks * info.bytes;
+    if (end > mem::kPhysicalSize || !mem::IsCommitted(mem::VirtualFromPhysical(top.address)) ||
+        !mem::IsCommitted(mem::VirtualFromPhysical(uint32_t(end - 1)))) {
+        return;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "%08X_%ux%u_%u", t.base, t.width, t.height, uint32_t(t.format));
+    if (!saved.insert(name).second) return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir / "textures", ec);
+    texturedumper::Image img{HostTextureFormat(t), t.width, t.height, std::vector<texturedumper::Level>(1)};
+    xenos::LoadLevel(Guest(0), t, top, 0, img.levels[0].px, img.levels[0].pitch);
+    texturedumper::Save(dir / "textures" / name, std::move(img));
 }
 
 void CapNotFinite(std::FILE* out, DXGI_FORMAT format, const uint8_t* rows, size_t pitch, size_t row_bytes, uint32_t count) {

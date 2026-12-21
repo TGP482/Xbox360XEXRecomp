@@ -3682,6 +3682,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
             std::fprintf(cap_, "     tex %u at %08X format %u %ux%u%s\n", i, t.base, uint32_t(t.format), t.width,
                          t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
+            if (!resolve) CapTexture(cap_dir_, t);
         }
         for (uint32_t i = 0; i < vs->info.textures.size(); i++) {
             uint32_t fetch[6];
@@ -3691,6 +3692,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
             std::fprintf(cap_, "     vtex %u fetch %u at %08X format %u %ux%u%s\n", i, vs->info.textures[i].fetch,
                          t.base, uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
+            if (!resolve) CapTexture(cap_dir_, t);
         }
     }
 }

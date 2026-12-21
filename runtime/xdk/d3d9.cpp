@@ -27,6 +27,7 @@
 
 #include "app/app.h"
 #include "gpu/backend.h"
+#include "gpu/capture.h"
 #include "gpu/compiler.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
@@ -1260,6 +1261,33 @@ void KeepUserData(Recorded& r, uint32_t data, uint32_t bytes) {
 }
 
 // a draw on a recording device; the buffers it reads stay the title's until the command buffer ran, as on the console.
+// F3's calls.txt: a draw whose shader object the host never saw made
+void NoteLeftOut(uint32_t dev, const gpu::DrawArgs& a) {
+    if (!gpu::g_calls) return;
+    gpu::g_calls.Add("draw prim %u count %u left out, vertex shader object %08X unknown", a.prim, a.count,
+                     R32(dev + kDevVertexShader));
+}
+
+std::string Describe(const Recorded& r) {
+    auto hash = [](const gpu::Shader* s) { return static_cast<unsigned long long>(s ? s->hash : 0); };
+    char text[128];
+    if (r.op == RecordedOp::Draw) {
+        std::snprintf(text, sizeof(text), "draw prim %u count %u vs %016llx ps %016llx", r.draw.prim, r.draw.count,
+                      hash(r.state.vs), hash(r.state.ps));
+    } else if (r.op == RecordedOp::Clear) {
+        std::snprintf(text, sizeof(text), "clear flags %X colour %g %g %g %g z %g", r.flags, r.color[0], r.color[1],
+                      r.color[2], r.color[3], r.z);
+    } else {
+        std::snprintf(text, sizeof(text), "resolve %u to %08X format %u clear %X", r.resolve.source, r.resolve.dst_base,
+                      r.resolve.dst_format, r.resolve.clear);
+    }
+    return text;
+}
+
+void NoteRecorded(uint32_t buffer, const Recorded& r) {
+    if (gpu::g_calls) gpu::g_calls.Add("record into %08X: %s", buffer, Describe(r).c_str());
+}
+
 // Built in its list, as a Recorded is 14 KB; the list is the recording thread's until the buffer runs.
 void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes,
                 uint32_t up_stride, std::shared_ptr<const Indices> corners) {
@@ -1272,11 +1300,13 @@ void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t 
     PrefetchAhead(*list);
     if (!Snapshot(dev, a, up_data, up_bytes, up_stride, r)) {
         list->DropLast();
+        NoteLeftOut(dev, a);
         return;
     }
     if (up_stride) KeepUserData(r, up_data, up_bytes);
     RectsToQuads(r.draw, r.streams, r.vertices);
     r.corners = std::move(corners);
+    NoteRecorded(buffer, r);
 }
 
 // the device's tiling a recorded command runs in, read under g_lock, and the predication bits its run selects
@@ -1400,9 +1430,18 @@ void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
     }
     for (uint32_t d : recording) FlushVertices(d);
     auto it = g_buffers.find(buffer);
-    if (it == g_buffers.end() || it->second.Now().size() == 0) return;
+    if (it == g_buffers.end() || it->second.Now().size() == 0) {
+        if (gpu::g_calls) gpu::g_calls.Add("run command buffer %08X, nothing recorded into it", buffer);
+        return;
+    }
     std::shared_ptr<Commands> list = it->second.lists[it->second.at];
     size_t size = list->size();
+    if (gpu::g_calls) {
+        gpu::g_calls.Add("run command buffer %08X, %zu calls", buffer, size);
+        for (size_t i = 0; i < size; i++) {
+            if (Selected((*list)[i].predicate, select)) gpu::g_calls.AddPart(Describe((*list)[i]));
+        }
+    }
     RunTiling tiling = TilingNow();
     tiling.select = select;
     Backend()->Run([list, size, tiling, select](gpu::Backend& renderer, uint64_t fences) {
@@ -1511,7 +1550,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     {
         std::lock_guard shader_lock(g_shader_lock);
         ShaderEntry* vs = nullptr;
-        if (!ReadShaders(dev, s, vs)) return;
+        if (!ReadShaders(dev, s, vs)) return NoteLeftOut(dev, a);
         Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
         if (backend->Info(vs->shader).control_points) streams.back() = a.corners;
     }
@@ -1532,6 +1571,7 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     if (!segments || !triangles) {
         static std::atomic<bool> logged = false;
         if (!logged.exchange(true)) LOGR("d3d: tessellated primitive %u, %u cuts, left out", d.prim, segments);
+        if (gpu::g_calls) gpu::g_calls.Add("tessellated draw prim %u count %u left out", d.prim, d.count);
         return;
     }
     std::shared_ptr<const Indices> corners = KeepCorners(d);
@@ -1595,6 +1635,7 @@ void PassFence(uint32_t writeback, uint32_t fence) {
         r.stencil = stencil;
         r.has_rect = rect != nullptr;
         if (rect) r.rect = *rect;
+        NoteRecorded(buffer, r);
         return;
     }
     Backend()->Clear(s, flags, rgba, z, stencil, rect);
@@ -1671,6 +1712,7 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
         rec.predicate = PredicateOf(dev);
         rec.state = s;
         rec.resolve = r;
+        NoteRecorded(buffer, rec);
         return;
     }
     int tile = c.rect ? TileOf(*c.rect) : -1;
@@ -2234,7 +2276,11 @@ HLE_FUNC(D3DDevice_BeginVertices) {
     gpu::DrawArgs d;
     d.prim = a[1];
     d.count = a[2];
-    if (!Snapshot(dev, d, room, bytes, a[3], p.draw)) return room;
+    if (gpu::g_calls) gpu::g_calls.Add("begin vertices prim %u count %u, drawn at the next call", d.prim, d.count);
+    if (!Snapshot(dev, d, room, bytes, a[3], p.draw)) {
+        NoteLeftOut(dev, d);
+        return room;
+    }
     p.buffer = RecordingTo(dev);
     p.ring_at = ring_at;
     p.data = room;
@@ -2272,7 +2318,11 @@ HLE_FUNC(D3DDevice_BeginIndexedVertices) {
     d.index32 = index32;
     // the title's own big endian indices
     d.index_endian = index32 ? 2 : 1;
-    if (!Snapshot(dev, d, room, bytes, stride, p.draw)) return 0;
+    if (gpu::g_calls) gpu::g_calls.Add("begin vertices prim %u count %u, drawn at the next call", d.prim, d.count);
+    if (!Snapshot(dev, d, room, bytes, stride, p.draw)) {
+        NoteLeftOut(dev, d);
+        return 0;
+    }
     p.buffer = RecordingTo(dev);
     p.ring_at = ring_at;
     p.data = room;

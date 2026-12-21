@@ -411,7 +411,7 @@ public:
     void Adopt(Shader& s, const std::string& hlsl) override { inner_->Adopt(s, hlsl); }
 
     void Draw(const State& s, const DrawArgs& a) override {
-        if (calls_) NoteDraw(s, a);
+        if (g_calls) NoteDraw(s, a);
         if (!s.vs) return;
         std::unique_ptr<Command> c = New(Op::Draw);
         const ShaderInfo& vs = inner_->Info(s.vs);
@@ -432,7 +432,7 @@ public:
     }
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override {
-        if (calls_) calls_.Add("clear flags %X colour %g %g %g %g z %g", flags, color[0], color[1], color[2], color[3], z);
+        if (g_calls) g_calls.Add("clear flags %X colour %g %g %g %g z %g", flags, color[0], color[1], color[2], color[3], z);
         std::unique_ptr<Command> c = New(Op::Clear);
         recorded_banks_.Record(s, *c, kNoConstants, kNoFetches);
         c->flags = flags;
@@ -444,17 +444,17 @@ public:
         Push(std::move(c));
     }
     void Resolve(const State& s, const ResolveArgs& r) override {
-        if (calls_) calls_.Add("resolve %u to %08X format %u clear %X", r.source, r.dst_base, r.dst_format, r.clear);
+        if (g_calls) g_calls.Add("resolve %u to %08X format %u clear %X", r.source, r.dst_base, r.dst_format, r.clear);
         std::unique_ptr<Command> c = New(Op::Resolve);
         recorded_banks_.Record(s, *c, kNoConstants, kNoFetches);
         c->resolve = r;
         Push(std::move(c));
     }
     void Copy(const CopyArgs& a) override {
-        if (calls_) {
+        if (g_calls) {
             uint32_t from = xenos::DecodeTextureFetch(a.src).base;
             uint32_t to = xenos::DecodeTextureFetch(a.dst).base;
-            calls_.Add("cpu copies or locks: reads %08X writes %08X", from, to);
+            g_calls.Add("cpu copies or locks: reads %08X writes %08X", from, to);
         }
         std::unique_ptr<Command> c = New(Op::Copy);
         c->copy = a;
@@ -462,19 +462,19 @@ public:
     }
     void ReadExports(uint32_t base) override {
         if (!exports_.count(base)) return;
-        if (calls_) calls_.Add("cpu waits for the memory exports at %08X", base);
+        if (g_calls) g_calls.Add("cpu waits for the memory exports at %08X", base);
         exports_.clear();
         Run([base](Backend& b, uint64_t) { b.ReadExports(base); });
         WaitForRan(recorded_);
     }
     void Present(const uint32_t front[6]) override {
-        bool capture = !calls_ && g_capture.exchange(false);
-        if (calls_) FinishCalls(front);
+        bool capture = !g_calls && g_capture.exchange(false);
+        if (g_calls) FinishCalls(front);
         std::unique_ptr<Command> c = New(Op::Present);
         std::memcpy(c->front, front, sizeof(c->front));
         c->capture = capture;
         // the renderer numbers its frames from its start
-        if (capture) calls_.Open(call_dir_ = CaptureFolder(queued_presents_ - renderer_first_));
+        if (capture) g_calls.Open(call_dir_ = CaptureFolder(queued_presents_ - renderer_first_));
         Push(std::move(c));
         {
             std::unique_lock lock(queue_lock_);
@@ -493,7 +493,7 @@ public:
         Run([ramp = ramp_](Backend& b, uint64_t) { b.SetGamma(ramp.data()); });
     }
     void BeginQuery(uint32_t query) override {
-        if (calls_) calls_.Add("begin query %u", query);
+        if (g_calls) g_calls.Add("begin query %u", query);
         {
             std::lock_guard lock(queue_lock_);
             uint32_t slot = query % kQuerySlots;
@@ -507,7 +507,7 @@ public:
         Push(std::move(c));
     }
     void EndQuery(uint32_t query) override {
-        if (calls_) calls_.Add("end query %u", query);
+        if (g_calls) g_calls.Add("end query %u", query);
         std::unique_ptr<Command> c = New(Op::EndQuery);
         c->query = query;
         uint64_t seq = Push(std::move(c));
@@ -556,7 +556,7 @@ public:
     }
     void Run(std::function<void(Backend&, uint64_t)> job) override {
         // a command buffer the title recorded, whose draws only draws.txt lists
-        if (calls_) calls_.Add("run a job");
+        if (g_calls) g_calls.Add("run a job");
         std::unique_ptr<Command> c = New(Op::Job);
         c->job = std::move(job);
         Push(std::move(c));
@@ -615,19 +615,19 @@ public:
 
 private:
     void NoteDraw(const State& s, const DrawArgs& a) {
-        if (!s.vs) return calls_.Add("draw prim %u count %u without a vertex shader, left out", a.prim, a.count);
+        if (!s.vs) return g_calls.Add("draw prim %u count %u without a vertex shader, left out", a.prim, a.count);
         ExportStream e = FindExportStream(s);
         char exports[64] = "";
         if (e.count) std::snprintf(exports, sizeof(exports), " exports %u to %08X", e.count, e.base);
-        calls_.Add("draw prim %u count %u vs %016llx ps %016llx%s", a.prim, a.count,
+        g_calls.Add("draw prim %u count %u vs %016llx ps %016llx%s", a.prim, a.count,
                    static_cast<unsigned long long>(s.vs->hash), s.ps ? static_cast<unsigned long long>(s.ps->hash) : 0,
                    exports);
     }
 
     // the title stands still here with the frame's calls made, so its memory is what they were made from
     void FinishCalls(const uint32_t front[6]) {
-        calls_.Add("present %08X", xenos::DecodeTextureFetch(front).base);
-        calls_.Close();
+        g_calls.Add("present %08X", xenos::DecodeTextureFetch(front).base);
+        g_calls.Close();
         kernel::WriteState(call_dir_);
     }
 
@@ -968,8 +968,7 @@ private:
     std::atomic<uint64_t> fences_{0};  // passed, by either thread
     uint64_t queued_presents_ = 0;
     uint64_t renderer_first_ = 0;  // queued_presents_ as inner_ started
-    CallLog calls_;                // open for the frame F3 captures
-    std::filesystem::path call_dir_;
+    std::filesystem::path call_dir_;  // where g_calls writes
     uint64_t presents_ = 0;
     uint32_t* signal_where_ = nullptr;  // the last Signal's
     uint32_t signal_value_ = 0;

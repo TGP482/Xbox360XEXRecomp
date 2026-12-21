@@ -651,6 +651,9 @@ bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
     return true;
 }
 
+// a source's effects come after its rate conversion, at the rate of the first voice it sends to
+uint32_t EffectRate(const Voice* to, uint32_t rate) { return to ? to->rate : SnapRate(rate); }
+
 // a null destination names the voice's only send
 Send* FindSend(Voice& v, uint32_t dest) {
     if (!dest) return v.sends.size() == 1 ? &v.sends[0] : nullptr;
@@ -703,6 +706,7 @@ uint64_t SetEffectChain(PPCContext& ctx, const Args& a) {
     uint64_t found = WithVoice(voice, [&](Voice& v) {
         channels = v.channels;
         rate = v.rate;
+        if (v.kind == Kind::Source) rate = EffectRate(v.sends.empty() ? nullptr : Destination(v, v.sends[0]), rate);
         return kOk;
     });
     if (found != kOk) return found;
@@ -1303,7 +1307,14 @@ uint64_t CreateSourceVoice(PPCContext& ctx, const Args& a) {
     uint32_t channels = R16(s.format + kFormatChannels);
     uint32_t rate = R32(s.format + kFormatRate);
     if (!channels || channels > kMaxChannels || !rate) return kInvalidCall;
-    return MakeWithChain(ctx, a[0], s.chain, channels, rate, [&](Engine& e, std::shared_ptr<Chain>& c) {
+    uint32_t effect_rate = rate;
+    WithEngine(a[0], [&](Engine& e) {
+        const Voice* to = e.master;
+        if (s.sends) to = R32(s.sends + kSendsCount) ? FindVoice(R32(R32(s.sends + kSendsList) + kSendVoice)) : nullptr;
+        effect_rate = EffectRate(to, rate);
+        return kOk;
+    });
+    return MakeWithChain(ctx, a[0], s.chain, channels, effect_rate, [&](Engine& e, std::shared_ptr<Chain>& c) {
         return MakeSource(e, s, c);
     });
 }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -232,6 +233,7 @@ void UseHostCores();  // the calling host thread runs on the cores the guest's p
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+std::vector<ObjectRef> WaitsOn(const Thread& t);  // what its kernel wait blocks on, empty while it runs
 
 // files: console paths to host folders or the mounted disc image
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
@@ -268,7 +270,13 @@ bool ExecutableExists(const char* exe);
 inline std::atomic<bool> g_relaunching{false};
 
 // the guest call chain: each frame's back chain at 0(r1), the return address saved 8 bytes below the caller's r1
+struct GuestFrame {
+    uint32_t at;
+    uint32_t returns_to;
+};
+std::vector<GuestFrame> GuestStack(const PPCContext& ctx, int frames);
 void LogGuestStack(PPCContext& ctx, int frames);
+void WriteState(const std::filesystem::path& dir);  // F3: threads.txt, memory.txt and memory.bin
 uint32_t CurrentProcessor();  // hardware thread 0 to 5 the current guest thread runs on
 
 }  // namespace kernel

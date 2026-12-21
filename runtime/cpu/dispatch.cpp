@@ -371,17 +371,23 @@ uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t co
     return result;
 }
 
-void LogGuestStack(PPCContext& ctx, int frames) {
-    LOGE("  r1 %08X lr %08X ctr %08X r3 %08X r4 %08X r5 %08X r6 %08X", uint32_t(ctx.r[1]), uint32_t(ctx.lr),
-         uint32_t(ctx.ctr), uint32_t(ctx.r[3]), uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+std::vector<GuestFrame> GuestStack(const PPCContext& ctx, int frames) {
+    std::vector<GuestFrame> out;
     uint32_t sp = uint32_t(ctx.r[1]);
     for (int i = 0; i < frames && mem::IsCommitted(sp); i++) {
         uint32_t back = R32(sp);
         if (back <= sp || !mem::IsCommitted(back - 8)) break;
         uint32_t ret = R32(back - 8);
-        if (dispatch::InCode(ret)) LOGE("  frame %08X returns to %08X", back, ret);
+        if (dispatch::InCode(ret)) out.push_back({back, ret});
         sp = back;
     }
+    return out;
+}
+
+void LogGuestStack(PPCContext& ctx, int frames) {
+    LOGE("  r1 %08X lr %08X ctr %08X r3 %08X r4 %08X r5 %08X r6 %08X", uint32_t(ctx.r[1]), uint32_t(ctx.lr),
+         uint32_t(ctx.ctr), uint32_t(ctx.r[3]), uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+    for (const GuestFrame& f : GuestStack(ctx, frames)) LOGE("  frame %08X returns to %08X", f.at, f.returns_to);
 }
 
 }  // namespace kernel

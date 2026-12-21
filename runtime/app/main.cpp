@@ -23,6 +23,7 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/capture.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 
@@ -70,7 +71,14 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
 }
 
 void DumpThreads() {
-    gpu::g_capture = true;
+    // a title that presented nothing since the last F3 hangs: no frame will take its state
+    if (gpu::g_capture.exchange(true)) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t name[32];
+        swprintf(name, 32, L"hang_%02u.%02u.%02u", t.wHour, t.wMinute, t.wSecond);
+        kernel::WriteState(gpu::CaptureFolder(0).parent_path() / name);
+    }
     for (auto& t : kernel::Threads()) {
         if (!t->ctx) continue;
         LOGR("thread %X", t->id);
@@ -129,7 +137,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {
         case WM_KEYDOWN:
-            if (wp == VK_F3) {
+            if (wp == VK_F3 && !(HIWORD(lp) & KF_REPEAT)) {
                 DumpThreads();
                 if (diag::kDebug) WriteCrashDump(nullptr);  // host stacks too, for hangs
             }

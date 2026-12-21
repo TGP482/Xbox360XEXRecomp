@@ -184,6 +184,21 @@ bool IsCommitted(uint32_t va) {
     return g_committed[va >> 12] != 0;
 }
 
+void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    constexpr uint32_t kEnd = kPhysical64k + kPhysicalSize;
+    uint32_t first = 0;
+    for (uint32_t va = kPage; va <= kEnd; va += kPage) {
+        bool on = va < kEnd && IsCommitted(va);
+        if (on && !first) first = va;
+        // a run ends where the windows start, as nothing maps across
+        if (first && (!on || va == kPhysical64k)) {
+            if (va > first) run(first, va - first);
+            first = on ? va : 0;
+        }
+    }
+}
+
 // first fit allocator over a guest range
 class Ranges {
 public:

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <optional>
 #include <queue>
 #include <thread>
@@ -290,6 +291,16 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
             queued.w.cv.wait_for(lock, milliseconds(50));
         }
     }
+}
+
+std::vector<ObjectRef> WaitsOn(const Thread& t) {
+    std::lock_guard<std::mutex> lock(g_dispatch);
+    std::vector<ObjectRef> out;
+    for (const Waiter* w : g_waiters) {
+        if (w->me != t.id) continue;
+        std::copy_if(w->objs.begin(), w->objs.end(), std::back_inserter(out), [](const ObjectRef& o) { return !!o; });
+    }
+    return out;
 }
 
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {

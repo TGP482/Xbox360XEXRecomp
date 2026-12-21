@@ -106,7 +106,7 @@ extern const char kHdr10Hlsl[];
 // GameInfo::frame_colour as three float4 rows, the first w 1; false leaves rows as they were
 bool FrameColour(float rows[12]);
 
-// F3: save the next frame, every draw and target, under diag::CaptureDir
+// F3: save the next frame, every draw and target, under diag::CaptureDir; stays set while the title presents nothing
 inline std::atomic<bool> g_capture{false};
 
 }  // namespace gpu

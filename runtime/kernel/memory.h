@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 
 // The 360's 4 GB address space, laid out as the console's kernel lays it out for a title.
 namespace mem {
@@ -41,6 +42,8 @@ bool Commit(uint32_t va, uint32_t size);
 void Decommit(uint32_t va, uint32_t size);
 bool IsCommitted(uint32_t va);
 bool InPhysical(uint32_t va);
+// the runs of committed pages in address order, physical memory in the 64 KB window; none goes before it returns
+void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run);
 
 // virtual space, NTSTATUS results
 uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t protect);

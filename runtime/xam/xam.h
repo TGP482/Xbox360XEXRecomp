@@ -90,7 +90,8 @@ struct Achievement {
 };
 // the XUserWriteAchievements message of XMsgStartIORequest, false for any other message
 bool AchievementsMessage(uint32_t message, uint32_t args, uint32_t& result);
-std::vector<Achievement> Achievements();  // the SPA's order
+// the SPA's order, its texts UTF-8 in a console language (app::Language), English where the SPA lacks it
+std::vector<Achievement> Achievements(uint32_t language = 1);
 std::vector<uint8_t> AchievementImage(uint32_t image);  // the PNG, empty if the SPA has none
 std::vector<uint16_t> TakeUnlocked();  // ids unlocked since the last call
 void ResetAchievements();

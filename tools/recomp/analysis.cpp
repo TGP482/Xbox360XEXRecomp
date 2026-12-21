@@ -127,13 +127,21 @@ struct Regs {
 
 Value Fresh(const Insn& i) { return Value::Symbol(Mix(i.addr, 0xF00D)); }
 
+// a value loaded from a table can itself be a switch variable
+Value AsIndex(const Value& v) {
+    if (v.kind != Value::kEntry || v.relative) return v;
+    Value index = Value::Symbol(Mix(v.id, v.value));
+    index.scale = 1u << v.shift;
+    return index;
+}
+
 Value TableLoad(const Value& a, const Value& b, uint32_t size, const Insn& i) {
-    const Value* table = a.kind == Value::kConst ? &a : &b;
-    const Value* index = a.kind == Value::kConst ? &b : &a;
-    if (table->kind != Value::kConst || index->kind != Value::kSymbol) return Fresh(i);
-    Value e = *index;
+    const Value& table = a.kind == Value::kConst ? a : b;
+    Value index = AsIndex(a.kind == Value::kConst ? b : a);
+    if (table.kind != Value::kConst || index.kind != Value::kSymbol) return Fresh(i);
+    Value e = index;
     e.kind = Value::kEntry;
-    e.value = table->value;
+    e.value = table.value;
     e.size = size;
     return e;
 }
@@ -233,9 +241,11 @@ void Step(Regs& s, const Insn& i) {
             }
             break;
         }
-        case Op::cmpli:
-            if (s.r[i.Ra()].kind == Value::kSymbol && s.r[i.Ra()].scale == 1) s.bounds[s.r[i.Ra()].id] = i.Uimm();
+        case Op::cmpli: {
+            Value v = AsIndex(s.r[i.Ra()]);
+            if (v.kind == Value::kSymbol && v.scale == 1) s.bounds[v.id] = i.Uimm();
             return;
+        }
         case Op::lwzx:
             s.r[i.Rt()] = TableLoad(s.Base(i.Ra()), s.r[i.Rb()], 4, i);
             return;

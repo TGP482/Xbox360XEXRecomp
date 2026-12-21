@@ -263,7 +263,8 @@ struct Voice {
     audio::WmaDecoder::Format wma_format{};
     uint32_t packet_bytes = 0;
     std::vector<int16_t> pcm;
-    uint32_t packet = 0;  // the next to decode
+    uint32_t packet = 0;         // the next to decode
+    std::vector<Event> flushed;  // buffer ends of flushed buffers, run at the next pass
 };
 
 // a change made with an operation set other than 0, waiting for CommitChanges
@@ -295,8 +296,10 @@ struct Engine {
 std::mutex g_lock;
 std::unordered_map<uint32_t, std::unique_ptr<Engine>> g_engines;  // by the guest object
 std::unordered_map<uint32_t, std::unique_ptr<Voice>> g_voices;
-std::vector<Event> g_flushed;  // buffer ends of flushed buffers, run at the next pass
-std::vector<std::shared_ptr<Chain>> g_retired;  // chains of destroyed voices, unlocked and released at the next pass
+// as in the library, a title may free its effects and callbacks once the call that drops them returns: the mixer holds
+// the first around effects and voice callbacks, the second around engine callbacks, both taken before g_lock
+std::recursive_mutex g_pass_lock;
+std::recursive_mutex g_callback_lock;
 std::once_flag g_started;
 
 Engine* FindEngine(uint32_t object) {
@@ -529,10 +532,9 @@ uint32_t PrepareChain(PPCContext& ctx, uint32_t chain, uint32_t channels, uint32
     return kOk;
 }
 
-// the chain's initial states with it; the old chain is released at the next pass
-void SetChain(Voice& v, std::shared_ptr<Chain> c, uint32_t chain) {
-    if (v.chain) g_retired.push_back(v.chain);
-    v.chain = std::move(c);
+// the chain's initial states with it; the old chain comes back in c
+void SetChain(Voice& v, std::shared_ptr<Chain>& c, uint32_t chain) {
+    std::swap(v.chain, c);
     v.effects.clear();
     uint32_t list = chain ? R32(chain + kChainDescriptors) : 0;
     for (size_t i = 0; v.chain && i < v.chain->effects.size(); i++)
@@ -608,15 +610,17 @@ void FreeVoice(Voice& v) {
     for (Voice* o : e.order) std::erase_if(o->sends, [&](const Send& s) { return s.voice == v.object; });
     if (e.master == &v) e.master = nullptr;
     std::erase_if(e.deferred_parameters, [&](const DeferredParameters& d) { return d.voice == v.object; });
-    if (v.chain) g_retired.push_back(v.chain);
     uint32_t object = v.object;
     g_voices.erase(object);
     mem::FreeSystem(object);
 }
 
-// the engine's voices go with it
-void FreeEngine(Engine& e) {
-    while (!e.order.empty()) FreeVoice(*e.order.back());
+// the engine's voices go with it, their chains into the list
+void FreeEngine(Engine& e, std::vector<std::shared_ptr<Chain>>& chains) {
+    while (!e.order.empty()) {
+        chains.push_back(e.order.back()->chain);
+        FreeVoice(*e.order.back());
+    }
     uint32_t object = e.object;
     g_engines.erase(object);
     mem::FreeSystem(object);
@@ -689,7 +693,8 @@ uint64_t SetOutputVoices(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, chain): the effects are locked at the voice's input outside g_lock, as their code runs
+// (voice, chain): the effects are locked at the voice's input outside g_lock, as their code runs; the old ones are
+// released before it returns
 uint64_t SetEffectChain(PPCContext& ctx, const Args& a) {
     uint32_t voice = a[0];
     uint32_t chain = a[1];
@@ -707,7 +712,10 @@ uint64_t SetEffectChain(PPCContext& ctx, const Args& a) {
         SetChain(v, c, chain);
         return kOk;
     });
-    if (hr != kOk && c) ReleaseChain(ctx, *c);
+    if (c) {
+        std::lock_guard pass(g_pass_lock);
+        ReleaseChain(ctx, *c);
+    }
     return hr;
 }
 
@@ -890,11 +898,17 @@ uint64_t GetOutputMatrix(PPCContext&, const Args& a) {
     });
 }
 
-uint64_t DestroyVoice(PPCContext&, const Args& a) {
-    return WithVoice(a[0], [](Voice& v) {
+// no effect or callback of the voice runs once it returns
+uint64_t DestroyVoice(PPCContext& ctx, const Args& a) {
+    std::lock_guard pass(g_pass_lock);
+    std::shared_ptr<Chain> c;
+    uint64_t hr = WithVoice(a[0], [&](Voice& v) {
+        c = v.chain;
         FreeVoice(v);
         return kOk;
     });
+    if (c) ReleaseChain(ctx, *c);
+    return hr;
 }
 
 PPCFunc* const kVoiceSlots[] = {
@@ -996,7 +1010,7 @@ uint64_t FlushSourceBuffers(PPCContext&, const Args& a) {
     return WithSource(a[0], [](Voice& v) {
         size_t keep = v.started && !v.buffers.empty() && v.buffers.front().started ? 1 : 0;
         for (size_t i = keep; i < v.buffers.size() && v.callback; i++)
-            g_flushed.push_back({v.callback, kOnBufferEnd, v.buffers[i].context});
+            v.flushed.push_back({v.callback, kOnBufferEnd, v.buffers[i].context});
         v.buffers.resize(keep);
         if (!keep) ResetDecoder(v);
         return kOk;
@@ -1157,12 +1171,18 @@ uint64_t AddRef(PPCContext&, const Args& a) {
 }
 
 // the count left; the engine and its voices go at 0
-uint64_t Release(PPCContext&, const Args& a) {
-    std::lock_guard lock(g_lock);
-    Engine* e = FindEngine(a[0]);
-    if (!e) return 0;
-    if (--e->refs) return e->refs;
-    FreeEngine(*e);
+uint64_t Release(PPCContext& ctx, const Args& a) {
+    std::scoped_lock idle(g_pass_lock, g_callback_lock);
+    std::vector<std::shared_ptr<Chain>> chains;
+    {
+        std::lock_guard lock(g_lock);
+        Engine* e = FindEngine(a[0]);
+        if (!e) return 0;
+        if (--e->refs) return e->refs;
+        FreeEngine(*e, chains);
+    }
+    for (auto& c : chains)
+        if (c) ReleaseChain(ctx, *c);
     return 0;
 }
 
@@ -1194,6 +1214,7 @@ uint64_t RegisterForCallbacks(PPCContext&, const Args& a) {
 }
 
 uint64_t UnregisterForCallbacks(PPCContext&, const Args& a) {
+    std::lock_guard calling(g_callback_lock);
     uint32_t callback = a[1];
     return WithEngine(a[0], [&](Engine& e) {
         auto it = std::find(e.callbacks.begin(), e.callbacks.end(), callback);
@@ -1238,7 +1259,7 @@ bool MakeWma(Voice& v, uint32_t format, uint16_t tag) {
 }
 
 // a PCM, XMA2 or WMA source voice; nothing is made when the format or sends are not ones it takes
-uint64_t MakeSource(Engine& e, const SourceArgs& s, std::shared_ptr<Chain> chain) {
+uint64_t MakeSource(Engine& e, const SourceArgs& s, std::shared_ptr<Chain>& chain) {
     uint32_t channels = R16(s.format + kFormatChannels);
     uint32_t rate = R32(s.format + kFormatRate);
     uint16_t tag = R16(s.format + kFormatTag);
@@ -1259,7 +1280,7 @@ uint64_t MakeSource(Engine& e, const SourceArgs& s, std::shared_ptr<Chain> chain
     }
     v->callback = s.callback;
     v->max_ratio = std::max(s.max_ratio, kMinFrequencyRatio);
-    SetChain(*v, std::move(chain), s.chain);
+    SetChain(*v, chain, s.chain);
     W32(s.out, v->object);
     return kOk;
 }
@@ -1306,7 +1327,7 @@ uint64_t CreateSubmixVoice(PPCContext& ctx, const Args& a) {
             return kInvalidCall;
         }
         v->stage = stage;
-        SetChain(*v, std::move(c), chain);
+        SetChain(*v, c, chain);
         W32(out, v->object);
         return kOk;
     });
@@ -1325,7 +1346,7 @@ uint64_t CreateMasteringVoice(PPCContext& ctx, const Args& a) {
     return MakeWithChain(ctx, a[0], chain, channels, rate, [&](Engine& e, std::shared_ptr<Chain>& c) {
         Voice* v = NewVoice(e, Kind::Master, channels, rate, flags);
         if (!v) return kOutOfMemory;
-        SetChain(*v, std::move(c), chain);
+        SetChain(*v, c, chain);
         e.master = v;
         W32(out, v->object);
         return kOk;
@@ -1651,19 +1672,8 @@ std::vector<uint32_t> StartedEngines() {
     return list;
 }
 
-// chains of voices gone since the last pass, unlocked and released by the mixer, which no longer runs them
-void ReleaseRetired(PPCContext& ctx) {
-    std::vector<std::shared_ptr<Chain>> retired;
-    {
-        std::lock_guard lock(g_lock);
-        retired.swap(g_retired);
-    }
-    for (auto& c : retired) ReleaseChain(ctx, *c);
-}
-
-// the guest callbacks a pass makes before and after it mixes
+// the voice callbacks a pass makes before and after it mixes
 struct PassCalls {
-    std::vector<uint32_t> engines;
     std::vector<Event> voice_start;
     std::vector<uint32_t> voice_end;
 };
@@ -1673,7 +1683,6 @@ PassCalls Calls() {
     PassCalls p;
     for (auto& [object, e] : g_engines) {
         if (!e->started) continue;
-        p.engines.insert(p.engines.end(), e->callbacks.begin(), e->callbacks.end());
         for (Voice* v : e->order) {
             if (v->kind != Kind::Source || !v->started || !v->callback) continue;
             p.voice_start.push_back({v->callback, kOnVoicePassStart, BytesRequired(*v)});
@@ -1687,20 +1696,41 @@ void Notify(PPCContext& ctx, const std::vector<uint32_t>& callbacks, uint32_t sl
     for (uint32_t cb : callbacks) CallGuest(ctx, R32(R32(cb) + slot), {cb});
 }
 
+void NotifyEngines(PPCContext& ctx, uint32_t slot) {
+    std::lock_guard calling(g_callback_lock);
+    std::vector<uint32_t> callbacks;
+    {
+        std::lock_guard lock(g_lock);
+        for (auto& [object, e] : g_engines)
+            if (e->started) callbacks.insert(callbacks.end(), e->callbacks.begin(), e->callbacks.end());
+    }
+    Notify(ctx, callbacks, slot);
+}
+
 void Run(PPCContext& ctx, const std::vector<Event>& events) {
     for (const Event& e : events) CallGuest(ctx, R32(R32(e.callback) + e.slot), {e.callback, e.arg});
 }
 
-// a pass of every started engine; callbacks and effects run without g_lock, as titles call the engine in them
-void MixPass(PPCContext& ctx, float* out) {
-    ReleaseRetired(ctx);
+// every voice's flushed buffer ends
+std::vector<Event> TakeFlushed() {
+    std::vector<Event> events;
+    for (auto& [object, e] : g_engines) {
+        for (Voice* v : e->order) {
+            events.insert(events.end(), v->flushed.begin(), v->flushed.end());
+            v->flushed.clear();
+        }
+    }
+    return events;
+}
+
+void MixVoices(PPCContext& ctx, float* out) {
+    std::lock_guard pass(g_pass_lock);
     PassCalls calls = Calls();
-    Notify(ctx, calls.engines, kOnPassStart);
     Run(ctx, calls.voice_start);
     std::vector<Event> events;
     {
         std::unique_lock lock(g_lock);
-        events.swap(g_flushed);
+        events = TakeFlushed();
         std::fill(out, out + kPassFrames * kMasterChannels, 0.0f);
         for (uint32_t engine : StartedEngines()) {
             ProcessEngine(ctx, lock, engine, events);
@@ -1709,7 +1739,13 @@ void MixPass(PPCContext& ctx, float* out) {
     }
     Run(ctx, events);
     Notify(ctx, calls.voice_end, kOnVoicePassEnd);
-    Notify(ctx, calls.engines, kOnPassEnd);
+}
+
+// a pass of every started engine; callbacks and effects run without g_lock, as titles call the engine in them
+void MixPass(PPCContext& ctx, float* out) {
+    NotifyEngines(ctx, kOnPassStart);
+    MixVoices(ctx, out);
+    NotifyEngines(ctx, kOnPassEnd);
 }
 
 // a pass at a time into the host's voice, keeping a few queued; the clock paces it without a device

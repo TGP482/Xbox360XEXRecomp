@@ -902,8 +902,11 @@ private:
         float scale = 1;
         Target* rt = nullptr;  // the first colour target
         Target* ds = nullptr;
+        Target* color[4] = {};  // each colour target bound
     };
     bool BindTargets(const State& s, const ShaderInfo& ps, PipelineKey& k, Bound& b);
+    static void Flag(const Bound& b, bool Target::*flag);
+    void LeaveOut(const State& s);
     void FillDrawConstants(const State& s, const Bound& b, DrawConstants& c) const;
     Rect GuestScissor(const State& s, uint32_t w, uint32_t h) const;
     D3D12_RECT HostRect(const Rect& r, float scale) const;
@@ -2790,6 +2793,7 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
         ApplySpanClear(*t);
         Transition(t->res.Get(), t->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!b.rt) b.rt = t;
+        b.color[i] = t;
         k.rt_formats[i] = t->fmt;
         while (count < i) {
             k.rt_formats[count] = kNullRtvFormat;
@@ -2817,6 +2821,22 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
         L().cl->OMSetRenderTargets(count, count ? rtv : nullptr, FALSE, ds ? &dsv : nullptr);
     }
     return true;
+}
+
+// drawn or waited, set on every target the draw has bound
+void D3D12Backend::Flag(const Bound& b, bool Target::*flag) {
+    for (Target* t : b.color) {
+        if (t) t->*flag = true;
+    }
+    if (b.ds) b.ds->*flag = true;
+}
+
+// a draw left out while its shaders build: its targets wait, and Resolve copies none that only waited
+void D3D12Backend::LeaveOut(const State& s) {
+    static const ShaderInfo kNoPixelShader;
+    PipelineKey k;
+    Bound b;
+    if (BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, b)) Flag(b, &Target::waited);
 }
 
 // the title's viewport over a w x h target: window = ndc * scale + offset, mapped to the host's ndc
@@ -3483,7 +3503,11 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
-    if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
+    if (!vs || (s.ps && !ps)) {
+        LeaveOut(s);
+        return;
+    }
+    if (!vs->info.fetches.empty() && !a.streams) return;
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
     // the draw's vertices land in the chunk its vertex view covers
@@ -3524,8 +3548,12 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     // PA_SU_SC_MODE_CNTL multi_prim_ib_ena: strips restart at an all ones index
     if (strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1)) k.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
     ID3D12PipelineState* pso = EnsurePipeline(k, *vs, ps);
-    if (!pso) return;
+    if (!pso) {
+        Flag(bound, &Target::waited);
+        return;
+    }
     g_perf.draws++;
+    Flag(bound, &Target::drawn);
 
     DrawConstants c{};
     FillDrawConstants(s, bound, c);
@@ -3694,7 +3722,13 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         std::snprintf(name, sizeof(name), "%04u_resolve_%08X", cap_i_++, r.dst_base);
         CapSave(*src, name, 1);
     }
-    if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && r.dst_level < r.dst_levels) {
+    // every draw into it since its last resolve waited on a shader: the texture keeps what it holds
+    bool fresh = src && (src->drawn || !src->waited);
+    if (src) {
+        src->drawn = false;
+        src->waited = false;
+    }
+    if (fresh && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && r.dst_level < r.dst_levels) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
         DXGI_FORMAT host = fi.host;
@@ -3710,7 +3744,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         if (cap_ && dst.res) CapRaw(dst, std::to_string(cap_i_ - 1) + "_raw_" + std::to_string(r.dst_base));
         auto read = cpu_reads_.find(r.dst_base);
         if (read != cpu_reads_.end()) ReadBackResolve(read->second, dst);
-    } else if (src) {
+    } else if (fresh) {
         static bool logged = false;
         if (!std::exchange(logged, true)) LOGR("D3D12: resolve to format %u left out", r.dst_format);
     }

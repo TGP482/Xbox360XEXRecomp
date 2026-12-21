@@ -49,6 +49,8 @@ struct Target {
     uint64_t tag = ~0ull;  // the extension's
     uint32_t draws = 0;       // since its last resolve
     uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
+    bool drawn = false;   // since its last resolve
+    bool waited = false;  // a draw into it was left out since then, its shaders still building
 };
 
 // what the renderer lends an extension, on the thread that draws

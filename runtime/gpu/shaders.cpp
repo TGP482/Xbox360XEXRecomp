@@ -281,8 +281,9 @@ enum : uint32_t { kDim1D = 0, kDim2D = 1, kDim3D = 2, kDimCube = 3 };
 constexpr uint32_t kExportPosition = 62;
 constexpr uint32_t kExportPointSize = 63;  // x the point's diameter
 constexpr uint32_t kExportDepth = 61;
-constexpr uint32_t kMemExportFirst = 32;
-constexpr uint32_t kMemExportLast = 37;
+constexpr uint32_t kExportAddress = 32;
+constexpr uint32_t kExportData = 33;  // to 37
+constexpr uint32_t kExportDataCount = 5;
 constexpr uint32_t kInterpolators = 16;
 constexpr uint32_t kColorTargets = 4;
 
@@ -536,6 +537,24 @@ static float oDepth;
 
 )";
 
+// a memory export's element as four floats, which the CPU packs in the stream's format (memexport.h); the address holds
+// 2^23 plus the index in y, and the count in w
+const char* kExportPrelude = R"(RWByteAddressBuffer g_exports : register(u0, space3);
+static float4 g_export_at;
+static float4 g_export_data[5];
+void Export(uint i) {
+    uint index = asuint(g_export_at.y) - 0x4B000000 + i;
+    if (index < (asuint(g_export_at.w) & 0x7FFFFF)) g_exports.Store4(index * 16, asuint(g_export_data[i]));
+}
+
+)";
+
+const char* kNoExportPrelude = R"(static float4 g_export_at;
+static float4 g_export_data[5];
+void Export(uint i) {}
+
+)";
+
 // a motion vertex shader runs again over last frame's constants, holds its position still in the world or on screen,
 // or leaves it to the renderer's reprojection of the depth
 const char* kMotionPrelude = R"(cbuffer PrevConsts : register(b5) { float4 cp[256]; };
@@ -619,6 +638,7 @@ private:
     void EmitVertexFetch(const Fetch& f, uint32_t address);
     void EmitTextureFetch(const Fetch& f);
     void EmitExport(const Alu& a, bool vector, bool scalar);
+    void NoteExportStream(const Alu& a);
     void EmitWrite(const std::string& dst, uint32_t swizzle, const char* src);
     void NoteWrite(uint32_t reg, bool rel, bool x);
 
@@ -669,6 +689,7 @@ private:
     uint32_t coords_kept_ = 0;  // textures whose fetches keep their coordinates in g_tc<i>
     bool weighted_ = false;     // a getWeights of a flagged texture came before
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
+    bool exports_memory_ = false;
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
     uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
     bool full_rounded_ = false;     // and its index rounding
@@ -1025,8 +1046,13 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
         if (a.VectorMask() & 1) Line(a.ScalarMask() & 1 ? "oDepth = 1;" : "oDepth = vt.x;");
         else if (a.ScalarMask() & 1) Line("oDepth = st;");
         return;
+    } else if (d == kExportAddress) {
+        exports_memory_ = true;
+        target = "g_export_at";
+        NoteExportStream(a);
+    } else if (d >= kExportData && d < kExportData + kExportDataCount) {
+        target = F("g_export_data[%u]", d - kExportData);
     } else {
-        if (d >= kMemExportFirst && d <= kMemExportLast) info_.memexport = true;
         return;
     }
     uint32_t vm = vector ? a.VectorMask() : 0;
@@ -1039,6 +1065,14 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
         else if (vm & bit) Line(F("%s.%c = vt.%c;", target.c_str(), kComp[i], kComp[i]));
         else if (sm & bit) Line(F("%s.%c = st;", target.c_str(), kComp[i]));
     }
+    if (d >= kExportData && d < kExportData + kExportDataCount) Line(F("Export(%u);", d - kExportData));
+}
+
+// the title writes the address as an index plus its stream's constant
+void Translator::NoteExportStream(const Alu& a) {
+    if (a.VectorOp() != kMulAdd || a.IsReg(3)) return;
+    int slot = !(a.IsReg(1) && a.IsReg(2));
+    if (!a.ConstRel(slot) && info_.export_stream < 0) info_.export_stream = int16_t(a.Reg(3));
 }
 
 // dst.c = src's selected component per the fetch's 3 bit selects: 0 to 3, 4 and 6 zero, 5 one, 7 leaves it
@@ -1383,6 +1417,11 @@ std::string Translator::Head() const {
     if (Spirv() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, "t0");
     if (Spirv() && Pixel()) s.replace(s.find("register(b0)"), 12, F("register(b%u)", kSpirvPixelFloats));
     s += stage;
+    if (exports_memory_) {
+        std::string exports = info_.memexport ? kExportPrelude : kNoExportPrelude;
+        if (Dxbc() && info_.memexport) exports.replace(exports.find("u0, space3"), 10, F("u%u", kDxbcExportSlot));
+        s += exports;
+    }
     s += R"(static bool pn;
 static bool pn_set;
 static int a0n;
@@ -1603,7 +1642,10 @@ POut main(PIn i) {
     // console hands them over
     if (opt_.vpos_reg >= 0) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
-        s += "    if (g_vpos_scale < 1) vpos = max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0);\n";
+        // a memory export's index comes from whole title pixels
+        if (!info_.memexport) {
+            s += "    if (g_vpos_scale < 1) vpos = max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0);\n";
+        }
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }
     if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
@@ -1648,6 +1690,8 @@ std::string Translator::Translate() {
     if (branches) plain_ = false;
     if (!Pixel()) PositionConstants();
     info_.kills = body_.find("Kill(") != std::string::npos;
+    info_.memexport = exports_memory_ && info_.export_stream >= 0;
+    if (exports_memory_ && !info_.memexport) info_.unknown++;
     if (info_.control_points) info_.fetches.push_back({UINT16_MAX, 0, 0, true});
     std::string prev = opt_.motion && !Pixel() ? "\nvoid RunPrev() {\n" + PrevBody(body_) + "}\n" : "";
     return Head() + "\nvoid Run() {\n" + body_ + "}\n" + prev + Entry();

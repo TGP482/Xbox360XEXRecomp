@@ -6,6 +6,7 @@
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 #include "gpu/latency.h"
+#include "gpu/memexport.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/vulkan_api.h"
@@ -545,6 +546,13 @@ struct CpuRead {
     uint32_t next = 0;
 };
 
+// a stream of memory exports, in memory the GPU writes and the CPU reads in place
+struct Exports {
+    ExportStream stream;
+    Buffer buffer;
+    bool pending = false;  // drawn to since its elements went to guest memory
+};
+
 // a translation of the title's microcode for one set of options
 struct Variant {
     ShaderInfo info;
@@ -819,6 +827,7 @@ public:
                const Rect* rect) override;
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
+    void ReadExports(uint32_t base) override;
     void Present(const uint32_t front[6]) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
@@ -976,6 +985,7 @@ private:
     void LatchCpuRead(const uint32_t fetch[6]);
     void ReadBackResolve(CpuRead& read, Resolved& from);
     void LandCpuReads();
+    VkDescriptorSet ExportSet(const State& s);
     void RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat dst_format, VkImageView src,
                  const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1,
                  uint32_t level = 0);
@@ -1034,7 +1044,8 @@ private:
     VkDeviceSize ssbo_align_ = 16;
     uint32_t max_size_ = 16384;
 
-    VkDescriptorSetLayout draw_layouts_[3] = {};  // the draw's constants, the vertex stage's, the pixel stage's
+    // the draw's constants, the vertex stage's, the pixel stage's, memory exports
+    VkDescriptorSetLayout draw_layouts_[4] = {};
     VkPipelineLayout draw_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout pass_set_ = VK_NULL_HANDLE;  // pushed
     VkPipelineLayout pass_layout_ = VK_NULL_HANDLE;
@@ -1106,6 +1117,7 @@ private:
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
+    std::unordered_map<uint32_t, Exports> exports_;    // by address
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
     std::vector<Variant*> moduled_;  // variants holding this device's modules
     std::shared_ptr<PipelineBuilds> builds_ = std::make_shared<PipelineBuilds>();
@@ -1237,6 +1249,7 @@ VulkanBackend::~VulkanBackend() {
         for (auto& [base, read] : cpu_reads_) {
             for (Buffer& b : read.staging) DestroyBuffer(b);
         }
+        for (auto& [base, x] : exports_) DestroyBuffer(x.buffer);
         for (Frame& f : frames_) {
             DestroyGarbage(f.garbage);
             for (ChunkRing* ring : {&f.data, &f.consts, &f.stage}) {
@@ -1413,6 +1426,8 @@ bool VulkanBackend::CreateDevice() {
     f.fillModeNonSolid = wireframe_;
     f.occlusionQueryPrecise = precise_;
     f.robustBufferAccess = robust_;
+    f.fragmentStoresAndAtomics = has.features.fragmentStoresAndAtomics;
+    f.vertexPipelineStoresAndAtomics = has.features.vertexPipelineStoresAndAtomics;
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1442,7 +1457,7 @@ bool VulkanBackend::CreateDevice() {
 }
 
 // draws: set 0 the constant buffers by dynamic offset and the vertex bytes, sets 1 and 2 each stage's textures and
-// samplers; passes: one pushed set of their constants, views and samplers at the SPIR-V shifts
+// samplers, set 3 memory exports, bound by the draws with them; passes: one pushed set of their constants, views and samplers at the SPIR-V shifts
 bool VulkanBackend::CreateLayouts() {
     constexpr VkShaderStageFlags graphics = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     std::vector<VkDescriptorSetLayoutBinding> b;
@@ -1467,8 +1482,10 @@ bool VulkanBackend::CreateLayouts() {
         }
         if (!make(draw_layouts_[1 + stage])) return false;
     }
+    b.assign(1, {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, graphics, nullptr});
+    if (!make(draw_layouts_[3])) return false;
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    li.setLayoutCount = 3;
+    li.setLayoutCount = uint32_t(std::size(draw_layouts_));
     li.pSetLayouts = draw_layouts_;
     if (vkCreatePipelineLayout(device_, &li, nullptr, &draw_layout_) != VK_SUCCESS) return false;
     b.clear();
@@ -2217,8 +2234,8 @@ void VulkanBackend::EndRendering() {
 void VulkanBackend::HostBarrier() {
     EndRendering();
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | kShaderStages;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
     mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
     VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -3554,6 +3571,9 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
+    bool exporting = vs->info.memexport || ps_info.memexport;
+    VkDescriptorSet exports = exporting ? ExportSet(s) : VK_NULL_HANDLE;
+    if (exporting && !exports) return;
 
     // the draw's uploads fit before either chunk moves on
     ReserveData(kDrawData);
@@ -3620,6 +3640,9 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout_, 0, 3, sets, kDrawBuffers,
                                 offsets_);
     }
+    if (exports) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout_, 3, 1, &exports, 0, nullptr);
+    }
     bool buffer_changed = Latch(binds_.index_buffer, index_buffer_);
     if (Latch(binds_.index_offset, index_offset_) || buffer_changed) {
         vkCmdBindIndexBuffer(cmd, index_buffer_, index_offset_, VK_INDEX_TYPE_UINT32);
@@ -3657,6 +3680,46 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
                          t.base, uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
         }
+    }
+}
+
+// null for a draw without a stream
+VkDescriptorSet VulkanBackend::ExportSet(const State& s) {
+    ExportStream e = FindExportStream(s);
+    if (!e.count) return VK_NULL_HANDLE;
+    Exports& x = exports_[e.base];
+    if (x.buffer.size < e.Bytes()) {
+        Retire(x.buffer);
+        VkDeviceSize size = std::max<VkDeviceSize>(std::bit_ceil(e.Bytes()), 1 << 16);
+        if (!CreateBuffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostRead, x.buffer)) {
+            LOGE("Vulkan: no buffer for %u memory exports", e.count);
+            return VK_NULL_HANDLE;
+        }
+        std::memset(x.buffer.mem.map, kExportUnwritten, size_t(size));
+    }
+    VkDescriptorSet set = NewSet(draw_layouts_[3]);
+    if (!set) return VK_NULL_HANDLE;
+    VkDescriptorBufferInfo info{x.buffer.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w.pBufferInfo = &info;
+    vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
+    x.stream = e;
+    x.pending = true;
+    return set;
+}
+
+void VulkanBackend::ReadExports(uint32_t) {
+    HostBarrier();
+    Submit(true);
+    Begin();
+    for (auto& [base, x] : exports_) {
+        if (!x.pending) continue;
+        PackExports(x.stream, x.buffer.mem.map);
+        std::memset(x.buffer.mem.map, kExportUnwritten, x.stream.Bytes());
+        x.pending = false;
     }
 }
 

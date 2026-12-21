@@ -17,6 +17,7 @@
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/memexport.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -419,6 +421,8 @@ public:
         }
         recorded_banks_.Record(s, *c, consts, fetches);
         CopyDraw(a, vs.fetches.size(), vs.fetch_anywhere, *c);
+        ExportStream e = FindExportStream(s);
+        if (e.count) exports_.insert(e.base);
         Push(std::move(c));
     }
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
@@ -443,6 +447,12 @@ public:
         std::unique_ptr<Command> c = New(Op::Copy);
         c->copy = a;
         Push(std::move(c));
+    }
+    void ReadExports(uint32_t base) override {
+        if (!exports_.count(base)) return;
+        exports_.clear();
+        Run([base](Backend& b, uint64_t) { b.ReadExports(base); });
+        WaitForRan(recorded_);
     }
     void Present(const uint32_t front[6]) override {
         std::unique_ptr<Command> c = New(Op::Present);
@@ -902,6 +912,7 @@ private:
     std::vector<std::unique_ptr<Command>> spare_;
     std::vector<std::unique_ptr<Command>> pending_;  // recorded, not queued yet
     uint64_t recorded_ = 0;
+    std::unordered_set<uint32_t> exports_;  // where draws exported memory the title has not read yet
     uint64_t ended_[kQuerySlots] = {};  // the command that ends each query
     uint64_t answered_[kQuerySlots];    // the EndQuery each answer is for
     uint32_t answers_[kQuerySlots] = {};

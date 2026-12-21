@@ -1883,6 +1883,7 @@ void LockLevel0(uint32_t texture) {
     gpu::CopyArgs c;
     TextureFetchOf(texture, c.src);
     std::lock_guard lock(g_lock);
+    Backend()->ReadExports(xenos::DecodeTextureFetch(c.src).base);
     Backend()->Copy(c);
 #ifdef HLE_TEXTURE_UNLOCKS
     g_locked[texture] = LevelHash(texture);

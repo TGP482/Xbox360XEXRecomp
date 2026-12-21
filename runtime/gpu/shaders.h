@@ -25,6 +25,8 @@ constexpr uint32_t kSpirvPassTexture = 16;    // t0 space0 of a pass
 constexpr uint32_t kSpirvPassSampler = 32;    // s0 space0 of a pass
 constexpr uint32_t kSpirvPassStorage = 48;    // u0 space0 of a pass
 constexpr uint32_t kSpirvSamplerBinding = 64;  // s0 of spaces 1 up
+// the buffer memory exports go to: space3 of DXIL and SPIR-V, past the colour targets in DXBC
+constexpr uint32_t kDxbcExportSlot = 4;
 
 // the instruction's own filters, else the fetch constant's
 inline constexpr uint8_t kFilterFromFetch = 3;
@@ -61,7 +63,8 @@ struct ShaderInfo {
     bool writes_depth = false;
     bool writes_point_size = false;  // vertex: exports a point diameter
     bool kills = false;
-    bool memexport = false;  // left out
+    bool memexport = false;  // writes guest memory, see memexport.h
+    int16_t export_stream = -1;  // the float constant that says where, -1 none
     bool fetch_anywhere = false;  // vertex: a fetch reads at an index the shader computed, not its own
     // vertex: drawn tessellated, r1 holds its triangle's three indices and r0 the weights. The last of fetches is the
     // host's own then, {indices of each triangle, 12, 0, segments a side}, see kPatchShift

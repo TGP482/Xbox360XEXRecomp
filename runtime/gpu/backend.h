@@ -50,6 +50,8 @@ public:
     // the title copies a texture through guest memory, which holds no resolve the renderer keeps; with no destination
     // the title's CPU reads src from now on, so resolves to it land in guest memory; with no source its CPU wrote dst
     virtual void Copy(const CopyArgs&) {}
+    // the title's CPU reads guest memory at base: a stream its draws exported there lands first, which waits for the GPU
+    virtual void ReadExports(uint32_t /*base*/) {}
     // front: the frame buffer's texture fetch constant, host order
     virtual void Present(const uint32_t front[6]) = 0;
     // the title's gamma ramp for the frames presented from now: red, green, blue, 256 entries each, host order

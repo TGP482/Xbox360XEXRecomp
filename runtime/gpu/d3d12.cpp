@@ -2,6 +2,7 @@
 #include "gpu/compiler.h"
 #include "gpu/ext.h"
 #include "gpu/latency.h"
+#include "gpu/memexport.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/xenos_format.h"
@@ -117,6 +118,7 @@ enum : uint32_t {
     kRootVsSamplers,
     kRootPsSamplers,
     kRootSamplerHeap,  // the whole sampler heap, for translated shaders
+    kRootExports,      // the buffer of a draw's memory exports
     kRootCount,
 };
 
@@ -348,6 +350,14 @@ struct CpuRead {
     float scale[kReadSlots] = {};  // host texels per title texel in the copy
     uint32_t next = 0;
     Resolved title_copy;  // an upscaled resolve at title size, so only title texels come back
+};
+
+// a stream of memory exports, in memory the GPU writes and the CPU reads in place
+struct Exports {
+    ExportStream stream;
+    ComPtr<ID3D12Resource> buffer;
+    uint8_t* map = nullptr;
+    bool pending = false;  // drawn to since its elements went to guest memory
 };
 
 // everything a pipeline depends on beyond the root signature
@@ -787,6 +797,7 @@ public:
                const Rect* rect) override;
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
+    void ReadExports(uint32_t base) override;
     void Present(const uint32_t front[6]) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
@@ -934,6 +945,7 @@ private:
     void ReadBackResolve(CpuRead& read, Resolved& from);
     Resolved* ShrinkForRead(CpuRead& read, Resolved& from);
     void LandCpuReads();
+    D3D12_GPU_VIRTUAL_ADDRESS ExportBuffer(const State& s);
     Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1,
                              uint32_t levels = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
@@ -1026,6 +1038,9 @@ private:
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
+    std::mutex exports_lock_;  // the next two, as lanes draw side by side
+    std::unordered_map<uint32_t, Exports> exports_;  // by address
+    std::vector<ComPtr<ID3D12Resource>> outgrown_exports_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> resolve_pipelines_;
@@ -1370,6 +1385,9 @@ bool D3D12Backend::CreateRootSignature() {
     table(kRootVsSamplers, &vs_samplers, 1, D3D12_SHADER_VISIBILITY_VERTEX);
     table(kRootPsSamplers, &ps_samplers, 1, D3D12_SHADER_VISIBILITY_PIXEL);
     table(kRootSamplerHeap, &heap_samplers, 1, D3D12_SHADER_VISIBILITY_ALL);
+    p[kRootExports].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[kRootExports].Descriptor.RegisterSpace = 3;
+    p[kRootExports].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     D3D12_ROOT_SIGNATURE_DESC rsd{};
     rsd.NumParameters = kRootCount;
@@ -3510,6 +3528,9 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     if (!vs->info.fetches.empty() && !a.streams) return;
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
+    bool exporting = vs->info.memexport || ps_info.memexport;
+    D3D12_GPU_VIRTUAL_ADDRESS exports = exporting ? ExportBuffer(s) : 0;
+    if (exporting && !exports) return;
     // the draw's vertices land in the chunk its vertex view covers
     RingRoom(kDrawUploads, 16);
     BindViews(s, vs->info, ps_info);
@@ -3604,6 +3625,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(L().binds.stencil_ref, stencil_ref)) L().cl->OMSetStencilRef(stencil_ref);
     if (Latch(L().binds.pso, pso)) L().cl->SetPipelineState(pso);
     if (Latch(L().binds.topology, topo)) L().cl->IASetPrimitiveTopology(topo);
+    if (exports) L().cl->SetGraphicsRootUnorderedAccessView(kRootExports, exports);
     L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
     L().binds.valid = true;
     if (cap_) {
@@ -3639,6 +3661,43 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
             CapFetch(fetch, t);
         }
     }
+}
+
+// 0 for a draw without a stream
+D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::ExportBuffer(const State& s) {
+    ExportStream e = FindExportStream(s);
+    if (!e.count) return 0;
+    std::lock_guard lock(exports_lock_);
+    Exports& x = exports_[e.base];
+    if (x.buffer && x.buffer->GetDesc().Width < e.Bytes()) outgrown_exports_.push_back(std::move(x.buffer));
+    if (!x.buffer) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
+        D3D12_RESOURCE_DESC bd = BufferDesc(std::max<uint64_t>(std::bit_ceil(e.Bytes()), 1 << 16));
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        HRESULT hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   nullptr, IID_PPV_ARGS(&x.buffer));
+        if (FAILED(hr) || FAILED(x.buffer->Map(0, nullptr, reinterpret_cast<void**>(&x.map)))) {
+            LOGE("D3D12: no buffer for %u memory exports", e.count);
+            x.buffer.Reset();
+            return 0;
+        }
+        std::memset(x.map, kExportUnwritten, size_t(bd.Width));
+    }
+    x.stream = e;
+    x.pending = true;
+    return x.buffer->GetGPUVirtualAddress();
+}
+
+void D3D12Backend::ReadExports(uint32_t) {
+    Kick();
+    WaitFence(fence_value_);
+    for (auto& [base, x] : exports_) {
+        if (!x.pending) continue;
+        PackExports(x.stream, x.map);
+        std::memset(x.map, kExportUnwritten, x.stream.Bytes());
+        x.pending = false;
+    }
+    outgrown_exports_.clear();
 }
 
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds

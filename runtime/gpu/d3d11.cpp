@@ -5,6 +5,7 @@
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 #include "gpu/latency.h"
+#include "gpu/memexport.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/xenos_format.h"
@@ -237,6 +238,15 @@ struct CpuRead {
     uint32_t next = 0;
 };
 
+// a stream of memory exports
+struct Exports {
+    ExportStream stream;
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11Buffer> staging;
+    ComPtr<ID3D11UnorderedAccessView> view;
+    bool pending = false;  // drawn to since its elements went to guest memory
+};
+
 // a translation of the title's microcode for one set of options
 struct Variant {
     ShaderInfo info;
@@ -432,6 +442,7 @@ public:
                const Rect* rect) override;
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
+    void ReadExports(uint32_t base) override;
     void Present(const uint32_t front[6]) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
@@ -526,6 +537,8 @@ private:
     bool EnsureTitleTexels(CpuRead& read, const Resolved& from);
     void DrawTitleTexels(CpuRead& read, const Resolved& from);
     void LandCpuReads();
+    ID3D11UnorderedAccessView* ExportView(const State& s);
+    void SetExports(ID3D11UnorderedAccessView* view);
     void SetPass(Pass p, ID3D11ShaderResourceView* src, const PassConstants& c, const D3D11_VIEWPORT& vp,
                  const RECT& scissor);
     void RunPass(Pass p, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* src, const PassConstants& c,
@@ -617,6 +630,7 @@ private:
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
+    std::unordered_map<uint32_t, Exports> exports_;    // by address
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
     std::unordered_map<const Variant*, ComPtr<ID3D11PixelShader>> pixel_shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D11BlendState>> blend_states_;
@@ -1918,6 +1932,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     if (!vso || (ps && !pso)) return;
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
+    bool exporting = vs->info.memexport || ps_info.memexport;
+    ID3D11UnorderedAccessView* exports = exporting ? ExportView(s) : nullptr;
+    if (exporting && !exports) return;
 
     StateKey k;
     Bound bound;
@@ -1974,7 +1991,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(binds_.ps, pso)) ctx_->PSSetShader(pso, nullptr, 0);
     if (Latch(binds_.topology, topo)) ctx_->IASetPrimitiveTopology(topo);
     Unmap();
+    if (exports) SetExports(exports);
     ctx_->DrawIndexed(count, 0, 0);
+    if (exports) SetExports(nullptr);
     binds_.valid = true;
     if (cap_) {
         uint32_t rt = bound.rt ? bound.rt->surface.base : 0;
@@ -2006,6 +2025,59 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
                          t.base, uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
         }
+    }
+}
+
+// null for a draw without a stream
+ID3D11UnorderedAccessView* D3D11Backend::ExportView(const State& s) {
+    ExportStream e = FindExportStream(s);
+    if (!e.count) return nullptr;
+    Exports& x = exports_[e.base];
+    D3D11_BUFFER_DESC bd{};
+    if (x.buffer) x.buffer->GetDesc(&bd);
+    if (bd.ByteWidth < e.Bytes()) {
+        x = {};
+        bd = {};
+        bd.ByteWidth = UINT(std::max<size_t>(std::bit_ceil(e.Bytes()), 1 << 16));
+        bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        D3D11_BUFFER_DESC sd{bd.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        D3D11_UNORDERED_ACCESS_VIEW_DESC vd{};
+        vd.Format = DXGI_FORMAT_R32_TYPELESS;
+        vd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        vd.Buffer.NumElements = bd.ByteWidth / 4;
+        vd.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        if (FAILED(dev_->CreateBuffer(&bd, nullptr, &x.buffer)) || FAILED(dev_->CreateBuffer(&sd, nullptr, &x.staging)) ||
+            FAILED(dev_->CreateUnorderedAccessView(x.buffer.Get(), &vd, &x.view))) {
+            LOGE("D3D11: no buffer for %u memory exports", e.count);
+            x = {};
+            return nullptr;
+        }
+        const UINT unwritten[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
+        ctx_->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
+    }
+    x.stream = e;
+    x.pending = true;
+    return x.view.Get();
+}
+
+// the bound targets stay
+void D3D11Backend::SetExports(ID3D11UnorderedAccessView* view) {
+    ctx_->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr,
+                                                    kDxbcExportSlot, 1, &view, nullptr);
+}
+
+void D3D11Backend::ReadExports(uint32_t) {
+    for (auto& [base, x] : exports_) {
+        if (!x.pending) continue;
+        x.pending = false;
+        ctx_->CopyResource(x.staging.Get(), x.buffer.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx_->Map(x.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) continue;
+        PackExports(x.stream, static_cast<const uint8_t*>(m.pData));
+        ctx_->Unmap(x.staging.Get(), 0);
+        const UINT unwritten[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
+        ctx_->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
     }
 }
 

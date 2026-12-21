@@ -68,6 +68,7 @@ struct ShaderInfo {
     bool control_points = false;
     uint32_t unknown = 0;    // instructions not understood, translated as zero
     uint64_t constants[2] = {};  // a bit per two float constants read, all when read relative
+    uint64_t position[2] = {};  // vertex: of those, the ones its position may depend on
     // DXBC: each texture's sampler slot, textures of one fetch constant sharing one past kDxbcSamplers
     std::vector<uint8_t> sampler_slots;
 };

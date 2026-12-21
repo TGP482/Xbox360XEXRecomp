@@ -1,6 +1,7 @@
 #include "gpu/shaders.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
@@ -634,6 +635,24 @@ private:
     std::string Entry() const;
     std::string VertexEntry() const;
 
+    // what one op reads and writes among the registers' components and the scalar ops' last result, and the constants
+    // it reads, for ShaderInfo::position
+    struct Flow {
+        std::bitset<256> reads;  // a bit per component, x of r0 first
+        std::bitset<256> writes;
+        bool reads_prev = false;
+        bool writes_prev = false;
+        bool position = false;  // exports it
+        bool sure = true;       // not under a bool constant's condition
+        uint32_t step = 0;      // its instruction, whose ops read before either writes
+        uint64_t constants[2] = {};
+    };
+    Flow& NewFlow();
+    void NoteSource(Flow& f, const Alu& a, int n, bool force_const, uint32_t want);
+    void NoteAlu(const Alu& a, bool vector, bool scalar, uint32_t used, bool const_op);
+    void NoteFetch(const Fetch& f);
+    void PositionConstants();
+
     ShaderStage stage_;
     const uint32_t* code_;
     size_t dwords_;
@@ -653,7 +672,115 @@ private:
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
     uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
     bool full_rounded_ = false;     // and its index rounding
+    std::vector<Flow> flows_;
+    uint32_t step_ = 0;
+    bool sure_ = true;
+    // vertex: no predicate, relative register, branch or texture fetch, so flows_ tells what the position depends on
+    bool plain_ = true;
 };
+
+Translator::Flow& Translator::NewFlow() {
+    Flow& f = flows_.emplace_back();
+    f.sure = sure_;
+    f.step = step_;
+    return f;
+}
+
+// source n as a flow reads it: the register components behind the result components want marks, or its constant
+void Translator::NoteSource(Flow& f, const Alu& a, int n, bool force_const, uint32_t want) {
+    uint32_t reg = a.Reg(n);
+    if (a.IsReg(n) && !force_const) {
+        if (reg & 64) plain_ = false;
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t from = (Bits(a.Swizzle(n), 2 * i, 2) + i) & 3;
+            if (want >> i & 1) f.reads.set((reg & 63) * 4 + from);
+        }
+        return;
+    }
+    int slot = n == 1 ? 0 : (n == 2 ? !a.IsReg(1) : !(a.IsReg(1) && a.IsReg(2)));
+    if (a.ConstRel(slot)) f.constants[0] = f.constants[1] = ~0ull;
+    else f.constants[reg / 128] |= 1ull << (reg / 2 % 64);
+}
+
+// an ALU instruction's vector op and scalar op, a flow each
+void Translator::NoteAlu(const Alu& a, bool vector, bool scalar, uint32_t used, bool const_op) {
+    uint32_t sop = a.ScalarOp();
+    bool exports = a.Export();
+    bool to_position = exports && a.VectorDest() == kExportPosition;
+    if (a.Predicated() || (!exports && (a.VectorDestRel() || a.ScalarDestRel()))) plain_ = false;
+    step_++;
+    auto write = [&](Flow& f, uint32_t reg, uint32_t mask) {
+        f.position = to_position && mask;
+        for (uint32_t i = 0; i < 4 && !exports; i++) {
+            if (mask >> i & 1) f.writes.set((reg & 63) * 4 + i);
+        }
+    };
+    if (vector) {
+        Flow& f = NewFlow();
+        // up to kCndGt a result component reads the same one of each source, the others read them all
+        uint32_t want = a.VectorOp() <= kCndGt ? a.VectorMask() : 15;
+        for (uint32_t n = 1; n <= used; n++) NoteSource(f, a, int(n), false, want);
+        write(f, a.VectorDest(), a.VectorMask());
+    }
+    if (!scalar) return;
+    Flow& f = NewFlow();
+    if (ScalarReadsSource(sop)) {
+        // sa is the source's w; sb its x, z beside a three operand vector op, or a register the op itself names
+        uint32_t sb = used == 3 ? 4 : 1;
+        NoteSource(f, a, 3, const_op, const_op ? 8 : 8 | sb);
+        uint32_t swz = a.Swizzle(3);
+        uint32_t named = (sop & 1) | uint32_t(a.IsReg(3)) << 1 | (swz & 0x3C);
+        if (const_op) f.reads.set(named * 4 + Bits(swz, 0, 2));
+    }
+    f.reads_prev = sop == kAddPrev || sop == kMulPrev || sop == kMulPrev2 || sop == kSubPrev || sop == kRetainPrev;
+    f.writes_prev = sop != kRetainPrev;
+    write(f, a.ScalarDest(), a.ScalarMask());
+}
+
+void Translator::NoteFetch(const Fetch& f) {
+    if (f.Predicated() || f.SrcRel() || f.DstRel() || f.Op() != kVertexFetch) plain_ = false;
+    step_++;
+    Flow& flow = NewFlow();
+    flow.reads.set((f.Src() & 63) * 4 + f.IndexComponent());
+    for (uint32_t i = 0; i < 4; i++) {
+        if (Bits(f.DstSwizzle(), 3 * i, 3) != 7) flow.writes.set((f.Dst() & 63) * 4 + i);
+    }
+}
+
+// back from the end: an op that exports the position, or writes what a later one taken reads, is taken, and what it
+// surely writes is wanted of no earlier op. A shader that is not plain keeps every constant it reads
+void Translator::PositionConstants() {
+    info_.position[0] = info_.constants[0];
+    info_.position[1] = info_.constants[1];
+    if (!plain_) return;
+    std::bitset<256> wanted;
+    bool wants_prev = false;
+    uint64_t position[2] = {};
+    for (size_t end = flows_.size(); end > 0;) {
+        size_t first = end - 1;
+        while (first > 0 && flows_[first - 1].step == flows_[first].step) first--;
+        std::bitset<256> reads;
+        std::bitset<256> written;
+        bool reads_prev = false;
+        bool written_prev = false;
+        for (size_t i = first; i < end; i++) {
+            const Flow& f = flows_[i];
+            bool taken = f.position || (f.writes & wanted).any() || (f.writes_prev && wants_prev);
+            if (!taken) continue;
+            reads |= f.reads;
+            reads_prev = reads_prev || f.reads_prev;
+            if (f.sure) written |= f.writes;
+            written_prev = written_prev || (f.sure && f.writes_prev);
+            position[0] |= f.constants[0];
+            position[1] |= f.constants[1];
+        }
+        wanted = (wanted & ~written) | reads;
+        wants_prev = (wants_prev && !written_prev) || reads_prev;
+        end = first;
+    }
+    info_.position[0] = position[0];
+    info_.position[1] = position[1];
+}
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
     return rel ? F("r[(%u + aL) & 63]", index) : F("r[%u]", index);
@@ -824,6 +951,7 @@ void Translator::EmitAlu(const Alu& a) {
     bool scalar = sop != kRetainPrev || a.ScalarMask();
     uint32_t used = vector ? VectorOperands(vop) : 0;
     bool const_op = ScalarConstOp(sop);
+    if (!Pixel()) NoteAlu(a, vector, scalar, used, const_op);
     for (int n = 1; n <= 3; n++) {
         bool scalar_reads = n == 3 && scalar && ScalarReadsSource(sop);
         if (uint32_t(n) <= used || scalar_reads) {
@@ -941,6 +1069,7 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     if (!f.VertexMini()) full_rounded_ = f.IndexRounded();
     info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index, f.VertexOffset(),
                              full_stride_, f.VertexFormat()});
+    NoteFetch(f);
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
     // an index the shader worked out may hold a fraction
@@ -985,6 +1114,7 @@ uint8_t Translator::DxbcSampler(const TextureBinding& b) const {
 }
 
 void Translator::EmitTextureFetch(const Fetch& f) {
+    if (!Pixel()) NoteFetch(f);
     uint32_t op = f.Op();
     NoteWrite(f.Dst(), f.DstRel(), Bits(f.DstSwizzle(), 0, 3) != 7);
     std::string src = Reg(f.Src(), f.SrcRel());
@@ -1095,8 +1225,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
 void Translator::EmitExec(const Cf& cf) {
     uint32_t op = cf.Op();
     if (op == kCfCondExec || op == kCfCondExecEnd || op == kCfCondExecPredClean || op == kCfCondExecPredCleanEnd) {
+        sure_ = false;
         Open(F("if (BoolConst(%u) == %s)", cf.BoolIndex(), cf.Condition() ? "true" : "false"));
     } else if (op == kCfCondPredExec || op == kCfCondPredExecEnd) {
+        plain_ = false;
         Open(cf.Condition() ? "if (p)" : "if (!p)");
     } else {
         Open("");
@@ -1116,6 +1248,7 @@ void Translator::EmitExec(const Cf& cf) {
             EmitAlu(Alu{w[0], w[1], w[2]});
         }
     }
+    sure_ = true;
     Close();
 }
 
@@ -1512,6 +1645,8 @@ std::string Translator::Translate() {
     indent_ = 1;
     if (branches) EmitDispatch(cfs);
     else EmitStraight(cfs);
+    if (branches) plain_ = false;
+    if (!Pixel()) PositionConstants();
     info_.kills = body_.find("Kill(") != std::string::npos;
     if (info_.control_points) info_.fetches.push_back({UINT16_MAX, 0, 0, true});
     std::string prev = opt_.motion && !Pixel() ? "\nvoid RunPrev() {\n" + PrevBody(body_) + "}\n" : "";

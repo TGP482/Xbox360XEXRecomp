@@ -445,6 +445,21 @@ std::vector<uint32_t> Hits(const Image& img, const HashIndex& by_hash, const Sig
     return hits;
 }
 
+// one address found for several names: none of them is certain
+void DropSharedClaims(std::map<std::string, uint32_t>& found, std::vector<std::string>& report) {
+    std::map<uint32_t, std::vector<std::string>> claims;
+    for (auto& [name, va] : found) claims[va].push_back(name);
+    for (auto& [va, names] : claims) {
+        if (names.size() < 2) continue;
+        std::string line = "  " + Hex(va) + " claimed by";
+        for (auto& name : names) {
+            line += " " + name;
+            found.erase(name);
+        }
+        report.push_back(line + ", dropped all");
+    }
+}
+
 // one hit, or the nth of as many identical functions as the signing title had, for the first signature that fits
 std::map<std::string, uint32_t> FindSymbols(const Image& img, const SigFile& sf, std::vector<std::string>& report) {
     HashIndex by_hash;
@@ -465,6 +480,7 @@ std::map<std::string, uint32_t> FindSymbols(const Image& img, const SigFile& sf,
         for (uint32_t a : unsure) line += " " + Hex(a);
         report.push_back(line);
     }
+    DropSharedClaims(found, report);
     return found;
 }
 

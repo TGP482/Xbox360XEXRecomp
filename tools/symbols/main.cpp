@@ -209,7 +209,8 @@ std::vector<uint32_t> Callees(const Image& img, const Function& f) {
 
 // Likeness between builds: instructions in a row, two at a time, without what a new compile moves
 
-constexpr size_t kMinPairs = 24;  // a function with fewer looks like too many others
+constexpr size_t kMinPairs = 24;  // fewer in common says nothing
+constexpr double kAlike = 0.7;    // share of the pairs in common from which two functions pass for the same
 
 // a masked instruction without registers, branch targets and stack offsets
 uint32_t Shape(uint32_t w) {
@@ -233,6 +234,29 @@ std::vector<uint16_t> Pairs(const Image& img, const Function& f) {
     return out;
 }
 
+struct PairIndex {
+    std::vector<std::vector<uint32_t>> holders{0x10000};  // functions with each pair
+    std::vector<size_t> sizes;                            // pairs of each function
+    explicit PairIndex(const Image& img) {
+        for (const Function& f : img.functions) {
+            std::vector<uint16_t> pairs = Pairs(img, f);
+            for (uint16_t p : pairs) holders[p].push_back(uint32_t(sizes.size()));
+            sizes.push_back(pairs.size());
+        }
+    }
+
+    // raises each function's score to the share of pairs it has in common with these
+    void Score(const std::vector<uint16_t>& pairs, std::vector<double>& scores) const {
+        std::vector<uint32_t> both(sizes.size());
+        for (uint16_t p : pairs)
+            for (uint32_t i : holders[p]) both[i]++;
+        for (size_t i = 0; i < both.size(); i++) {
+            if (both[i] < kMinPairs) continue;
+            scores[i] = std::max(scores[i], double(both[i]) / double(pairs.size() + sizes[i] - both[i]));
+        }
+    }
+};
+
 // Signatures
 
 struct Sig {
@@ -243,6 +267,7 @@ struct Sig {
     uint32_t count = 1;      // identical functions in the signing title, this the nth in address order
     uint32_t nth = 0;
     std::vector<uint16_t> pairs;  // empty when fewer than kMinPairs
+    bool twin = false;            // a function without a name in the signing title is as good a match for them
 };
 
 Sig MakeSig(const Image& img, const Function& f, int depth) {
@@ -303,6 +328,7 @@ Sig ReadSig(const toml::table& t) {
     std::string pairs = t["pairs"].value_or(std::string());
     for (size_t i = 0; i + 4 <= pairs.size(); i += 4)
         s.pairs.push_back(uint16_t(std::stoul(pairs.substr(i, 4), nullptr, 16)));
+    s.twin = t["twin"].value_or(false);
     return s;
 }
 
@@ -338,6 +364,7 @@ std::string WriteSig(const Sig& s) {
     if (s.count > 1) r += ", count = " + std::to_string(s.count) + ", nth = " + std::to_string(s.nth);
     if (!s.calls.empty()) r += ", calls = " + WriteCalls(s);
     if (!s.pairs.empty()) r += ", pairs = \"" + WritePairs(s.pairs) + "\"";
+    if (s.twin) r += ", twin = true";
     return r + "}";
 }
 
@@ -421,9 +448,20 @@ void Rank(const Image& img, Sig& s, uint32_t va) {
     }
 }
 
+bool HasTwin(const Image& img, const PairIndex& index, const Sig& s, const std::set<uint32_t>& named) {
+    std::vector<double> scores(img.functions.size());
+    index.Score(s.pairs, scores);
+    for (size_t i = 0; i < scores.size(); i++)
+        if (scores[i] >= kAlike && !named.count(img.functions[i].va)) return true;
+    return false;
+}
+
 constexpr int kCallDepth = 2;
 
 void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<std::string, uint32_t>& at) {
+    PairIndex index(img);
+    std::set<uint32_t> named;
+    for (auto& [name, va] : cfg.symbols) named.insert(va);
     for (auto& [name, va] : cfg.symbols) {
         // a title can replace XMemFree, and the default it leaves behind has the same bytes
         if (!va || name == "XMemFree") continue;
@@ -436,6 +474,7 @@ void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<st
         Rank(img, s, va);
         s.pairs = Pairs(img, *f);
         if (s.pairs.size() < kMinPairs) s.pairs.clear();
+        s.twin = HasTwin(img, index, s, named);
         at[name] = va;
         std::vector<Sig>& sigs = sf.symbols[name];
         std::string text = WriteSig(s);
@@ -632,27 +671,6 @@ struct Best {
     double Lead() const { return score - next; }
 };
 
-struct PairIndex {
-    std::vector<std::vector<uint32_t>> holders{0x10000};  // functions with each pair
-    std::vector<size_t> sizes;                            // pairs of each function
-    explicit PairIndex(const Image& img) {
-        for (const Function& f : img.functions) {
-            std::vector<uint16_t> pairs = Pairs(img, f);
-            for (uint16_t p : pairs) holders[p].push_back(uint32_t(sizes.size()));
-            sizes.push_back(pairs.size());
-        }
-    }
-
-    // raises each function's score to the share of pairs it has in common with these
-    void Score(const std::vector<uint16_t>& pairs, std::vector<double>& scores) const {
-        std::vector<uint32_t> both(sizes.size());
-        for (uint16_t p : pairs)
-            for (uint32_t i : holders[p]) both[i]++;
-        for (size_t i = 0; i < both.size(); i++)
-            scores[i] = std::max(scores[i], double(both[i]) / double(pairs.size() + sizes[i] - both[i]));
-    }
-};
-
 std::map<std::string, std::vector<const Sig*>> SigsByName(const std::vector<SigFile>& sets) {
     std::map<std::string, std::vector<const Sig*>> known;
     for (const SigFile& sf : sets)
@@ -665,7 +683,6 @@ std::map<std::string, std::vector<const Sig*>> SigsByName(const std::vector<SigF
 // name comes close
 void FindByPairs(const Image& img, const std::vector<SigFile>& sets, std::map<std::string, uint32_t>& found,
                  std::vector<std::string>& report) {
-    constexpr double kAccept = 0.6;
     constexpr double kLead = 0.15;
     std::set<uint32_t> taken;
     for (auto& [name, va] : found) taken.insert(va);
@@ -674,8 +691,9 @@ void FindByPairs(const Image& img, const std::vector<SigFile>& sets, std::map<st
     std::vector<std::pair<std::string, Best>> by_name;
     std::vector<Best> by_function(img.functions.size());
     for (auto& [name, sigs] : SigsByName(sets)) {
-        // a build may have the name as a short wrapper, and what looks like it here is then only the wrapper's body
-        if (std::any_of(sigs.begin(), sigs.end(), [](const Sig* s) { return s->pairs.empty(); })) continue;
+        // a build with the name as a short wrapper: what looks like it here may be only the wrapper's body
+        auto unsure = [](const Sig* s) { return s->pairs.empty() || s->twin; };
+        bool sure = std::none_of(sigs.begin(), sigs.end(), unsure);
         std::vector<double> scores(img.functions.size());
         for (const Sig* s : sigs) index.Score(s->pairs, scores);
         Best best;
@@ -684,11 +702,11 @@ void FindByPairs(const Image& img, const std::vector<SigFile>& sets, std::map<st
             best.Add(scores[i], i);
             by_function[i].Add(scores[i], by_name.size());
         }
-        by_name.push_back({name, best});
+        by_name.push_back({name, sure ? best : Best{}});  // still a rival when not
     }
     for (size_t i = 0; i < by_name.size(); i++) {
         auto& [name, best] = by_name[i];
-        if (found.count(name) || best.score < kAccept || best.Lead() < kLead) continue;
+        if (found.count(name) || best.score < kAlike || best.Lead() < kLead) continue;
         const Best& rival = by_function[best.who];
         if (rival.who != i || rival.Lead() < kLead) continue;
         uint32_t va = img.functions[best.who].va;

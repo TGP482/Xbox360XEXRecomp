@@ -64,6 +64,5 @@ XAudioVoice_SetVoiceOutput = {len = 0x15, hash = "0xF5299CCFD0669555", calls = [
 XAudioVoice_SetVoiceOutputVolume = {len = 0x15, hash = "0xD929EBE599691129", calls = [0, 0, 0, 0]}
 XAudioVoice_SetVolume = {len = 0x1D, hash = "0xEE6E7E22CF99DBF5", calls = [0, 0]}
 XAudioVoice_Stop = {len = 0x15, hash = "0x83315F138F1D37CD", calls = [0, 0, 0, 0]}
-XMemFree = {len = 0x6, hash = "0xE5E402AE43898935", calls = [[0x3, "0xCF1E2CC4086B271E", [0]], [0x12, "0xE58772F08E3D43AA", [[0x3, "0x2BAC552F11CC475F"], [0x9B, "0x8F623F3B967C01A"]]]]}
 
 [data]

@@ -383,7 +383,8 @@ constexpr int kCallDepth = 2;
 
 void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<std::string, uint32_t>& at) {
     for (auto& [name, va] : cfg.symbols) {
-        if (!va) continue;
+        // a title can replace XMemFree, and the default it leaves behind has the same bytes
+        if (!va || name == "XMemFree") continue;
         const Function* f = img.At(va);
         if (!f) {
             std::fprintf(stderr, "  %s at %s is no function start\n", name.c_str(), Hex(va).c_str());

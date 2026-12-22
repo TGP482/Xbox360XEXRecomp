@@ -207,6 +207,32 @@ std::vector<uint32_t> Callees(const Image& img, const Function& f) {
     return out;
 }
 
+// Likeness between builds: instructions in a row, two at a time, without what a new compile moves
+
+constexpr size_t kMinPairs = 24;  // a function with fewer looks like too many others
+
+// a masked instruction without registers, branch targets and stack offsets
+uint32_t Shape(uint32_t w) {
+    constexpr uint32_t kStack = 1;
+    uint32_t op = w >> 26;
+    bool extended = op == 4 || op == 19 || op == 31 || op == 59 || op == 63;
+    if (extended) return w & 0xFC0007FE;
+    bool branch = op == kBranch || op == kBranchCond;
+    return w & (branch || Ra(w) == kStack ? 0xFC000000 : 0xFC00FFFF);
+}
+
+// hashes of f's pairs, sorted, each once
+std::vector<uint16_t> Pairs(const Image& img, const Function& f) {
+    constexpr uint32_t kMix = 0x9E3779B1;  // 2^32 by the golden ratio
+    std::vector<uint32_t> words = Masked(img, f);
+    std::vector<uint16_t> out;
+    for (size_t i = 1; i < words.size(); i++)
+        out.push_back(uint16_t((Shape(words[i - 1]) * kMix + Shape(words[i])) * kMix >> 16));
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 // Signatures
 
 struct Sig {
@@ -216,6 +242,7 @@ struct Sig {
     bool leaf = true;        // callees not recorded
     uint32_t count = 1;      // identical functions in the signing title, this the nth in address order
     uint32_t nth = 0;
+    std::vector<uint16_t> pairs;  // empty when fewer than kMinPairs
 };
 
 Sig MakeSig(const Image& img, const Function& f, int depth) {
@@ -273,6 +300,9 @@ Sig ReadSig(const toml::table& t) {
     s.count = uint32_t(t["count"].value_or(int64_t(1)));
     s.nth = uint32_t(t["nth"].value_or(int64_t(0)));
     if (auto a = t["calls"].as_array()) ReadCalls(*a, s);
+    std::string pairs = t["pairs"].value_or(std::string());
+    for (size_t i = 0; i + 4 <= pairs.size(); i += 4)
+        s.pairs.push_back(uint16_t(std::stoul(pairs.substr(i, 4), nullptr, 16)));
     return s;
 }
 
@@ -292,10 +322,22 @@ std::string WriteCalls(const Sig& s) {
     return r + "]";
 }
 
+// four hex digits each
+std::string WritePairs(const std::vector<uint16_t>& pairs) {
+    std::string r;
+    char b[8];
+    for (uint16_t p : pairs) {
+        std::snprintf(b, sizeof b, "%04X", unsigned(p));
+        r += b;
+    }
+    return r;
+}
+
 std::string WriteSig(const Sig& s) {
     std::string r = "{len = " + Hex(s.len) + ", hash = \"" + Hex(s.hash) + "\"";
     if (s.count > 1) r += ", count = " + std::to_string(s.count) + ", nth = " + std::to_string(s.nth);
     if (!s.calls.empty()) r += ", calls = " + WriteCalls(s);
+    if (!s.pairs.empty()) r += ", pairs = \"" + WritePairs(s.pairs) + "\"";
     return r + "}";
 }
 
@@ -392,6 +434,8 @@ void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<st
         }
         Sig s = MakeSig(img, *f, kCallDepth);
         Rank(img, s, va);
+        s.pairs = Pairs(img, *f);
+        if (s.pairs.size() < kMinPairs) s.pairs.clear();
         at[name] = va;
         std::vector<Sig>& sigs = sf.symbols[name];
         std::string text = WriteSig(s);
@@ -538,15 +582,22 @@ std::map<std::string, uint32_t> FindSymbols(const Image& img, const SigFile& sf,
     return found;
 }
 
-// functions other builds share with this one: names not found yet, where the other builds' sets agree on a free address
-void FindByOtherBuilds(const Image& img, const fs::path& xdk, const fs::path& own,
-                       std::map<std::string, uint32_t>& found, std::vector<std::string>& report) {
-    std::map<std::string, std::set<uint32_t>> places;
+std::vector<SigFile> OtherSets(const fs::path& xdk, const fs::path& own) {
+    std::vector<SigFile> sets;
     std::error_code ec;
     for (auto& e : fs::directory_iterator(xdk, ec)) {
         fs::path file = e.path() / "signatures.toml";
         SigFile sf;
-        if (e.path() == own || !fs::exists(file) || !LoadSigs(file, sf)) continue;
+        if (e.path() != own && fs::exists(file) && LoadSigs(file, sf)) sets.push_back(sf);
+    }
+    return sets;
+}
+
+// functions other builds share with this one: names not found yet, where the other builds' sets agree on a free address
+void FindByOtherBuilds(const Image& img, const std::vector<SigFile>& others, std::map<std::string, uint32_t>& found,
+                       std::vector<std::string>& report) {
+    std::map<std::string, std::set<uint32_t>> places;
+    for (const SigFile& sf : others) {
         std::vector<std::string> unused;
         for (auto& [name, va] : FindSymbols(img, sf, unused))
             if (!found.count(name)) places[name].insert(va);
@@ -562,6 +613,90 @@ void FindByOtherBuilds(const Image& img, const fs::path& xdk, const fs::path& ow
     for (auto& [name, va] : fresh) line += " " + name;
     report.push_back(line);
     found.merge(fresh);
+}
+
+// best and runner up score, and whose the best is
+struct Best {
+    double score = 0;
+    double next = 0;
+    size_t who = 0;
+    void Add(double v, size_t w) {
+        if (v > score) {
+            next = score;
+            score = v;
+            who = w;
+        } else {
+            next = std::max(next, v);
+        }
+    }
+    double Lead() const { return score - next; }
+};
+
+struct PairIndex {
+    std::vector<std::vector<uint32_t>> holders{0x10000};  // functions with each pair
+    std::vector<size_t> sizes;                            // pairs of each function
+    explicit PairIndex(const Image& img) {
+        for (const Function& f : img.functions) {
+            std::vector<uint16_t> pairs = Pairs(img, f);
+            for (uint16_t p : pairs) holders[p].push_back(uint32_t(sizes.size()));
+            sizes.push_back(pairs.size());
+        }
+    }
+
+    // raises each function's score to the share of pairs it has in common with these
+    void Score(const std::vector<uint16_t>& pairs, std::vector<double>& scores) const {
+        std::vector<uint32_t> both(sizes.size());
+        for (uint16_t p : pairs)
+            for (uint32_t i : holders[p]) both[i]++;
+        for (size_t i = 0; i < both.size(); i++)
+            scores[i] = std::max(scores[i], double(both[i]) / double(pairs.size() + sizes[i] - both[i]));
+    }
+};
+
+std::map<std::string, std::vector<const Sig*>> SigsByName(const std::vector<SigFile>& sets) {
+    std::map<std::string, std::vector<const Sig*>> known;
+    for (const SigFile& sf : sets)
+        for (auto& [name, sigs] : sf.symbols)
+            for (const Sig& s : sigs) known[name].push_back(&s);
+    return known;
+}
+
+// names no signature found: the free function most like the name's in any build, when no other function and no other
+// name comes close
+void FindByPairs(const Image& img, const std::vector<SigFile>& sets, std::map<std::string, uint32_t>& found,
+                 std::vector<std::string>& report) {
+    constexpr double kAccept = 0.6;
+    constexpr double kLead = 0.15;
+    std::set<uint32_t> taken;
+    for (auto& [name, va] : found) taken.insert(va);
+
+    PairIndex index(img);
+    std::vector<std::pair<std::string, Best>> by_name;
+    std::vector<Best> by_function(img.functions.size());
+    for (auto& [name, sigs] : SigsByName(sets)) {
+        // a build may have the name as a short wrapper, and what looks like it here is then only the wrapper's body
+        if (std::any_of(sigs.begin(), sigs.end(), [](const Sig* s) { return s->pairs.empty(); })) continue;
+        std::vector<double> scores(img.functions.size());
+        for (const Sig* s : sigs) index.Score(s->pairs, scores);
+        Best best;
+        for (size_t i = 0; i < scores.size(); i++) {
+            if (taken.count(img.functions[i].va)) continue;
+            best.Add(scores[i], i);
+            by_function[i].Add(scores[i], by_name.size());
+        }
+        by_name.push_back({name, best});
+    }
+    for (size_t i = 0; i < by_name.size(); i++) {
+        auto& [name, best] = by_name[i];
+        if (found.count(name) || best.score < kAccept || best.Lead() < kLead) continue;
+        const Best& rival = by_function[best.who];
+        if (rival.who != i || rival.Lead() < kLead) continue;
+        uint32_t va = img.functions[best.who].va;
+        found[name] = va;
+        char score[16];
+        std::snprintf(score, sizeof score, "%.2f", best.score);
+        report.push_back("  " + name + " found by likeness (" + score + ") at " + Hex(va));
+    }
 }
 
 std::map<std::string, uint32_t> FindData(const Image& img, const SigFile& sf,
@@ -652,10 +787,13 @@ int Scan(const ScanArgs& args) {
     if (!dir.empty()) std::fprintf(stderr, "  using %s\n", dir.string().c_str());
     std::vector<std::string> report;
     std::map<std::string, uint32_t> found = FindSymbols(img, sf, report);
-    FindByOtherBuilds(img, args.xdk, dir, found, report);
+    std::vector<SigFile> sets = OtherSets(args.xdk, dir);
+    FindByOtherBuilds(img, sets, found, report);
+    std::map<std::string, uint32_t> data = FindData(img, sf, found);
+    sets.push_back(sf);
+    FindByPairs(img, sets, found, report);
     std::map<std::string, uint32_t> symbols = found;
     for (auto& [k, s] : sf.symbols) symbols.try_emplace(k, 0);
-    std::map<std::string, uint32_t> data = FindData(img, sf, found);
     PrintScan(symbols, data, report);
     std::string s = XexTable(args, img, build);
     s += "\n# extra entry points\n[functions]\n";

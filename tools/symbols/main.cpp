@@ -187,15 +187,22 @@ uint64_t Hash(const std::vector<uint32_t>& words) {
     return h;
 }
 
-// the functions f calls or jumps to, in order, each once
+constexpr uint32_t kLibrarySpan = 0x40000;  // a library's functions lie closer together than this
+constexpr uint32_t kEnoughWords = 16;       // a shorter function has little besides its callees to tell it by
+
+// the functions f calls or jumps to, in order, each once; 0 for one not to compare: no known function, or one so far
+// away that it is the game's own code or another library's
 std::vector<uint32_t> Callees(const Image& img, const Function& f) {
     std::vector<uint32_t> out;
     for (uint32_t va = f.va; va < f.End(); va += 4) {
         uint32_t w = img.Word(va);
         if (w >> 26 != kBranch) continue;
         uint32_t t = BranchTarget(va, w);
-        if ((t < f.va || t >= f.End()) && img.At(t) && std::find(out.begin(), out.end(), t) == out.end())
-            out.push_back(t);
+        if ((t < f.va || t >= f.End()) && std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+    }
+    for (uint32_t& t : out) {
+        uint32_t away = t > f.va ? t - f.va : f.va - t;
+        if (!img.At(t) || (away >= kLibrarySpan && f.words >= kEnoughWords)) t = 0;
     }
     return out;
 }
@@ -203,7 +210,7 @@ std::vector<uint32_t> Callees(const Image& img, const Function& f) {
 // Signatures
 
 struct Sig {
-    uint32_t len = 0;  // instructions
+    uint32_t len = 0;  // instructions, 0 for a callee not to compare
     uint64_t hash = 0;
     std::vector<Sig> calls;  // callees two levels deep
     bool leaf = true;        // callees not recorded
@@ -217,7 +224,7 @@ Sig MakeSig(const Image& img, const Function& f, int depth) {
     s.hash = img.HashOf(f);
     if (depth <= 0) return s;
     s.leaf = false;
-    for (uint32_t c : Callees(img, f)) s.calls.push_back(MakeSig(img, *img.At(c), depth - 1));
+    for (uint32_t c : Callees(img, f)) s.calls.push_back(c ? MakeSig(img, *img.At(c), depth - 1) : Sig{});
     return s;
 }
 
@@ -226,9 +233,10 @@ bool CallsMatch(const Image& img, const Function& f, const Sig& s) {
     std::vector<uint32_t> callees = Callees(img, f);
     if (callees.size() != s.calls.size()) return false;
     for (size_t i = 0; i < callees.size(); i++) {
-        const Function& c = *img.At(callees[i]);
+        const Function* c = img.At(callees[i]);
         const Sig& k = s.calls[i];
-        if (c.words != k.len || img.HashOf(c) != k.hash || !CallsMatch(img, c, k)) return false;
+        if (!k.len || (!c && f.words >= kEnoughWords)) continue;
+        if (!c || c->words != k.len || img.HashOf(*c) != k.hash || !CallsMatch(img, *c, k)) return false;
     }
     return true;
 }
@@ -248,12 +256,12 @@ struct SigFile {
 void ReadCalls(const toml::array& a, Sig& s) {
     s.leaf = false;
     for (auto& e : a) {
-        auto c = e.as_array();
-        if (!c || c->size() < 2) continue;
         Sig k;
-        k.len = uint32_t(c->get(0)->value_or(int64_t(0)));
-        k.hash = std::stoull(c->get(1)->value_or(std::string("0")), nullptr, 0);
-        if (c->size() > 2 && c->get(2)->as_array()) ReadCalls(*c->get(2)->as_array(), k);
+        if (auto c = e.as_array(); c && c->size() >= 2) {
+            k.len = uint32_t(c->get(0)->value_or(int64_t(0)));
+            k.hash = std::stoull(c->get(1)->value_or(std::string("0")), nullptr, 0);
+            if (c->size() > 2 && c->get(2)->as_array()) ReadCalls(*c->get(2)->as_array(), k);
+        }
         s.calls.push_back(k);
     }
 }
@@ -272,7 +280,12 @@ std::string WriteCalls(const Sig& s) {
     std::string r = "[";
     for (size_t i = 0; i < s.calls.size(); i++) {
         const Sig& c = s.calls[i];
-        r += (i ? ", [" : "[") + Hex(c.len) + ", \"" + Hex(c.hash) + "\"";
+        if (i) r += ", ";
+        if (!c.len) {
+            r += "0";
+            continue;
+        }
+        r += "[" + Hex(c.len) + ", \"" + Hex(c.hash) + "\"";
         if (!c.leaf) r += ", " + WriteCalls(c);
         r += "]";
     }

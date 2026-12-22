@@ -33,13 +33,26 @@ std::string Lower(std::string s) {
 
 int32_t Sext(uint32_t v, int bits) { return int32_t(v << (32 - bits)) >> (32 - bits); }
 
-// The image and its functions, as .pdata lists them
+// The image and its functions: the ones .pdata lists and the leaves between them
 
 struct Function {
     uint32_t va = 0;
     uint32_t words = 0;
+    bool leaf = false;  // not in .pdata, as it keeps no stack frame
     uint32_t End() const { return va + words * 4; }
 };
+
+constexpr uint32_t kBranchCond = 16;
+constexpr uint32_t kBranch = 18;
+constexpr uint32_t kBlr = 0x4E800020;
+constexpr uint32_t kBctr = 0x4E800420;
+
+uint32_t BranchTarget(uint32_t va, uint32_t w) {
+    int32_t li = Sext(w & 0x03FFFFFC, 26);
+    return (w & 2) ? uint32_t(li) : va + uint32_t(li);
+}
+
+bool IsJump(uint32_t w) { return w >> 26 == kBranch && !(w & 1); }
 
 std::vector<uint32_t> Masked(const struct Image& img, const Function& f);
 uint64_t Hash(const std::vector<uint32_t>& words);
@@ -60,6 +73,7 @@ struct Image {
         }
         if (!update.empty() && !LoadUpdate(path, update)) return false;
         ReadPdata();
+        AddLeaves();
         for (const Function& fn : functions) hashes.push_back(Hash(Masked(*this, fn)));
         return true;
     }
@@ -89,6 +103,40 @@ struct Image {
         functions.erase(std::unique(functions.begin(), functions.end(), same), functions.end());
     }
 
+    // instructions up to the first jump or return no earlier branch goes past, 0 if there is none before end
+    uint32_t LeafWords(uint32_t va, uint32_t end) const {
+        uint32_t past = va;
+        for (uint32_t p = va; p < end; p += 4) {
+            uint32_t w = Word(p);
+            uint32_t to = 0;
+            if (w >> 26 == kBranchCond) to = p + uint32_t(Sext(w & 0xFFFC, 16));
+            if (IsJump(w)) to = BranchTarget(p, w);
+            if (to > p && to < end) past = std::max(past, to);
+            bool ends = IsJump(w) || w == kBlr || w == kBctr;
+            if (ends && p >= past) return (p - va) / 4 + 1;
+        }
+        return 0;
+    }
+
+    // the code between two .pdata functions, or after the section's last
+    void AddLeaves() {
+        std::vector<Function> leaves;
+        for (size_t i = 0; i < functions.size(); i++) {
+            const xex::Section& s = *x.SectionAt(functions[i].va);
+            uint32_t end = std::min(s.va + s.size, x.base + uint32_t(x.memory.size()));
+            if (i + 1 < functions.size()) end = std::min(end, functions[i + 1].va);
+            for (uint32_t va = functions[i].End(); va < end;) {
+                bool code = Word(va) >> 26;  // zero in padding and import records
+                uint32_t words = code ? LeafWords(va, end) : 1;
+                if (!words) break;
+                if (code) leaves.push_back({va, words, true});
+                va += words * 4;
+            }
+        }
+        functions.insert(functions.end(), leaves.begin(), leaves.end());
+        std::sort(functions.begin(), functions.end(), [](auto& a, auto& b) { return a.va < b.va; });
+    }
+
     const Function* At(uint32_t va) const {
         auto before = [](const Function& f, uint32_t v) { return f.va < v; };
         auto it = std::lower_bound(functions.begin(), functions.end(), va, before);
@@ -102,7 +150,6 @@ struct Image {
 // half an address starts with (addis) and the low half that completes it (a D form whose base register still holds
 // that high half)
 
-constexpr uint32_t kBranch = 18;
 constexpr uint32_t kAddis = 15;
 
 bool IsDForm(uint32_t op) { return op == 14 || op == 24 || (op >= 32 && op <= 55) || op == 58 || op == 62; }
@@ -111,13 +158,6 @@ bool IsDsForm(uint32_t op) { return op == 58 || op == 62; }
 bool WritesRd(uint32_t op) { return op == 14 || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 58; }
 uint32_t Rd(uint32_t w) { return w >> 21 & 31; }
 uint32_t Ra(uint32_t w) { return w >> 16 & 31; }
-
-uint32_t BranchTarget(uint32_t va, uint32_t w) {
-    int32_t li = Sext(w & 0x03FFFFFC, 26);
-    return (w & 2) ? uint32_t(li) : va + uint32_t(li);
-}
-
-bool IsCall(uint32_t w) { return w >> 26 == kBranch && (w & 1); }
 
 std::vector<uint32_t> Masked(const Image& img, const Function& f) {
     bool high[32] = {};
@@ -147,12 +187,12 @@ uint64_t Hash(const std::vector<uint32_t>& words) {
     return h;
 }
 
-// the functions f calls, in order, each once
+// the functions f calls or jumps to, in order, each once
 std::vector<uint32_t> Callees(const Image& img, const Function& f) {
     std::vector<uint32_t> out;
     for (uint32_t va = f.va; va < f.End(); va += 4) {
         uint32_t w = img.Word(va);
-        if (!IsCall(w)) continue;
+        if (w >> 26 != kBranch) continue;
         uint32_t t = BranchTarget(va, w);
         if ((t < f.va || t >= f.End()) && img.At(t) && std::find(out.begin(), out.end(), t) == out.end())
             out.push_back(t);
@@ -333,7 +373,7 @@ void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<st
         if (!va) continue;
         const Function* f = img.At(va);
         if (!f) {
-            std::fprintf(stderr, "  %s at %s is no .pdata function start\n", name.c_str(), Hex(va).c_str());
+            std::fprintf(stderr, "  %s at %s is no function start\n", name.c_str(), Hex(va).c_str());
             continue;
         }
         Sig s = MakeSig(img, *f, kCallDepth);
@@ -514,7 +554,8 @@ uint32_t Partitions(const Image& img) {
     constexpr uint32_t kMaxParts = 256;
     constexpr uint64_t kPartWords = 25000;
     uint64_t words = 0;
-    for (const Function& f : img.functions) words += f.words;
+    for (const Function& f : img.functions)
+        if (!f.leaf) words += f.words;
     uint32_t parts = kFirstParts;
     while (parts < kMaxParts && words / kPartWords > parts * 3 / 2) parts *= 2;
     return parts;

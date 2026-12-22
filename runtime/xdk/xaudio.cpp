@@ -213,10 +213,6 @@ Voice* Find(uint32_t handle) {
     return it != g_voices.end() ? it->second.get() : nullptr;
 }
 
-uint32_t Virtual(uint32_t address) {
-    return address && address < mem::kPhysicalSize ? mem::VirtualFromPhysical(address) : address;
-}
-
 // Graph
 
 std::vector<MapEntry> ReadMap(uint32_t map) {
@@ -792,7 +788,7 @@ void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
     uint32_t flags = uint32_t(ctx.r[5]);
     ctx.r[3] = WithVoice(uint32_t(ctx.r[3]), [&](Voice& v) {
         Packet k;
-        k.buffer = Virtual(R32(p + kPacketBuffer));
+        k.buffer = R32(p + kPacketBuffer);
         k.bytes = R32(p + kPacketBytes);
         k.loops = R32(p + kPacketLoops);
         if (k.loops > kMaxLoops) k.loops = kLoopForever;
@@ -1131,7 +1127,7 @@ HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
     uint32_t flags = a[2];
     return WithVoice(a[0], [&](Voice& v) {
         Packet k;
-        k.buffer = Virtual(R32(p + kPacketBuffer));
+        k.buffer = R32(p + kPacketBuffer);
         k.bytes = R32(p + kPacketBytes);
         k.loops = R32(p + kPacketLoops);
         if (k.loops > kMaxLoops) k.loops = kLoopForever;

@@ -538,6 +538,32 @@ std::map<std::string, uint32_t> FindSymbols(const Image& img, const SigFile& sf,
     return found;
 }
 
+// functions other builds share with this one: names not found yet, where the other builds' sets agree on a free address
+void FindByOtherBuilds(const Image& img, const fs::path& xdk, const fs::path& own,
+                       std::map<std::string, uint32_t>& found, std::vector<std::string>& report) {
+    std::map<std::string, std::set<uint32_t>> places;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(xdk, ec)) {
+        fs::path file = e.path() / "signatures.toml";
+        SigFile sf;
+        if (e.path() == own || !fs::exists(file) || !LoadSigs(file, sf)) continue;
+        std::vector<std::string> unused;
+        for (auto& [name, va] : FindSymbols(img, sf, unused))
+            if (!found.count(name)) places[name].insert(va);
+    }
+    std::set<uint32_t> taken;
+    for (auto& [name, va] : found) taken.insert(va);
+    std::map<std::string, uint32_t> fresh;
+    for (auto& [name, vas] : places)
+        if (vas.size() == 1 && !taken.count(*vas.begin())) fresh[name] = *vas.begin();
+    DropSharedClaims(fresh, report);
+    if (fresh.empty()) return;
+    std::string line = "  " + std::to_string(fresh.size()) + " found by other builds' signatures:";
+    for (auto& [name, va] : fresh) line += " " + name;
+    report.push_back(line);
+    found.merge(fresh);
+}
+
 std::map<std::string, uint32_t> FindData(const Image& img, const SigFile& sf,
                                          const std::map<std::string, uint32_t>& found) {
     std::map<std::string, uint32_t> data;
@@ -626,8 +652,9 @@ int Scan(const ScanArgs& args) {
     if (!dir.empty()) std::fprintf(stderr, "  using %s\n", dir.string().c_str());
     std::vector<std::string> report;
     std::map<std::string, uint32_t> found = FindSymbols(img, sf, report);
-    std::map<std::string, uint32_t> symbols;
-    for (auto& [k, s] : sf.symbols) symbols[k] = found.count(k) ? found.at(k) : 0;
+    FindByOtherBuilds(img, args.xdk, dir, found, report);
+    std::map<std::string, uint32_t> symbols = found;
+    for (auto& [k, s] : sf.symbols) symbols.try_emplace(k, 0);
     std::map<std::string, uint32_t> data = FindData(img, sf, found);
     PrintScan(symbols, data, report);
     std::string s = XexTable(args, img, build);

@@ -8,7 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -112,6 +112,7 @@ void Load() {
     } catch (...) {
         return;
     }
+    s.monitor = t["monitor"].value_or(s.monitor);
     std::string mode = t["display_mode"].value_or(std::string(kModes[uint32_t(s.display_mode)]));
     for (uint32_t i = 0; i < 3; i++)
         if (mode == kModes[i]) s.display_mode = DisplayMode(i);
@@ -149,7 +150,8 @@ namespace {
 
 toml::table Table() {
     const Settings& s = Get();
-    toml::table t{{"display_mode", kModes[uint32_t(s.display_mode)]},
+    toml::table t{{"monitor", s.monitor},
+                  {"display_mode", kModes[uint32_t(s.display_mode)]},
                   {"width", int64_t(s.width)},
                   {"height", int64_t(s.height)},
                   {"render_percent", int64_t(s.render_percent)},
@@ -205,6 +207,54 @@ Mode Desktop() {
     return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
 }
 
+namespace {
+
+BOOL CALLBACK AddMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM list) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!GetMonitorInfoW(monitor, &mi)) return TRUE;
+    bool saved = EnumDisplaySettingsW(mi.szDevice, ENUM_REGISTRY_SETTINGS, &dm) && dm.dmPelsWidth;
+    // a monitor that was only just plugged in has no saved mode
+    if (!saved && !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) return TRUE;
+    Monitor m{{}, 0, {dm.dmPelsWidth, dm.dmPelsHeight}, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0};
+    for (const wchar_t* c = mi.szDevice; *c; c++) m.device += char(*c);
+    m.number = std::atoi(m.device.c_str() + m.device.find_last_not_of("0123456789") + 1);
+    reinterpret_cast<std::vector<Monitor>*>(list)->push_back(m);
+    return TRUE;
+}
+
+struct MonitorSearch {
+    std::wstring device;
+    HMONITOR found;
+};
+
+BOOL CALLBACK MatchMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
+    MonitorSearch& search = *reinterpret_cast<MonitorSearch*>(param);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi) || search.device != mi.szDevice) return TRUE;
+    search.found = monitor;
+    return FALSE;
+}
+
+}  // namespace
+
+std::vector<Monitor> Monitors() {
+    std::vector<Monitor> list;
+    EnumDisplayMonitors(nullptr, nullptr, AddMonitor, LPARAM(&list));
+    if (list.empty()) list.push_back({"", 1, Desktop(), true});
+    std::sort(list.begin(), list.end(), [](const Monitor& a, const Monitor& b) { return a.number < b.number; });
+    return list;
+}
+
+void* FindMonitor(const std::string& device) {
+    MonitorSearch search{std::wstring(device.begin(), device.end()), nullptr};
+    if (!device.empty()) EnumDisplayMonitors(nullptr, nullptr, MatchMonitor, LPARAM(&search));
+    return search.found ? search.found : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
 Mode Output() {
     const Settings& s = Get();
     if (s.width && s.height) return {s.width, s.height};
@@ -212,16 +262,8 @@ Mode Output() {
 }
 
 bool Widescreen() {
-    // asked per frame and per HUD quad: the desktop mode lookup only runs when the resolution setting changes
-    static std::atomic<uint64_t> key{~0ull};
-    static std::atomic<bool> wide{true};
-    const Settings& s = Get();
-    uint64_t k = uint64_t(s.width) << 32 | s.height;
-    if (key.exchange(k) != k) {
-        Mode m = Output();
-        wide = m.width * 2 >= m.height * 3;  // 3:2 or wider
-    }
-    return wide;
+    Mode m = CachedOutput();
+    return m.width * 2 >= m.height * 3;  // 3:2 or wider
 }
 
 float FrameAspect() {

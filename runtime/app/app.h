@@ -35,6 +35,7 @@ struct Port {
 };
 
 struct Settings {
+    std::string monitor;  // a Monitor::device, empty for the primary
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
@@ -69,6 +70,14 @@ struct Mode {
 Mode Desktop();
 Mode Output();
 Mode CachedOutput();  // Output for every frame: looked up again only when the setting or the window's monitor changes
+struct Monitor {
+    std::string device;  // \\.\DISPLAY1
+    int number;          // Windows' own number for it
+    Mode desktop;
+    bool primary;
+};
+std::vector<Monitor> Monitors();               // the connected ones in number order, never empty
+void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empty or an unplugged one
 float RenderScale(uint32_t guest_height);
 // the Language ids the found release ships, else GameInfo::languages
 const std::vector<uint32_t>& Languages();

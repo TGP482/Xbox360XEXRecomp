@@ -98,6 +98,13 @@ set(XEX_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
 
 file(GLOB XEX_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XEX_SDK_DIR}/runtime/*/*.cpp)
+# a library for what only some games use, the rest never link it
+list(FILTER XEX_RUNTIME_SOURCES EXCLUDE REGEX "/app/panel\\.cpp$")
+add_library(xex_optional STATIC ${XEX_SDK_DIR}/runtime/app/panel.cpp)
+target_include_directories(xex_optional PRIVATE ${XEX_SDK_DIR}/runtime)
+target_include_directories(xex_optional SYSTEM PRIVATE ${imgui_SOURCE_DIR})
+target_compile_options(xex_optional PRIVATE -fno-strict-aliasing)
+target_compile_definitions(xex_optional PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 
 # the shader compiler the renderers load, dxcompiler.dll and dxil.dll: the release's unless XEX_DXC_DIR says
 if(NOT XEX_DXC_DIR)
@@ -244,9 +251,9 @@ function(add_xex_image target xex config partitions game_dir)
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR})
     target_compile_options(${target} PRIVATE -fno-strict-aliasing)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
-    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus Vulkan::Headers $<LINK_ONLY:SDL3::SDL3-static>
-        d3d11 d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32 mfplat
-        mfreadwrite mfuuid shlwapi)
+    target_link_libraries(${target} PRIVATE xex_optional tomlplusplus::tomlplusplus Vulkan::Headers
+        $<LINK_ONLY:SDL3::SDL3-static> d3d11 d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp
+        winmm dwmapi ws2_32 mfplat mfreadwrite mfuuid shlwapi)
     target_link_libraries(${target} PRIVATE ${GEN}/code.lib delayimp)
     target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/delayload:${target}.dll)
     add_custom_command(TARGET ${target} POST_BUILD

@@ -99,13 +99,16 @@ struct Image {
 };
 
 // Instructions whose fields move when the library is linked elsewhere: branch targets out of the function, the high
-// half an address starts with (addis) and the low half that completes it (a D form with that register as its base)
+// half an address starts with (addis) and the low half that completes it (a D form whose base register still holds
+// that high half)
 
 constexpr uint32_t kBranch = 18;
 constexpr uint32_t kAddis = 15;
 
 bool IsDForm(uint32_t op) { return op == 14 || op == 24 || (op >= 32 && op <= 55) || op == 58 || op == 62; }
 bool IsDsForm(uint32_t op) { return op == 58 || op == 62; }
+// addi and the integer loads
+bool WritesRd(uint32_t op) { return op == 14 || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 58; }
 uint32_t Rd(uint32_t w) { return w >> 21 & 31; }
 uint32_t Ra(uint32_t w) { return w >> 16 & 31; }
 
@@ -131,6 +134,7 @@ std::vector<uint32_t> Masked(const Image& img, const Function& f) {
         } else if (IsDForm(op) && Ra(w) && high[Ra(w)]) {
             w &= IsDsForm(op) ? 0xFFFF0003 : 0xFFFF0000;
         }
+        if (WritesRd(op)) high[Rd(w)] = false;
         out.push_back(w);
     }
     return out;

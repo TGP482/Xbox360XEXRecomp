@@ -39,6 +39,7 @@ const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
 // in DisplayMode order
 const char* const kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"};
+const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "TRITANOPIA"};
 // in Language order
 const char* const kLanguageNames[] = {"AUTOMATIC", "ENGLISH", "JAPANESE", "GERMAN", "FRENCH", "SPANISH", "ITALIAN",
                                       "KOREAN", "TRADITIONAL CHINESE", "PORTUGUESE", "SIMPLIFIED CHINESE", "POLISH",
@@ -62,6 +63,7 @@ enum class RowId {
     Vsync,
     HdrOutput,
     MaxFps,
+    ColourBlind,
     Renderer,
     Aniso,
     PauseOnFocusLoss,
@@ -92,6 +94,7 @@ constexpr Row kRows[] = {
     {RowId::Vsync, "VERTICAL SYNC"},
     {RowId::HdrOutput, "HDR OUTPUT"},
     {RowId::MaxFps, "MAX FRAME RATE"},
+    {RowId::ColourBlind, "COLOUR BLIND MODE"},
     {RowId::Heading, "GRAPHICS"},
     {RowId::Renderer, "RENDERER"},
     {RowId::Aniso, "ANISOTROPIC FILTERING"},
@@ -306,6 +309,7 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::RenderResolution:
             s.render_percent = uint32_t(StepRange(int(s.render_percent), kRenderMin, kRenderMax, kRenderStep, step));
             break;
+        case RowId::ColourBlind: s.colour_blind = uint32_t(Wrap(int(s.colour_blind), step, 4)); break;
         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
         case RowId::Renderer: StepRenderer(s, step); break;
@@ -352,6 +356,7 @@ std::string Text(RowId id, Settings& s) {
     if (bool* flag = ToggleFlag(s, id)) return *flag ? "ON" : "OFF";
     switch (id) {
         case RowId::RenderResolution: return RenderText(s);
+        case RowId::ColourBlind: return kColourBlindNames[std::min(s.colour_blind, 3u)];
         case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
         case RowId::Renderer: return kRendererNames[RendererIndex(s)];
@@ -422,8 +427,9 @@ bool Greyed(RowId id) {
     return id == RowId::DumpFormat && !Get().dump_textures;
 }
 
-// left out where the game has no choice of language or no voice chat
+// left out where the game colours the frame itself, has no choice of language or no voice chat
 bool Hidden(RowId id) {
+    if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
     if (id == RowId::Language) return Languages().size() < 2;
     return (id == RowId::Microphone || id == RowId::PushToTalk) && !kGame.talk_key;
 }

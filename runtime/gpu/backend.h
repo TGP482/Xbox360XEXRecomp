@@ -103,7 +103,7 @@ bool HdrOn();  // what the last look up found, any thread
 // the frame (t0) and the overlay (t1) at the back buffer's size into HDR10: p0 in b1 is SDR white and peak nits, z 1 for
 // SDR output decoded as Windows does
 extern const char kHdr10Hlsl[];
-// GameInfo::frame_colour as three float4 rows, the first w 1; false leaves rows as they were
+// GameInfo::frame_colour or the colour blind setting as three float4 rows, the first w 1; false leaves rows alone
 bool FrameColour(float rows[12]);
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir; stays set while the title presents nothing

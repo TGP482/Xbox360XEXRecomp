@@ -40,6 +40,7 @@ struct Settings {
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
     bool hdr_output = true;          // HDR10 on a display with Windows HDR on
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
@@ -177,7 +178,8 @@ struct GameInfo {
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's
-    bool (*frame_colour)(float m[9]);  // render thread: a 3x3 matrix on the shown frame's linear colour, false for none
+    // render thread: a 3x3 matrix on the shown frame's linear colour, false for none; null for the colour blind setting
+    bool (*frame_colour)(float m[9]);
     // the title draws half a pixel up and left, as Direct3D 9 on a PC wants, so its screen passes end on pixel edges
     bool half_pixel_offset;
 };

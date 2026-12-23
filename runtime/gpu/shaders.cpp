@@ -631,6 +631,8 @@ private:
     }
 
     void EmitStraight(const std::vector<Cf>& cfs);
+    void EmitLoopStart(const Cf& cf);
+    void EmitLoopEnd();
     void EmitDispatch(const std::vector<Cf>& cfs);
     bool EmitBranch(const Cf& cf, uint32_t index, uint32_t count);
     void EmitExec(const Cf& cf);
@@ -1286,9 +1288,45 @@ void Translator::EmitExec(const Cf& cf) {
     Close();
 }
 
-// no jumps, calls or loops: the execs in order
+// no jumps or calls, and every loop closed by its own end with the shader's end outside
+bool Structured(const std::vector<Cf>& cfs) {
+    std::vector<uint32_t> open;
+    for (uint32_t i = 0; i < cfs.size(); i++) {
+        const Cf& cf = cfs[i];
+        if (cf.IsExec() && cf.EndsShader()) return open.empty();
+        if (!cf.Branches()) continue;
+        if (cf.Op() == kCfLoopStart) {
+            open.push_back(i);
+            continue;
+        }
+        if (cf.Op() != kCfLoopEnd || open.empty()) return false;
+        const Cf& start = cfs[open.back()];
+        if (cf.Target() != open.back() + 1 || start.Target() != i + 1 || start.LoopId() != cf.LoopId()) return false;
+        open.pop_back();
+    }
+    return open.empty();
+}
+
+void Translator::EmitLoopStart(const Cf& cf) {
+    Open("");
+    Line(F("uint lc = LoopConst(%u);", cf.LoopId()));
+    Line("int outer = aL;");
+    Line("aL = int((lc >> 8) & 255);");
+    Open("[loop] for (uint n = 0; n < (lc & 255); n++)");
+}
+
+void Translator::EmitLoopEnd() {
+    Line("aL += int(lc << 8) >> 24;");
+    Close();
+    Line("aL = outer;");
+    Close();
+}
+
+// the execs in order, loops as real ones: FXC turned a loop through EmitDispatch into constant black
 void Translator::EmitStraight(const std::vector<Cf>& cfs) {
     for (const Cf& cf : cfs) {
+        if (cf.Op() == kCfLoopStart) EmitLoopStart(cf);
+        if (cf.Op() == kCfLoopEnd) EmitLoopEnd();
         if (!cf.IsExec()) continue;
         EmitExec(cf);
         if (cf.EndsShader()) return;
@@ -1685,8 +1723,8 @@ std::string Translator::Translate() {
     std::vector<Cf> cfs = ParseControlFlow(code_, dwords_);
     bool branches = std::any_of(cfs.begin(), cfs.end(), [](const Cf& cf) { return cf.Branches(); });
     indent_ = 1;
-    if (branches) EmitDispatch(cfs);
-    else EmitStraight(cfs);
+    if (Structured(cfs)) EmitStraight(cfs);
+    else EmitDispatch(cfs);
     if (branches) plain_ = false;
     if (!Pixel()) PositionConstants();
     info_.kills = body_.find("Kill(") != std::string::npos;

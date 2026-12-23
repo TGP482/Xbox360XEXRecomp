@@ -603,7 +603,7 @@ struct PipelineKey {
 };
 
 // cache\pipeline_records_vulkan.bin: the header, then per pipeline its record and the shaders' SPIR-V
-constexpr uint32_t kPipelineRecordsMagic = 0x31525056;
+constexpr uint32_t kPipelineRecordsMagic = 0x32525056;
 struct PipelineRecord {
     PipelineKey key;
     uint32_t vs_size = 0;

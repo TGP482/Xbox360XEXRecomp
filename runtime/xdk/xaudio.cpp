@@ -411,6 +411,8 @@ bool XmaReady(Voice& v, uint32_t f) {
         if (v.xma_packet >= packets || !v.xma_budget) return false;
         v.xma_budget--;
         v.xma->Packet(static_cast<const uint8_t*>(HostPtr(p.buffer + v.xma_packet++ * kXmaPacketBytes)), v.pcm);
+        // room for the whole buffer by its first packet, as growing copies a long sound inside a mix frame
+        if (v.xma_packet == 1) v.pcm.reserve(v.pcm.size() * packets * 2);
     }
     return true;
 }

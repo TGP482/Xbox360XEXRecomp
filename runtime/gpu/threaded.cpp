@@ -872,13 +872,14 @@ private:
     // one lock per batch: the last one finished, the next one taken
     void Run() {
         std::vector<std::unique_ptr<Command>> batch;
-        bool gather = inner_->BatchesDraws();
+        bool gather = false;
         for (;;) {
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
                 ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
                 if (queue_.empty()) return;
+                gather = inner_->BatchesDraws();
                 Take(batch, gather);
             }
             // draws in a row go to the renderer together, the rest in order between them
@@ -892,10 +893,10 @@ private:
                 DrawKept();
                 Execute(*c);
                 ran_.store(c->seq, std::memory_order_release);
-                gather = inner_->BatchesDraws();
+                // Stop frees the renderer as soon as its job has run
+                if (c->op != Op::Job) gather = inner_->BatchesDraws();
             }
             DrawKept();
-            gather = inner_->BatchesDraws();
         }
     }
 

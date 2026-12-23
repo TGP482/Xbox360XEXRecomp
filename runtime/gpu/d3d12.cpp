@@ -1282,7 +1282,8 @@ bool D3D12Backend::CreateDevice() {
     tearing_ = tear;
     D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3{};
     if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3)))) {
-        barycentrics_ = o3.BarycentricsSupported;
+        // older Proton versions break these shaders and AMD's driver crashes on them
+        barycentrics_ = o3.BarycentricsSupported && !app::OnWine();
     }
     return true;
 }

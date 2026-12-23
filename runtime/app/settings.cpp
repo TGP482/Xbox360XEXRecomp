@@ -32,8 +32,6 @@ const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};  // by Renderer
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
-bool OnWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
-
 // "keyboard", "controllerN", both joined by '+', or "none"
 std::string PortName(const Port& p) {
     std::string name = p.keyboard ? "keyboard" : "";
@@ -98,6 +96,8 @@ Settings& Get() {
     static Settings s;
     return s;
 }
+
+bool OnWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
 
 Renderer DefaultRenderer() {
     if (OnWine() && gpu::Supported(Renderer::Vulkan)) return Renderer::Vulkan;

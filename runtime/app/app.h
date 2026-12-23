@@ -19,6 +19,7 @@ inline const char* RendererName(Renderer r) {
     if (r == Renderer::D3D11) return "Direct3D 11";
     return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
 }
+bool OnWine();  // or Proton
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 inline constexpr int kPorts = 4;

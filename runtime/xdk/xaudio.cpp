@@ -44,6 +44,7 @@ constexpr uint32_t kFail = 0x80004005;        // E_FAIL
 constexpr uint32_t kInvalidArg = 0x80070057;  // E_INVALIDARG
 constexpr uint32_t kQueueMin = 3;              // host buffers of a frame kept queued, grown on a starve
 constexpr uint32_t kQueueMax = 10;
+constexpr int kEnginePriority = 15;  // the library's own thread sets it
 constexpr uint32_t kXmaPacketBytes = audio::XmaDecoder::kPacketBytes;
 constexpr uint32_t kXmaPacketsPerFrame = 16;  // a working stream needs one or two
 constexpr uint8_t kReverbEffect = 3;  // the id of the library's reverb in its effect table
@@ -580,6 +581,7 @@ void RunCallbacks(PPCContext& ctx) {
 // a device
 void StartMixer() {
     StartHostThread("xaudio", [](PPCContext& ctx) {
+        SetPriority(*Current(), kEnginePriority);
         bool host = audio::OpenOutput();
         static_assert(kMasterChannels == audio::kChannels);
         std::vector<float> frame(size_t(kFrame) * kMasterChannels);

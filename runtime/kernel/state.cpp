@@ -19,7 +19,7 @@ const char* TypeName(ObjType t) {
 // a running thread's registers are those of its last call
 void WriteThread(std::FILE* out, const Thread& t) {
     std::fprintf(out, "thread %X%s processor %u priority %d suspended %d stack %08X to %08X\n", t.id,
-                 &t == Current() ? " (took this)" : "", t.processor.load(), t.priority, t.suspend.load(),
+                 &t == Current() ? " (took this)" : "", t.processor.load(), t.priority.load(), t.suspend.load(),
                  t.stack_top - t.stack_size, t.stack_top);
     for (const ObjectRef& o : WaitsOn(t)) {
         std::fprintf(out, "  waits on %s %08X %s\n", TypeName(o->type), o->guest, o->name.c_str());

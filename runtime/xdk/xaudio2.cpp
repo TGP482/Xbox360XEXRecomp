@@ -39,6 +39,7 @@ constexpr uint32_t kMasterChannelMask = 0x3F;
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
 constexpr uint32_t kQueueMin = 3;      // host buffers of a pass kept queued, grown on a starve
 constexpr uint32_t kQueueMax = 10;
+constexpr int kEnginePriority = 15;  // as XAudio's own thread
 constexpr uint32_t kObjectBytes = 0x40;
 
 constexpr uint32_t kOk = 0;
@@ -1762,6 +1763,7 @@ void MixPass(PPCContext& ctx, float* out) {
 // a pass at a time into the host's voice, keeping a few queued; the clock paces it without a device
 void StartMixer() {
     StartHostThread("xaudio2", [](PPCContext& ctx) {
+        SetPriority(*Current(), kEnginePriority);
         bool host = audio::OpenOutput();
         std::vector<float> pass(size_t(kPassFrames) * kMasterChannels);
         uint32_t target = kQueueMin;

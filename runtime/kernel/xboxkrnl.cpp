@@ -626,7 +626,7 @@ KERNEL_EXPORT(0x99, KeSetBasePriorityThread) {
     Thread* t = ThreadAt(a[0]);
     if (!t) return 0;
     int old = t->priority;
-    t->priority = int32_t(a[1]);
+    SetPriority(*t, int32_t(a[1]));
     return uint32_t(old);
 }
 

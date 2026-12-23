@@ -174,6 +174,24 @@ void PlaceOnCore(const Thread& t) {
     size_t core = (FirstGuestCore(cores.size()) + t.processor) % cores.size();
     ::SetThreadAffinityMask(static_cast<HANDLE>(t.host), cores[core]);
 }
+
+constexpr int kRealtime = 15;  // sound engines ask for this or more
+
+// a raised thread runs before the others on its core, as on the console. None goes below normal, the host's own
+// threads would starve it
+void ApplyPriority(const Thread& t) {
+    int priority = std::clamp(t.priority.load(), THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_HIGHEST);
+    if (t.priority >= kRealtime) priority = THREAD_PRIORITY_TIME_CRITICAL;
+    ::SetThreadPriority(static_cast<HANDLE>(t.host), priority);
+}
+
+// t's host thread, which calls this
+void KeepHost(Thread& t) {
+    HANDLE self = nullptr;
+    ::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &self, 0, FALSE,
+                      DUPLICATE_SAME_ACCESS);
+    t.host = self;
+}
 #endif
 
 ThreadRef NewThread(uint32_t stack_size, uint8_t processor) {
@@ -233,11 +251,9 @@ void StartThread(ThreadRef t) {
         std::snprintf(name, sizeof(name), "guest %X", t->id);
         NameHostThread(name);
 #ifdef _WIN32
-        HANDLE self = nullptr;
-        ::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &self, 0, FALSE,
-                          DUPLICATE_SAME_ACCESS);
-        t->host = self;
+        KeepHost(*t);
         PlaceOnCore(*t);
+        ApplyPriority(*t);
 #endif
         PPCContext ctx;
         InitContext(*t, ctx);
@@ -263,6 +279,9 @@ void StartHostThread(const char* name, std::function<void(PPCContext&)> fn) {
     Spawn([t, fn, n] {
         t_current = t;
         NameHostThread(n.c_str());
+#ifdef _WIN32
+        KeepHost(*t);
+#endif
         PPCContext ctx;
         InitContext(*t, ctx);
         fn(ctx);
@@ -310,6 +329,13 @@ void SetProcessor(Thread& t, uint8_t processor) {
     W8(t.pcr + kPcrProcessor, processor);
 #ifdef _WIN32
     if (t.host) PlaceOnCore(t);
+#endif
+}
+
+void SetPriority(Thread& t, int priority) {
+    t.priority = priority;
+#ifdef _WIN32
+    if (t.host) ApplyPriority(t);
 #endif
 }
 

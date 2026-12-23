@@ -196,14 +196,14 @@ struct Thread : Object {
     uint32_t tls = 0;  // the title's static TLS block
     uint32_t exit_code = 0;
     std::atomic<uint8_t> processor{0};
-    int priority = 0;
+    std::atomic<int> priority{0};  // steps over the title's normal
     std::atomic<int> suspend{0};
     std::mutex apc_lock;
     std::deque<std::array<uint32_t, 4>> apcs;  // routine, arg1, arg2, arg3
     std::condition_variable resume_cv;
     std::vector<uint32_t> tls_slots;  // KeTlsGetValue and KeTlsSetValue
     PPCContext* ctx = nullptr;
-    void* host = nullptr;  // its host thread, placed on its processor's core
+    std::atomic<void*> host{nullptr};  // its host thread, placed on its processor's core
     Thread() : Object(ObjType::Thread) {}
 };
 using ThreadRef = std::shared_ptr<Thread>;
@@ -229,6 +229,7 @@ void Resume(Thread& t);
 uint32_t Suspend(Thread& t);  // previous count; another thread stops at its next kernel wait, delay or yield
 void SuspendPoint();           // blocks the current thread while it is suspended
 void SetProcessor(Thread& t, uint8_t processor);
+void SetPriority(Thread& t, int priority);
 void UseHostCores();  // the calling host thread runs on the cores the guest's processors leave
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);

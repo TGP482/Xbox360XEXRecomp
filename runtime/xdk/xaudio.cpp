@@ -1740,9 +1740,18 @@ struct Slot {
     uint32_t fn;
 };
 
+// a method that is missing here, or whose place a build does not name
+void OtherMethod(PPCContext& ctx, uint8_t*) {
+    static std::once_flag told;
+    std::call_once(told, [&] {
+        LOGR("xaudio: a voice method the SDK does not have, called from %08X", uint32_t(ctx.lr));
+    });
+    ctx.r[3] = kFail;
+}
+
 uint32_t MakeVtable(std::initializer_list<Slot> slots) {
     uint32_t vt = mem::AllocSystem(kVtableBytes);
-    std::memset(HostPtr(vt), 0, kVtableBytes);
+    for (uint32_t offset = 0; offset < kVtableBytes; offset += 4) W32(vt + offset, dispatch::HostThunk(OtherMethod));
     for (const Slot& s : slots)
         if (s.offset < kVtableBytes) W32(vt + s.offset, s.fn);
     return vt;
@@ -1755,6 +1764,7 @@ constexpr uint32_t kGetEffectParamSlot = 0x1C;
 
 uint32_t VoiceVtable() {
     return MakeVtable({
+        {XDK_XAudioVoiceSlot_AddRef, Method<AddRef>()},
         {XDK_XAudioVoiceSlot_Release, Method<Release>()},
         {kGetEffectStateSlot, Method<GetEffectState>()},
         {kSetEffectStateSlot, Method<SetEffectState>()},

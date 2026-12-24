@@ -86,6 +86,7 @@ XAudio_PlaceBeforeStart = 1
 
 # voices as guest objects: vtable slots read from the wrappers 8275C730 to 8275CD50, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C
+XAudioVoiceSlot_AddRef = 0x4
 XAudioVoiceSlot_Release = 0x8
 XAudioVoiceSlot_SetEffectState = 0x18
 XAudioVoiceSlot_SetEffectParam = 0x20

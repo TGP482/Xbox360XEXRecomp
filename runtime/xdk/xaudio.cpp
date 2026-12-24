@@ -178,6 +178,7 @@ void FreeAllocator(uint32_t object);
 
 // made by its Create and run by its Process on the mixer thread
 struct Effect {
+    uint8_t id = 0;
     uint32_t object = 0;  // zero when it could not be made and once released
     uint8_t flags = 0;
     std::atomic<bool> enabled = true;
@@ -406,6 +407,7 @@ std::shared_ptr<Chain> MakeChain(PPCContext& ctx, uint32_t chain, uint32_t chann
         uint8_t id = R8(init);
         uint32_t create = CreateOf(id);
         Effect& e = c->effects.emplace_back();
+        e.id = id;
         if (create) {
             MakeEffect(ctx, *c, e, create, init);
         } else {
@@ -728,6 +730,7 @@ std::vector<Rendered> TakeStage(const std::vector<uint32_t>& submixes) {
         if (v->left) v->left--;
         list.push_back({handle, v->chain, v->mix});
         for (float& x : list.back().samples) x *= v->volume;
+        sound::SaveSubmix(handle, v->channels, kRate, list.back().samples);
         std::fill(v->mix.begin(), v->mix.end(), 0.0f);
     }
     return list;
@@ -786,7 +789,7 @@ void ListVoice(const Voice& v) {
     sound::List("\n     volume %.1f", sound::Db(v.volume));
     if (v.chain)
         for (const Effect& e : v.chain->effects)
-            sound::List(" effect %08X%s", e.object ? kernel::R32(e.object) : 0, e.enabled ? "" : " off");
+            sound::List(" effect %u %08X%s", e.id, e.object ? kernel::R32(e.object) : 0, e.enabled ? "" : " off");
     ListOutputs(v);
 }
 

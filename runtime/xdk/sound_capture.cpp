@@ -87,18 +87,28 @@ WavHead HeadOf(uint32_t channels, uint32_t rate, uint32_t bits, bool real, uint3
     return h;
 }
 
-// 48 kHz 5.1 float
+// float samples
 class WavFile {
 public:
     ~WavFile() { Close(); }
-    bool Open(const std::filesystem::path& file) {
+    bool Open(const std::filesystem::path& file, uint32_t channels, uint32_t rate) {
         out_.reset(_wfopen(file.c_str(), L"wb"));
+        channels_ = channels;
+        rate_ = rate;
         frames_ = 0;
+        if (out_) std::setvbuf(out_.get(), nullptr, _IOFBF, 1 << 16);
         if (out_) WriteHeader();
         return out_ != nullptr;
     }
-    void Add(const float* mix) {
-        if (out_) frames_ += uint32_t(std::fwrite(mix, sizeof(float) * audio::kChannels, kFrame, out_.get()));
+    uint32_t Channels() const { return channels_; }
+    void Add(const float* samples, size_t frames) {
+        if (out_) frames_ += uint32_t(std::fwrite(samples, sizeof(float) * channels_, frames, out_.get()));
+    }
+    // silence up to a frame
+    void AddSilence(uint64_t frame) {
+        if (frame <= frames_) return;
+        size_t missing = size_t(frame - frames_);
+        Add(std::vector<float>(missing * channels_).data(), missing);
     }
     void Close() {
         if (!out_) return;
@@ -109,12 +119,14 @@ public:
 
 private:
     void WriteHeader() {
-        constexpr uint32_t kSpeakers = 0x3F;
-        uint32_t bytes = frames_ * audio::kChannels * uint32_t(sizeof(float));
-        WavHead h = HeadOf(audio::kChannels, audio::kOutputRate, 32, true, kSpeakers, bytes);
+        uint32_t speakers = channels_ == audio::kChannels ? 0x3F : 0;
+        uint32_t bytes = frames_ * channels_ * uint32_t(sizeof(float));
+        WavHead h = HeadOf(channels_, rate_, 32, true, speakers, bytes);
         std::fwrite(&h, sizeof(h), 1, out_.get());
     }
     File out_;
+    uint32_t channels_ = 0;
+    uint32_t rate_ = 0;
     uint32_t frames_ = 0;
 };
 
@@ -183,10 +195,13 @@ struct Output {
     std::unordered_map<uint32_t, Track> tracks;
     SavedSounds sounds;
     std::unordered_map<size_t, std::string> files;  // by the hash of their first packet
+    std::filesystem::path folder;
+    std::map<uint32_t, WavFile> submixes;  // each once it has sound
 
-    bool Open(const std::filesystem::path& mix, const std::filesystem::path& list) {
+    bool Open(const std::filesystem::path& mix, const std::filesystem::path& list, const std::filesystem::path& subs) {
+        folder = subs;
         voices.reset(_wfopen(list.c_str(), L"w"));
-        if (!voices || !wav.Open(mix)) return false;
+        if (!voices || !wav.Open(mix, audio::kChannels, audio::kOutputRate)) return false;
         std::setvbuf(voices.get(), nullptr, _IOFBF, kBuffer);
         std::fputs("seconds into the WAV, voice, how it plays, again when that changes. Levels are in dB, to a voice "
                    "as channel>its channel. An effect is named by its vtable",
@@ -385,7 +400,9 @@ bool Start() {
     g_capture.file.reset(_wfopen((g_capture.dir / L"sound.capture").c_str(), L"wb"));
     g_capture.calls.reset(_wfopen((g_capture.dir / L"calls.txt").c_str(), L"w"));
     g_out = std::make_unique<Output>();
-    if (!g_capture.file || !g_capture.calls || !g_out->Open(g_capture.dir / "mix.wav", g_capture.dir / "voices.txt")) {
+    const std::filesystem::path& dir = g_capture.dir;
+    bool open = g_out->Open(dir / "mix.wav", dir / "voices.txt", dir / "submixes");
+    if (!g_capture.file || !g_capture.calls || !open) {
         LOGE("sound capture: %s cannot be written", g_capture.dir.string().c_str());
         g_capture.file.reset();
         g_out.reset();
@@ -490,12 +507,32 @@ bool LoadEffects(uint32_t voice, std::vector<float>& samples) {
     return true;
 }
 
+void SaveSubmix(uint32_t submix, uint32_t channels, uint32_t rate, const std::vector<float>& samples) {
+    if (!g_on.load(std::memory_order_relaxed) && !g_remixing) return;
+    std::lock_guard lock(g_lock);
+    if (!g_out || (!g_in_frame && !g_remixing)) return;
+    bool sound = std::any_of(samples.begin(), samples.end(), [](float x) { return x != 0; });
+    if (!sound && !g_out->submixes.contains(submix)) return;
+    auto [entry, added] = g_out->submixes.try_emplace(submix);
+    WavFile& file = entry->second;
+    if (added) {
+        char name[24];
+        std::snprintf(name, sizeof(name), "submix_%08X.wav", submix);
+        std::error_code ec;
+        std::filesystem::create_directories(g_out->folder, ec);
+        file.Open(g_out->folder / name, channels, rate);
+    }
+    if (file.Channels() != channels) return;  // another voice at its address
+    file.AddSilence(g_out->frames * rate / audio::kOutputRate);
+    file.Add(samples.data(), samples.size() / channels);
+}
+
 bool AddFrame(const float* mix) {
     if (!g_on.load(std::memory_order_relaxed) && !g_remixing) return false;
     std::lock_guard lock(g_lock);
     if (g_in_frame) g_capture.Write(Kind::Frame, 0, nullptr, 0);
     else if (!g_remixing) return false;
-    g_out->wav.Add(mix);
+    g_out->wav.Add(mix, kFrame);
     g_out->frames += kFrame;
     return true;
 }
@@ -560,7 +597,9 @@ std::filesystem::path Remix(const std::filesystem::path& capture) {
     for (int n = 2; file.empty() || std::filesystem::exists(file); n++)
         file = capture.parent_path() / ("mix " + std::to_string(n) + ".wav");
     g_out = std::make_unique<Output>();
-    if (!g_out->Open(file, std::filesystem::path(file).replace_extension(".txt"))) return {};
+    std::string name = file.stem().string();
+    std::filesystem::path folder = file.parent_path();
+    if (!g_out->Open(file, folder / (name + ".txt"), folder / (name + " submixes"))) return {};
     auto ctx = std::make_unique<PPCContext>();
     std::vector<float> mix(size_t(kFrame) * audio::kChannels);
     for (Record r; Next(in.get(), r);) {

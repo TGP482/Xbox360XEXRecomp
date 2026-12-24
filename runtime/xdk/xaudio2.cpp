@@ -1924,6 +1924,7 @@ void ProcessEngine(PPCContext& ctx, std::unique_lock<std::mutex>& lock, uint32_t
     for (uint32_t object : submixes) {
         Voice* v = FindVoice(object);
         if (!v || (!v->fed && Rests(*v))) continue;
+        sound::SaveSubmix(object, v->channels, v->rate, v->mix);
         std::vector<Pending> one{Take(*v, v->mix, v->rate, !v->fed)};
         RunEffects(ctx, lock, one);
         Finish(one);
@@ -1936,6 +1937,7 @@ void MixMaster(PPCContext& ctx, std::unique_lock<std::mutex>& lock, uint32_t eng
     Engine* e = FindEngine(engine);
     if (!e || !e->master) return;
     Voice& m = *e->master;
+    sound::SaveSubmix(m.object, m.channels, m.rate, m.mix);
     std::vector<Pending> one{Take(m, m.mix, m.rate, false)};
     RunEffects(ctx, lock, one);
     Voice* still = FindVoice(one[0].voice);

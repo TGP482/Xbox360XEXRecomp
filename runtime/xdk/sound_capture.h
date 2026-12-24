@@ -1,8 +1,9 @@
 #pragma once
 // F4's sound capture, a folder in captures: calls.txt lists every call the title makes to its audio library with its
 // values, its answer and the guest code that made it, voices.txt how each voice played, sounds holds their samples,
-// mix.wav is the engine's 5.1 mix, and sound.capture dropped on the executable is mixed again by that build. Effects
-// are guest code and do not run then: a mix again plays what they gave when it was recorded
+// submixes what reached each submix before its effects, mix.wav is the engine's 5.1 mix, and sound.capture dropped on
+// the executable is mixed again by that build. Effects are guest code and do not run then: a mix again plays what they
+// gave when it was recorded
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -103,6 +104,7 @@ void BeginFrame();                       // under the engine's lock, as a frame 
 void SaveEffects(uint32_t voice, const std::vector<float>& samples);
 bool HasEffects(uint32_t voice);  // a mix again's, this frame
 bool LoadEffects(uint32_t voice, std::vector<float>& samples);
+void SaveSubmix(uint32_t submix, uint32_t channels, uint32_t rate, const std::vector<float>& samples);  // a frame of it
 bool AddFrame(const float* mix);  // true when the engine lists its voices next
 
 // a sound's samples as the title has them, PCM big endian

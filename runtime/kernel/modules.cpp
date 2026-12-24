@@ -40,7 +40,7 @@ void FreeModule(uint32_t module) {
     mem::FreeSystem(module);
 }
 
-// a field of up to one dword holds its value, a longer one its offset from the header
+// by the key's low byte: 0 the field's value, 1 the address of its value in the list, else its offset from the header
 uint32_t HeaderField(uint32_t base, uint32_t key) {
     constexpr uint32_t kHeaderCount = 0x14;
     constexpr uint32_t kHeaderList = 0x18;
@@ -48,8 +48,9 @@ uint32_t HeaderField(uint32_t base, uint32_t key) {
     for (uint32_t i = 0; i < count; i++) {
         uint32_t entry = base + kHeaderList + i * 8;
         if (R32(entry) != key) continue;
-        uint32_t value = R32(entry + 4);
-        return (key & 0xFF) <= 1 ? value : base + value;
+        uint32_t words = key & 0xFF;
+        if (words == 1) return entry + 4;
+        return words ? base + R32(entry + 4) : R32(entry + 4);
     }
     return 0;
 }

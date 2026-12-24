@@ -40,6 +40,7 @@ using sound::GF;
 using sound::R16;
 using sound::R32;
 using sound::R8;
+using sound::W32;
 
 namespace {
 
@@ -886,6 +887,7 @@ uint64_t SetEffectParameters(PPCContext& ctx, const Args& a) {
     uint32_t opset = a[4];
     uint32_t xapo = EffectAt(voice, index);
     if (!xapo || !params) return kInvalidCall;
+    sound::ReadWords(params, bytes);
     if (opset == kCommitNow) return CallParameters(ctx, xapo, kSetParametersSlot, params, bytes);
     auto* from = static_cast<const uint8_t*>(HostPtr(params));
     return WithVoice(voice, [&](Voice& v) {
@@ -1969,9 +1971,19 @@ void NotifyEngines(PPCContext& ctx, uint32_t slot) {
     Notify(ctx, callbacks, slot);
 }
 
+std::string_view NameOf(uint32_t slot) {
+    if (slot == kOnStreamEnd) return "OnStreamEnd";
+    if (slot == kOnBufferStart) return "OnBufferStart";
+    if (slot == kOnBufferEnd) return "OnBufferEnd";
+    return "OnLoopEnd";
+}
+
 void Run(PPCContext& ctx, const std::vector<Event>& events) {
     if (sound::g_remixing) return;
-    for (const Event& e : events) CallGuest(ctx, R32(R32(e.callback) + e.slot), {e.callback, e.arg});
+    for (const Event& e : events) {
+        if (e.slot != kOnVoicePassStart) sound::Told(NameOf(e.slot), e.callback, {e.arg});
+        CallGuest(ctx, R32(R32(e.callback) + e.slot), {e.callback, e.arg});
+    }
 }
 
 // every voice's flushed buffer ends
@@ -2084,6 +2096,18 @@ constexpr sound::Call kCalls[] = {
     {"SetFrequencyRatio", SetFrequencyRatio, 3, true},
     {"SetSourceSampleRate", SetSourceSampleRate, 2},
     {"SetMusic", SetMusic, 2},
+    {"GetVoiceDetails", GetVoiceDetails, 2, false, true},
+    {"GetEffectState", GetEffectState, 3, false, true},
+    {"GetEffectParameters", GetEffectParameters, 4, false, true},
+    {"GetFilterParameters", GetFilterParameters, 2, false, true},
+    {"GetOutputFilterParameters", GetOutputFilterParameters, 3, false, true},
+    {"GetVolume", GetVolume, 2, false, true},
+    {"GetChannelVolumes", GetChannelVolumes, 3, false, true},
+    {"GetOutputMatrix", GetOutputMatrix, 5, false, true},
+    {"GetState", GetState, 3, false, true},
+    {"GetFrequencyRatio", GetFrequencyRatio, 2, false, true},
+    {"GetDeviceCount", GetDeviceCount, 2, false, true},
+    {"GetDeviceDetails", GetDeviceDetails, 3, false, true},
 };
 
 uint64_t Run(sound::Method method, PPCContext& ctx) {

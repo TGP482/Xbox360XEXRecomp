@@ -37,6 +37,9 @@ using sound::GF;
 using sound::R16;
 using sound::R32;
 using sound::R8;
+using sound::W16;
+using sound::W32;
+using sound::W8;
 
 namespace {
 
@@ -241,6 +244,7 @@ struct Callback {
 };
 
 struct Done {
+    uint32_t voice;
     uint32_t fn;
     uint32_t context;
     uint32_t packet;
@@ -463,7 +467,7 @@ uint32_t BlockAlign(const Voice& v) {
 
 void DropPackets(Voice& v, uint32_t status, std::vector<Done>& done) {
     if (v.done_callback)
-        for (const Packet& p : v.packets) done.push_back({v.done_callback, v.done_context, p.context, status});
+        for (const Packet& p : v.packets) done.push_back({v.handle, v.done_callback, v.done_context, p.context, status});
     v.packets.clear();
 }
 
@@ -482,7 +486,7 @@ bool NextPacket(Voice& v) {
         v.frame = p.loop_start;
         return true;
     }
-    if (v.done_callback) g_done.push_back({v.done_callback, v.done_context, p.context, kOk});
+    if (v.done_callback) g_done.push_back({v.handle, v.done_callback, v.done_context, p.context, kOk});
     v.packets.pop_front();
     v.frame = v.packets.empty() ? 0 : v.packets.front().play_begin;
     v.xma_packet = 0;
@@ -737,6 +741,7 @@ void RunDone(PPCContext& ctx, const std::vector<Done>& done) {
     if (done.empty()) return;
     uint32_t info = mem::AllocSystem(kDoneInfoBytes);
     for (const Done& d : done) {
+        sound::Told("PacketDone", d.voice, {d.context, d.packet, d.status});
         W32(info, d.context);
         W32(info + 4, d.packet);
         W32(info + 8, d.status);
@@ -1062,7 +1067,13 @@ uint64_t EffectParam(PPCContext& ctx, const Args& a, uint32_t slot) {
 }
 
 uint64_t GetEffectParam(PPCContext& ctx, const Args& a) { return EffectParam(ctx, a, kEffectGetParam); }
-uint64_t SetEffectParam(PPCContext& ctx, const Args& a) { return EffectParam(ctx, a, kEffectSetParam); }
+uint64_t SetEffectParam(PPCContext& ctx, const Args& a) {
+    constexpr uint32_t kData = 3;  // a type whose value points at {data, bytes}, the others' at a word
+    uint32_t value = a[4];
+    sound::ReadWords(value, a[3] == kData ? 8 : 4);
+    if (sound::g_on && a[3] == kData) sound::ReadWords(kernel::R32(value), kernel::R32(value + 4));
+    return EffectParam(ctx, a, kEffectSetParam);
+}
 
 // (voice, output)
 uint64_t SetVoiceOutput(PPCContext&, const Args& a) {
@@ -1123,7 +1134,7 @@ uint64_t GetFormat(PPCContext&, const Args& a) {
     });
 }
 
-[[maybe_unused]] uint64_t GetVolume(PPCContext&, const Args& a) {
+uint64_t GetVolume(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
         PF(out, v.volume);
@@ -1322,7 +1333,7 @@ uint64_t SetPitch(PPCContext&, const Args& a) {
     });
 }
 
-// Every call that changes the sound, by the name a capture has it under
+// Every call by the name a capture has it under
 constexpr sound::Call kCalls[] = {
     {"Initialize", Initialize, 1},
     {"ShutDown", ShutDown, 0},
@@ -1353,6 +1364,13 @@ constexpr sound::Call kCalls[] = {
     {"SetPacketPosition", SetPacketPosition, 2},
     {"SetPacketLoopCount", SetPacketLoopCount, 2},
     {"SetPitch", SetPitch, 1, true},
+    {"GetEffectState", GetEffectState, 3, false, true},
+    {"GetEffectParam", GetEffectParam, 5, false, true},
+    {"GetVoiceState", GetVoiceState, 2, false, true},
+    {"GetFormat", GetFormat, 2, false, true},
+    {"GetVolume", GetVolume, 2, false, true},
+    {"GetPacketPosition", GetPacketPosition, 2, false, true},
+    {"GetStreamPosition", GetStreamPosition, 2, false, true},
 };
 
 // a call of the title's, by its wrapper or through a voice's vtable

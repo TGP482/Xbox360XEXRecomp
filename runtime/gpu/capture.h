@@ -22,6 +22,9 @@ namespace gpu {
 // where the renderers save frame's capture
 std::filesystem::path CaptureFolder(uint64_t frame);
 
+// the calling thread and the return addresses on its stack
+void PrintCallers(std::FILE* out);
+
 // any thread, as titles record command buffers on several
 class CallLog {
 public:

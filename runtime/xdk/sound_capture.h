@@ -1,11 +1,13 @@
 #pragma once
 // F4's sound capture, a folder in captures: calls.txt lists every call the title makes to its audio library with its
-// values, mix.wav is the engine's 5.1 mix, and sound.capture dropped on the executable is mixed again by that build.
-// Effects are guest code and do not run then: a mix again plays what they gave when it was recorded
+// values, its answer and the guest code that made it, mix.wav is the engine's 5.1 mix, and sound.capture dropped on the
+// executable is mixed again by that build. Effects are guest code and do not run then: a mix again plays what they gave
+// when it was recorded
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -24,7 +26,8 @@ struct Call {
     std::string_view name;
     Method run;
     uint32_t args;      // from r3
-    bool real = false;  // f1 too
+    bool real = false;   // f1 too
+    bool query = false;  // it changes nothing, so a mix again does without it
 };
 
 // a voice's fields, written to a capture or read back from one by the same list. A type that is not plain bytes has a
@@ -92,6 +95,8 @@ bool Start();
 void SaveVoice(uint32_t voice, const State& state);
 void Keep(uint32_t va, uint32_t bytes);  // guest memory the mixer reads
 uint32_t Made(uint32_t voice);           // a call's new voice; a mix again gets the captured one back
+// a callback the title is about to get. about: the voice, in XAudio2 its callback object
+void Told(std::string_view callback, uint32_t about, std::initializer_list<uint32_t> args);
 void BeginFrame();                       // under the engine's lock, as a frame the capture began within is left out
 void SaveEffects(uint32_t voice, const std::vector<float>& samples);
 bool HasEffects(uint32_t voice);  // a mix again's, this frame
@@ -100,6 +105,9 @@ void AddFrame(const float* mix);
 
 // guest memory a call reads, kept with it
 void Read(uint32_t va, uint32_t bytes);
+void ReadWords(uint32_t va, uint32_t bytes);
+// a value a query gives the title
+void Filled(uint32_t value);
 inline uint8_t R8(uint32_t va) {
     if (g_on.load(std::memory_order_relaxed)) Read(va, 1);
     return kernel::R8(va);
@@ -111,6 +119,18 @@ inline uint16_t R16(uint32_t va) {
 inline uint32_t R32(uint32_t va) {
     if (g_on.load(std::memory_order_relaxed)) Read(va, 4);
     return kernel::R32(va);
+}
+inline void W8(uint32_t va, uint8_t value) {
+    if (g_on.load(std::memory_order_relaxed)) Filled(value);
+    kernel::W8(va, value);
+}
+inline void W16(uint32_t va, uint16_t value) {
+    if (g_on.load(std::memory_order_relaxed)) Filled(value);
+    kernel::W16(va, value);
+}
+inline void W32(uint32_t va, uint32_t value) {
+    if (g_on.load(std::memory_order_relaxed)) Filled(value);
+    kernel::W32(va, value);
 }
 inline float GF(uint32_t va) {
     uint32_t bits = R32(va);

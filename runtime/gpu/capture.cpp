@@ -23,6 +23,14 @@ std::filesystem::path CaptureFolder(uint64_t frame) {
     return root / ("frame_" + std::to_string(frame));
 }
 
+void PrintCallers(std::FILE* out) {
+    constexpr int kCallers = 12;
+    kernel::Thread* t = kernel::Current();
+    if (!t || !t->ctx) return;
+    std::fprintf(out, " | thread %X %08X", t->id, uint32_t(t->ctx->lr));
+    for (const kernel::GuestFrame& f : kernel::GuestStack(*t->ctx, kCallers)) std::fprintf(out, " %08X", f.returns_to);
+}
+
 void CallLog::Open(const std::filesystem::path& dir) {
     Close();
     std::error_code ec;
@@ -52,11 +60,7 @@ void CallLog::Add(const char* fmt, ...) {
     va_start(args, fmt);
     std::vfprintf(out_, fmt, args);
     va_end(args);
-    constexpr int kCallers = 12;
-    if (kernel::Thread* t = kernel::Current(); t && t->ctx) {
-        std::fprintf(out_, " | thread %X %08X", t->id, uint32_t(t->ctx->lr));
-        for (const kernel::GuestFrame& f : kernel::GuestStack(*t->ctx, kCallers)) std::fprintf(out_, " %08X", f.returns_to);
-    }
+    PrintCallers(out_);
     std::fputc('\n', out_);
 }
 

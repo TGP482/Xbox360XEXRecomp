@@ -112,7 +112,8 @@ std::string Text(uint32_t value) {
     char text[24];
     int32_t whole = int32_t(value);
     float real = std::bit_cast<float>(value);
-    bool plain = std::fabs(real) >= kSmallest && std::fabs(real) <= kLargest && !mem::IsCommitted(value);
+    bool address = value % 4 == 0 && mem::IsCommitted(value);
+    bool plain = std::fabs(real) >= kSmallest && std::fabs(real) <= kLargest && !address;
     if (whole > -kWhole && whole < kWhole) std::snprintf(text, sizeof(text), " %d", whole);
     else if (plain) std::snprintf(text, sizeof(text), " %g", real);
     else std::snprintf(text, sizeof(text), " %08X", value);
@@ -130,6 +131,9 @@ struct Capture {
     static constexpr uint32_t kBlock = 256;
     std::unordered_map<uint32_t, std::array<uint8_t, kBlock>> blocks;
 
+    double Seconds() const {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
     void Write(Kind kind, uint32_t at, const void* bytes, size_t count, std::string_view more = {}) {
         RecordHead head = {kind, at, uint32_t(count + more.size())};
         std::fwrite(&head, sizeof(head), 1, file.get());
@@ -141,24 +145,36 @@ std::mutex g_lock;
 Capture g_capture;
 bool g_in_frame = false;  // the mixer's frame is the capture's from its start
 
-// a call on its way, written before a call its own callbacks make
+// a call on its way
 struct OpenCall {
     const Call& call;
     CallRecord record;
     std::string read;
+    std::string filled;
     uint32_t made = 0;
     bool written = false;
 
+    // to sound.capture, before a call its own callbacks make
     void Write() {
         std::lock_guard lock(g_lock);
-        if (std::exchange(written, true) || !g_capture.file) return;
+        if (call.query || std::exchange(written, true) || !g_capture.file) return;
         g_capture.Write(Kind::Call, made, &record, sizeof(record), call.name);
-        double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_capture.start).count();
+    }
+    // to calls.txt, once it is over
+    void Print(uint32_t result) {
+        std::lock_guard lock(g_lock);
+        std::FILE* out = g_capture.calls.get();
+        if (!out) return;
         std::string text(call.name);
-        for (uint32_t i = 0; i < call.args; i++) text += i ? Text(record.args[i]) : "";
+        // the line names the voice already, but what made it is not one
+        for (uint32_t i = made ? 0 : 1; i < call.args; i++) text += Text(record.args[i]);
         if (call.real) text += " f1 " + std::to_string(record.real);
         if (!read.empty()) text += " {" + read + " }";
-        std::fprintf(g_capture.calls.get(), "%10.4f %08X %s\n", now, made ? made : record.args[0], text.c_str());
+        text += " =" + Text(result);
+        if (!filled.empty()) text += " {" + filled + " }";
+        std::fprintf(out, "%10.4f %08X %s", g_capture.Seconds(), made ? made : record.args[0], text.c_str());
+        gpu::PrintCallers(out);
+        std::fputc('\n', out);
     }
 };
 thread_local OpenCall* t_call = nullptr;
@@ -231,9 +247,14 @@ bool Start() {
         return false;
     }
     // the mixer writes too, a large buffer keeps it off the disk
-    std::setvbuf(g_capture.file.get(), nullptr, _IOFBF, 1 << 20);
+    constexpr size_t kBuffer = 1 << 20;
+    std::setvbuf(g_capture.file.get(), nullptr, _IOFBF, kBuffer);
+    std::setvbuf(g_capture.calls.get(), nullptr, _IOFBF, kBuffer);
     std::fwrite(&kHead, sizeof(kHead), 1, g_capture.file.get());
-    std::fputs("seconds, voice, call, its arguments, { what it read through them }\n", g_capture.calls.get());
+    std::fputs("seconds, voice, call, its arguments, { what it read through them } = its answer, { what it filled in } "
+               "| thread, return addresses on its stack\n"
+               "PacketDone and On lines are callbacks to the title, the On ones with their object as the voice\n",
+               g_capture.calls.get());
     g_capture.start = std::chrono::steady_clock::now();
     g_on = true;
     LOGR("sound capture: started");
@@ -243,13 +264,14 @@ bool Start() {
 uint64_t Run(const Call& call, PPCContext& ctx) {
     if (!g_on.load(std::memory_order_relaxed)) return call.run(ctx, kernel::Args{ctx});
     if (t_call) t_call->Write();
-    OpenCall open{call, {}, {}};
+    OpenCall open{call, {}, {}, {}};
     for (uint32_t i = 0; i < Call::kMaxArgs; i++) open.record.args[i] = uint32_t(ctx.r[3 + i]);
     open.record.real = ctx.f[1];
     OpenCall* outer = std::exchange(t_call, &open);
     uint64_t result = call.run(ctx, kernel::Args{ctx});
     t_call = outer;
     open.Write();
+    open.Print(uint32_t(result));
     return result;
 }
 
@@ -271,6 +293,25 @@ void Keep(uint32_t va, uint32_t bytes) {
 void Read(uint32_t va, uint32_t bytes) {
     Keep(va, bytes);
     if (t_call) t_call->read += Text(bytes == 1 ? kernel::R8(va) : bytes == 2 ? kernel::R16(va) : kernel::R32(va));
+}
+
+void ReadWords(uint32_t va, uint32_t bytes) {
+    if (!g_on.load(std::memory_order_relaxed) || !bytes) return;
+    if (!mem::IsCommitted(va) || !mem::IsCommitted(va + bytes - 1)) return;
+    for (uint32_t at = 0; at + 4 <= bytes; at += 4) Read(va + at, 4);
+}
+
+void Filled(uint32_t value) {
+    if (t_call && t_call->call.query) t_call->filled += Text(value);
+}
+
+void Told(std::string_view callback, uint32_t about, std::initializer_list<uint32_t> args) {
+    if (!g_on.load(std::memory_order_relaxed)) return;
+    std::string text(callback);
+    for (uint32_t value : args) text += Text(value);
+    std::lock_guard lock(g_lock);
+    if (!g_capture.calls) return;
+    std::fprintf(g_capture.calls.get(), "%10.4f %08X %s\n", g_capture.Seconds(), about, text.c_str());
 }
 
 uint32_t Made(uint32_t voice) {

@@ -1302,6 +1302,10 @@ int Scan(ScanArgs args) {
     FindByRuns(img, sets, found, report);
     std::map<std::string, uint32_t> symbols = found;
     for (auto& [k, s] : sf.symbols) symbols.try_emplace(k, 0);
+    // this build's set may lack a name the title links
+    for (auto& set : sets)
+        for (auto& [k, s] : set.symbols)
+            if (!OtherXAudio(img.x, k)) symbols.try_emplace(k, 0);
     NewLayout layout;
     if (!build) layout = MakeLayout(img, sets, found);
     if (written) {

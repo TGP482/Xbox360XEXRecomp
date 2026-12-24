@@ -660,6 +660,107 @@ void Analysis::GapFill() {
     }
 }
 
+// Hardware registers
+
+namespace {
+
+constexpr uint32_t kGpuRegisters = 0x7FC8;  // upper halves of their addresses
+constexpr uint32_t kXmaRegisters = 0x7FEA;
+constexpr uint32_t kXmaRegistersShifted = 0x1FFA;  // with 0x8000 or more, an index is added before a shift by 2
+// every title reaches these, past checks the host never lets through: ring kick, terminate, display base, scanline
+constexpr uint32_t kSkippedRegisters[] = {0x7FC80714, 0x7FC83214, 0x7FC83408, 0x7FC86110, 0x7FC86530, 0x7FC86584};
+
+struct Uses {
+    uint32_t reg = 0;
+    std::vector<uint32_t> calls;
+    std::vector<uint32_t> constants;
+};
+
+// a displacement form load or store with a known base
+std::optional<uint32_t> KnownAddress(const Regs& s, const Insn& i) {
+    uint32_t primary = i.word >> 26;
+    bool ds_form = primary == 58 || primary == 62;
+    if (!ds_form && (primary < 32 || primary > 55)) return std::nullopt;
+    Value base = s.Base(i.Ra());
+    if (base.kind != Value::kConst) return std::nullopt;
+    return base.value + uint32_t(ds_form ? i.Ds() : i.Simm());
+}
+
+bool IsHardware(uint32_t address) {
+    return address >> 16 == kGpuRegisters &&
+           std::find(std::begin(kSkippedRegisters), std::end(kSkippedRegisters), address) == std::end(kSkippedRegisters);
+}
+
+Uses UsesOf(const Analysis& an, uint32_t entry) {
+    Uses uses;
+    Regs s;
+    for (uint32_t a : an.Body(entry)) {
+        Insn i = an.At(a);
+        if (std::optional<uint32_t> address = KnownAddress(s, i)) {
+            uses.constants.push_back(*address);
+            if (IsHardware(*address)) uses.reg = *address;
+        }
+        if (i.op == Op::b || i.op == Op::bc) uses.calls.push_back(i.Target());
+        const Value& low = s.r[i.Rt()];
+        bool shifted = i.op == Op::ori && i.Uimm() >= 0x8000 && low.kind == Value::kConst &&
+                       low.value == kXmaRegistersShifted << 16;
+        bool loaded = i.op == Op::addis && i.Ra() == 0 && i.Uimm() == kXmaRegisters;
+        if (shifted || loaded) uses.reg = kXmaRegisters << 16;
+        Step(s, i);
+        if (i.op != Op::addi && i.op != Op::addis) continue;
+        const Value& v = s.r[i.Rt()];
+        if (v.kind == Value::kConst) uses.constants.push_back(v.value);
+    }
+    return uses;
+}
+
+}  // namespace
+
+std::vector<HardwareUse> Analysis::HardwareUses(const std::set<uint32_t>& replaced) const {
+    constexpr int kPointers = 3;     // followed from a constant to a table of functions
+    constexpr size_t kCallers = 3;
+    std::unordered_map<uint32_t, Uses> uses;
+    std::unordered_set<uint32_t> starts;  // of tables: one ends where the next begins
+    for (auto& [entry, f] : functions) {
+        if (f.kind != Kind::Code) continue;
+        Uses& u = uses[entry] = UsesOf(*this, entry);
+        starts.insert(u.constants.begin(), u.constants.end());
+    }
+    std::map<uint32_t, uint32_t> caller;
+    std::vector<uint32_t> reached;
+    std::unordered_set<uint32_t> tables;
+    auto reach = [&](uint32_t target, uint32_t from) {
+        if (uses.count(target) && caller.emplace(target, from).second) reached.push_back(target);
+    };
+    auto follow = [&](uint32_t address, uint32_t from) {
+        for (int depth = 0; depth <= kPointers; depth++) {
+            reach(address, from);
+            if (address % 4 || IsCode(address) || !img.Contains(address, 4) || !tables.insert(address).second) return;
+            uint32_t a = address;
+            do {
+                if (!img.Contains(a, 4) || !IsCode(img.U32(a))) break;
+                reach(img.U32(a), from);
+                a += 4;
+            } while (!starts.count(a));
+            address = img.U32(address);
+        }
+    };
+    std::vector<HardwareUse> found;
+    reach(img.entry, 0);
+    for (size_t k = 0; k < reached.size(); k++) {
+        uint32_t function = reached[k];
+        if (replaced.count(function)) continue;
+        const Uses& u = uses.at(function);
+        for (uint32_t target : u.calls) reach(target, function);
+        for (uint32_t address : u.constants) follow(address, function);
+        if (!u.reg || cfg.overridden.count(function)) continue;
+        HardwareUse use{function, u.reg, {}};
+        for (uint32_t c = caller[function]; c && use.callers.size() < kCallers; c = caller[c]) use.callers.push_back(c);
+        found.push_back(use);
+    }
+    return found;
+}
+
 void Analysis::Finish() {
     bodies_.clear();
     for (auto& [va, f] : functions) {

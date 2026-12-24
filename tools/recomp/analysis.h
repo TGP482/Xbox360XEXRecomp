@@ -84,6 +84,13 @@ struct JumpTable {
     std::vector<uint32_t> targets;
 };
 
+// library code that uses the GPU's or the XMA decoder's registers itself, which the host does not have
+struct HardwareUse {
+    uint32_t function = 0;
+    uint32_t reg = 0;
+    std::vector<uint32_t> callers;  // nearest first
+};
+
 class Analysis {
 public:
     Analysis(const xex::Image& img, const Config& cfg);
@@ -95,6 +102,8 @@ public:
     ppc::Insn At(uint32_t va) const;
     // the function's instruction addresses in address order
     const std::vector<uint32_t>& Body(uint32_t entry) const { return bodies_.at(entry); }
+    // what the title reaches without passing through a replaced function
+    std::vector<HardwareUse> HardwareUses(const std::set<uint32_t>& replaced) const;
 
     const xex::Image& img;
     const Config& cfg;

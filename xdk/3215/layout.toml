@@ -89,11 +89,6 @@ VertexShader_Code = 0x30
 XAudio_SourcePcm8 = 2
 XAudio_SourceFloat = 0
 XAudio_SourceXma = 4
-# source voice init: packet done callback and its context (8260E3C8, part ctor 826062C8, done 825FF698), the
-# packet's context (SubmitPacket body 82605468)
-XAudio_SourceDoneCallback = 0x50
-XAudio_SourceDoneContext = 0x58
-XAudio_PacketContext = 0x54
 
 # voices as guest objects: vtable slots read from the wrappers 82604500 to 82604A88, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

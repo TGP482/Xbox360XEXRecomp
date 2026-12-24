@@ -93,9 +93,6 @@ VertexInfo_Elements = 0x24
 XAudio_SourcePcm8 = 2
 XAudio_SourceXma = 4
 XAudio_SourceFloat = 0
-# source voice init: packet done callback and its context (XHV, Gears of War 82940868 and 8293E190)
-XAudio_SourceDoneCallback = 0x50
-XAudio_SourceDoneContext = 0x58
 
 # voices as guest objects: vtable slots read from the wrappers 823FCB58 to 823FD1F0, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

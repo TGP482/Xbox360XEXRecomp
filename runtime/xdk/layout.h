@@ -300,18 +300,6 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XAudio_SourceXma
 #define XDK_XAudio_SourceXma 0xFFFFFFFFu
 #endif
-#ifndef XDK_XAudio_SourceDoneCallback
-#define XDK_XAudio_SourceDoneCallback 0xFFFFFFFFu
-#endif
-#ifndef XDK_XAudio_SourceDoneContext
-#define XDK_XAudio_SourceDoneContext 0xFFFFFFFFu
-#endif
-#ifndef XDK_XAudio_PacketContext
-#define XDK_XAudio_PacketContext 0xFFFFFFFFu
-#endif
-#ifndef XDK_XAudio_LevelsGlideIn
-#define XDK_XAudio_LevelsGlideIn 0xFFFFFFFFu
-#endif
 #ifndef XDK_Device_ClipPlanes
 #define XDK_Device_ClipPlanes 0xFFFFFFFFu
 #endif
@@ -323,6 +311,14 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_VertexBuffer_Size
 #define XDK_VertexBuffer_Size 0xFFFFFFFFu
+#endif
+// 1 where levels set on a stopped voice glide once it plays, later builds have them at once
+#ifndef XDK_XAudio_StoppedLevelsGlide
+#define XDK_XAudio_StoppedLevelsGlide 0
+#endif
+// 1 where a packet not begun starts at the place set for it, later builds start it at its own begin
+#ifndef XDK_XAudio_PlaceBeforeStart
+#define XDK_XAudio_PlaceBeforeStart 0
 #endif
 #ifndef XDK_XAudio_VoiceSourcePart
 #define XDK_XAudio_VoiceSourcePart 0xFFFFFFFFu

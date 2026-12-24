@@ -34,7 +34,7 @@ struct FileHead {
     char magic[8];
     uint32_t version;
 };
-constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 7};
+constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 8};
 enum class Kind : uint32_t { Memory, Voice, Call, Effects, Frame };
 struct RecordHead {
     Kind kind;
@@ -471,7 +471,7 @@ bool Start() {
     std::fwrite(&kHead, sizeof(kHead), 1, g_capture.file.get());
     std::fputs("seconds, voice, call, its arguments, { what it read through them } = its answer, { what it filled in } "
                "| thread, return addresses on its stack\n"
-               "PacketDone and On lines are callbacks to the title, the On ones with their object as the voice\n",
+               "Packet and On lines are callbacks to the title, the On ones with their object as the voice\n",
                g_capture.calls.get());
     g_capture.start = std::chrono::steady_clock::now();
     g_on = true;

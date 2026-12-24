@@ -86,12 +86,8 @@ VertexShader_Container = 0x250
 VertexShader_Code = 0x30
 # XAudio source voice types past 1 (16 bit PCM): 8 bit PCM (Bink 82714048), XMA (XACT 825733B0)
 XAudio_SourcePcm8 = 2
+XAudio_SourceFloat = 0
 XAudio_SourceXma = 4
-# source voice init: packet done callback and its context (825A6830, part ctor 8259C488, done 8259F190), the
-# packet's context (SubmitPacket body 825A8A40)
-XAudio_SourceDoneCallback = 0x50
-XAudio_SourceDoneContext = 0x58
-XAudio_PacketContext = 0x54
 
 # voices as guest objects: vtable slots read from the wrappers 8259AFA0 to 8259B528, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

@@ -89,9 +89,8 @@ VertexInfo_Elements = 0x24
 XAudio_SourceFloat = 0
 XAudio_SourcePcm8 = 2
 XAudio_SourceXma = 4
-# source voice init: packet done callback and its context (825CB820)
-XAudio_SourceDoneCallback = 0x50
-XAudio_SourceDoneContext = 0x58
+# a packet starts at the place set before it plays (82C9EFC0)
+XAudio_PlaceBeforeStart = 1
 
 # voices as guest objects: vtable slots read from the wrappers, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

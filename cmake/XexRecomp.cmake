@@ -95,6 +95,25 @@ target_include_directories(xex_symbols PRIVATE ${XEX_SDK_DIR}/runtime)
 target_compile_definitions(xex_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xex_symbols PRIVATE tomlplusplus::tomlplusplus)
 
+# The target `symbols`: scans <xex> in assets and writes the config, or adds what it lacks. Runs again when the scanner,
+# the SDK's xdk folders or the config change.
+function(add_xex_scan xex config)
+    set(path ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
+    set(stamp ${CMAKE_BINARY_DIR}/${config}.scanned)
+    file(GLOB sets CONFIGURE_DEPENDS ${XEX_SDK_DIR}/xdk/*/*.toml)
+    if(EXISTS ${path})
+        list(APPEND sets ${path})
+    endif()
+    add_custom_command(
+        OUTPUT ${stamp}
+        COMMAND xex_symbols ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${XEX_SDK_DIR}/xdk --out ${path}
+        COMMAND ${CMAKE_COMMAND} -E touch ${stamp}
+        DEPENDS xex_symbols ${sets}
+        COMMENT "Scanning ${xex}"
+        VERBATIM)
+    add_custom_target(symbols DEPENDS ${stamp})
+endfunction()
+
 set(XEX_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp

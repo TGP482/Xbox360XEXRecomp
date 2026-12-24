@@ -26,7 +26,12 @@ include(${SDK}/cmake/XexRecomp.cmake)
 file(GLOB XEX_HOST_SOURCES CONFIGURE_DEPENDS src/*/*.cpp)
 list(FILTER XEX_HOST_SOURCES EXCLUDE REGEX "/src/game/")
 
-# no config yet: build.bat writes it with xex_symbols, the change reconfigures
+# build.bat passes GAME_XEX and scans it with the target `symbols`
+if(GAME_XEX)
+    add_xex_scan(${GAME_XEX} game.toml)
+endif()
+
+# no config yet: the scan writes it, the change reconfigures
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS config/game.toml)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/game.toml)
     file(STRINGS config/game.toml GAME_SYMBOLS REGEX "^\\[symbols\\]")

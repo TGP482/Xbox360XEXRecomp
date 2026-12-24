@@ -514,6 +514,7 @@ struct Config {
     std::map<std::string, uint32_t> symbols;
     std::map<std::string, uint32_t> data;
     std::map<std::string, uint32_t> layout;
+    bool xdk = false;  // its layout comes from the SDK
 };
 
 bool LoadConfig(const fs::path& p, Config& cfg) {
@@ -524,6 +525,7 @@ bool LoadConfig(const fs::path& p, Config& cfg) {
         for (auto& i : *a)
             if (auto s = i.value<std::string>(); s && !LoadConfig(p.parent_path() / *s, cfg)) return false;
     if (auto v = t["xex"]["path"].value<std::string>()) cfg.xex = *v;
+    if (t["xex"]["xdk"]) cfg.xdk = true;
     for (auto [key, out] : {std::pair{"symbols", &cfg.symbols}, {"data", &cfg.data}, {"layout", &cfg.layout}})
         if (auto s = t[key].as_table())
             for (auto& [k, v] : *s) (*out)[std::string(k.str())] = uint32_t(v.value_or(int64_t(0)));
@@ -990,7 +992,135 @@ void PrintLayout(const NewLayout& layout) {
     std::fprintf(stderr, "  not found, the game stops at the ones it needs:%s\n", layout.missing.c_str());
 }
 
-std::string Table(const std::map<std::string, uint32_t>& m, const std::set<std::string>& check = {}) {
+constexpr const char* kCheck = "  # check, builds differ";
+
+std::string LayoutValue(uint32_t value, bool check) {
+    return (value ? Hex(value) : "0") + (check ? kCheck : "");
+}
+
+// Config already written: what the scan finds and it lacks is added, every other line stays
+
+constexpr const char* kNotFound = "0  # not found";  // a 0 of the scan's own, which a later scan may fill in
+
+struct ConfigFile {
+    std::vector<std::string> lines;
+    std::string line_end = "\n";
+
+    explicit ConfigFile(const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        for (std::string line; std::getline(f, line);) {
+            if (line.ends_with('\r')) {
+                line.pop_back();
+                line_end = "\r\n";
+            }
+            lines.push_back(line);
+        }
+    }
+
+    bool Save(const fs::path& p) const {
+        std::ofstream f(p, std::ios::binary);
+        for (auto& line : lines) f << line << line_end;
+        return bool(f.flush());
+    }
+
+    size_t Header(const std::string& section) const {
+        size_t i = 0;
+        while (i < lines.size() && !lines[i].starts_with("[" + section + "]")) i++;
+        return i;
+    }
+
+    size_t End(size_t header) const {
+        size_t i = header + 1;
+        while (i < lines.size() && !lines[i].starts_with('[')) i++;
+        return i;
+    }
+
+    std::string* Find(const std::string& section, const std::string& key) {
+        size_t header = Header(section);
+        size_t end = End(header);
+        for (size_t i = header + 1; i < end; i++)
+            if (lines[i].substr(0, lines[i].find_first_of(" =")) == key) return &lines[i];
+        return nullptr;
+    }
+
+    void Set(const std::string& section, const std::string& key, const std::string& value) {
+        if (std::string* line = Find(section, key)) {
+            *line = line->substr(0, line->find('=') + 1) + " " + value;
+            return;
+        }
+        size_t header = Header(section);
+        if (header == lines.size()) lines.insert(lines.end(), {"", "[" + section + "]"});
+        header = Header(section);
+        // after the last entry, its = in the same column
+        size_t at = header + 1;
+        size_t column = 0;
+        for (size_t i = at; i < End(header); i++) {
+            size_t equals = lines[i].find('=');
+            if (equals == std::string::npos || lines[i].starts_with('#')) continue;
+            at = i + 1;
+            column = equals;
+        }
+        std::string name = key;
+        if (name.size() + 1 < column) name.resize(column - 1, ' ');
+        lines.insert(lines.begin() + std::ptrdiff_t(at), name + " = " + value);
+    }
+};
+
+std::vector<std::string> AddNames(ConfigFile& file, const std::string& section,
+                                  const std::map<std::string, uint32_t>& have,
+                                  const std::map<std::string, uint32_t>& scan) {
+    std::vector<std::string> added;
+    for (auto& [name, va] : scan) {
+        if (!va) continue;
+        auto own = have.find(name);
+        std::string* line = file.Find(section, name);
+        if (own != have.end() && !(line && line->ends_with(kNotFound))) {
+            if (own->second && own->second != va)
+                std::fprintf(stderr, "  kept %s = %s, the scan finds %s\n", name.c_str(), Hex(own->second).c_str(),
+                             Hex(va).c_str());
+            continue;
+        }
+        auto other = std::find_if(have.begin(), have.end(), [va = va](auto& h) { return h.second == va; });
+        if (other != have.end()) {
+            std::fprintf(stderr, "  not added: %s is at %s, which the config names %s\n", name.c_str(),
+                         Hex(va).c_str(), other->first.c_str());
+            continue;
+        }
+        file.Set(section, name, Hex(va));
+        std::fprintf(stderr, "  added %s = %s\n", name.c_str(), Hex(va).c_str());
+        added.push_back(name);
+    }
+    return added;
+}
+
+// the layout only for an XDK build the SDK does not have
+int AddToConfig(const fs::path& path, uint16_t build, const std::map<std::string, uint32_t>& symbols,
+                const std::map<std::string, uint32_t>& data, const NewLayout& layout) {
+    Config cfg;
+    if (!LoadConfig(path, cfg)) return 1;
+    ConfigFile file(path);
+    size_t added = AddNames(file, "symbols", cfg.symbols, symbols).size();
+    added += AddNames(file, "data", cfg.data, data).size();
+    size_t fields = 0;
+    if (!cfg.xdk && build) {
+        file.Set("xex", "xdk", std::to_string(build));
+        // guesses nobody confirmed give way to the SDK's layout
+        std::erase_if(file.lines, [](auto& line) { return line.ends_with(kCheck); });
+        std::fprintf(stderr, "  added xdk = %u\n", build);
+    } else if (!cfg.xdk) {
+        for (auto& [name, value] : layout.keys) {
+            if (cfg.layout.count(name)) continue;
+            file.Set("layout", name, LayoutValue(value, layout.check.count(name)));
+            fields++;
+        }
+    }
+    if (fields) PrintLayout(layout);
+    std::fprintf(stderr, "  %zu names and %zu layout fields added to %s\n", added, fields, path.string().c_str());
+    bool changed = added || fields || (!cfg.xdk && build);
+    return !changed || file.Save(path) ? 0 : 1;
+}
+
+std::string Table(const std::map<std::string, uint32_t>& m, const std::set<std::string>* check = nullptr) {
     std::vector<std::string> keys;
     size_t w = 0;
     for (auto& [k, v] : m) {
@@ -1000,8 +1130,9 @@ std::string Table(const std::map<std::string, uint32_t>& m, const std::set<std::
     std::sort(keys.begin(), keys.end(), [](auto& a, auto& b) { return Lower(a) < Lower(b); });
     std::string s;
     for (auto& k : keys) {
-        s += k + std::string(w - k.size() + 1, ' ') + "= " + (m.at(k) ? Hex(m.at(k)) : "0");
-        s += check.count(k) ? "  # check, builds differ\n" : "\n";
+        uint32_t v = m.at(k);
+        std::string value = check ? LayoutValue(v, check->count(k)) : v ? Hex(v) : kNotFound;
+        s += k + std::string(w - k.size() + 1, ' ') + "= " + value + "\n";
     }
     return s;
 }
@@ -1143,6 +1274,17 @@ int Scan(ScanArgs args) {
     Image img;
     if (!img.Load(args.xex)) return 1;
     PrintLibraries(args.xex, img.x);
+    // a config without [symbols] is the template's placeholder
+    bool written = false;
+    if (fs::exists(args.out)) {
+        std::optional<toml::table> config = ParseToml(args.out);
+        if (!config) return 1;
+        written = config->contains("symbols");
+        if (written && (*config)["xex"]["entry"].value_or(int64_t(img.x.entry)) != int64_t(img.x.entry)) {
+            std::fprintf(stderr, "  %s was written for another xex\n", args.out.string().c_str());
+            return 1;
+        }
+    }
     args.title = CleanTitle(ResourceTitle(img.x));
     if (args.library.empty()) args.library = ExeName(args.title) + ".dll";
     std::fprintf(stderr, "  named %s, %s\n", args.title.c_str(), args.library.c_str());
@@ -1160,19 +1302,21 @@ int Scan(ScanArgs args) {
     FindByRuns(img, sets, found, report);
     std::map<std::string, uint32_t> symbols = found;
     for (auto& [k, s] : sf.symbols) symbols.try_emplace(k, 0);
-    PrintScan(symbols, data, report);
     NewLayout layout;
-    if (!build) {
-        layout = MakeLayout(img, sets, found);
-        PrintLayout(layout);
+    if (!build) layout = MakeLayout(img, sets, found);
+    if (written) {
+        for (auto& r : report) std::fprintf(stderr, "%s\n", r.c_str());
+        return AddToConfig(args.out, build, symbols, data, layout);
     }
+    PrintScan(symbols, data, report);
+    if (!build) PrintLayout(layout);
     std::string s = XexTable(args, img, build);
     s += "\n# extra entry points\n[functions]\n";
     s += "\n# functions the host replaces or calls by name, 0 where the image has none\n[symbols]\n" + Table(symbols);
     s += "\n[data]\n" + Table(data);
     if (layout.like)
         s += "\n# the SDK has no layout for this XDK build, this one is made from " + std::to_string(layout.like) +
-             "'s\n[layout]\n" + Table(layout.keys, layout.check);
+             "'s\n[layout]\n" + Table(layout.keys, &layout.check);
     if (args.out.empty()) std::fwrite(s.data(), 1, s.size(), stdout);
     else std::ofstream(args.out, std::ios::binary) << s;
     return 0;

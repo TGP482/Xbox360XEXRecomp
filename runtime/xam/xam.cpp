@@ -1,5 +1,13 @@
 #include "xam/xam.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -213,6 +221,14 @@ XAM_EXPORT(0x3D1, XGetVideoMode) {
     W32(m + 0x14, bits);
     W32(m + 0x18, kNtsc);
     return 0;
+}
+
+XAM_EXPORT(0x1A1, XamResetInactivity) { return kErrorSuccess; }
+
+// (type, enabled): the screen saver, which here is the display turning off
+XAM_EXPORT(0x1A0, XamEnableInactivityProcessing) {
+    SetThreadExecutionState(a[1] ? ES_CONTINUOUS : ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+    return kErrorSuccess;
 }
 
 // the loader: launch data outlives a switch to another image of the game, as it outlives the console's reboot

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -103,9 +104,9 @@ constexpr uint32_t kTypePcm = 1;
 XDK_VALUE kTypePcm8 = XDK_XAudio_SourcePcm8;
 XDK_VALUE kTypeFloat = XDK_XAudio_SourceFloat;
 XDK_VALUE kTypeXma = XDK_XAudio_SourceXma;
-// submix voice init: its input format {u8 type, u8 channels, u32 rate}, then the channels its effects put out
+// submix voice init: its input format {u8 type, u8 channels, u32 rate the library does not use}, then the channels its
+// effects put out
 constexpr uint32_t kSubmixChannels = 0x01;
-constexpr uint32_t kSubmixRate = 0x04;
 constexpr uint32_t kSubmixEffectChannels = 0x09;  // 6 when zero
 constexpr uint32_t kSubmixEffects = 0x0C;
 constexpr uint32_t kSubmixOutput = 0x10;
@@ -127,18 +128,33 @@ constexpr uint32_t kBufferPlayEnd = 0x18;    // 0 to the end
 constexpr uint32_t kBufferPacketContext = 0x1C;
 constexpr uint32_t kLoopForever = 0xFFFFFFFF;
 constexpr uint32_t kMaxLoops = 0xFF;
-// GetVoiceState: started, and running with packets
+constexpr uint32_t kSubmixStage = 0x0A;
+// GetVoiceState
+constexpr uint8_t kStateVoice = 0x20;     // always
 constexpr uint8_t kStatePlaying = 0x01;
-constexpr uint8_t kStateStarted = 0x40;
+constexpr uint8_t kStateStarting = 0x02;  // until its first frame
+constexpr uint8_t kStateStopping = 0x04;
+constexpr uint8_t kStateLast = 0x08;      // no packets follow the queued ones
+constexpr uint8_t kStateDry = 0x10;       // it played all it had
+constexpr uint8_t kStateDeferred = 0x40;  // Start waits for XAudioStartDeferredVoices
+constexpr uint32_t kStopNow = 0x1;     // Stop without its fade
+constexpr uint32_t kStopFrames = 10;   // a fade halves the volume each frame, the last one ends at zero
 constexpr uint32_t kStartDeferred = 0x1;  // Start waits for XAudioStartDeferredVoices
 constexpr uint32_t kSubmitLast = 0x1;     // Submit: no packets follow this one
 
 struct Voice;
 
+// a level that moves to a new value in a straight line over a frame
+struct Level {
+    float now = 1;
+    float to = 1;
+    float At(uint32_t s) const { return now + (to - now) * (float(s) / kFrame); }
+};
+
 struct MapEntry {
     uint8_t in;
     uint8_t out;
-    float volume;
+    Level level;
 };
 
 struct Output {
@@ -189,10 +205,12 @@ struct Voice {
     uint8_t type = 0;
     uint32_t channels = 1;
     uint32_t rate = kRate;
-    float volume = 1;
-    float pitch = 0;  // octaves
+    float volume = 1;  // as the title set it
+    Level level;       // as it plays, moved by the volume and a stop's fade
+    float pitch = 0;   // octaves
     std::vector<Output> outputs;
-    std::vector<float> mix;  // a submix's input this frame
+    uint32_t stage = 0;      // submixes mix in stage order
+    std::vector<float> mix;  // a submix's input since it last ran
     uint32_t left = 0;       // frames a submix still runs without input
     std::shared_ptr<Chain> chain;  // null without effects
     // source
@@ -200,8 +218,12 @@ struct Voice {
     double frame = 0;   // in the current packet, or in the XMA samples decoded
     double played = 0;  // source frames since the voice was made
     bool started = false;
-    bool pending = false;  // a deferred Start
-    bool ending = false;   // Discontinuity: stops once its packets are played
+    bool starting = false;  // no frame since its Start
+    bool pending = false;   // a deferred Start
+    bool ending = false;    // Discontinuity: stops once its packets are played
+    bool dry = false;       // started without packets
+    bool drained = false;   // ran out while it stops, so new packets wait for a Start
+    uint32_t stopping = 0;  // the frame of the stop's fade it is in, from 1
     uint32_t done_callback = 0;
     uint32_t done_context = 0;
     std::unique_ptr<audio::XmaDecoder> xma;
@@ -250,7 +272,10 @@ std::vector<MapEntry> ReadMap(uint32_t map) {
     if (!map) return v;
     uint32_t n = R8(map);
     uint32_t e = R32(map + 4);
-    for (uint32_t i = 0; i < n && e; i++) v.push_back({R8(e + i * 8), R8(e + i * 8 + 1), GF(e + i * 8 + 4)});
+    for (uint32_t i = 0; i < n && e; i++) {
+        float level = GF(e + i * 8 + 4);
+        v.push_back({R8(e + i * 8), R8(e + i * 8 + 1), {level, level}});
+    }
     return v;
 }
 
@@ -269,12 +294,14 @@ std::vector<Output> ReadOutputs(uint32_t output) {
     return v;
 }
 
-// the console's default: channel to channel, mono to both fronts
+// the console's default: channel to channel, mono to both fronts, four to the fronts and backs
 std::vector<Output> DefaultOutputs(uint32_t channels) {
     Output o;
-    if (channels == 1) o.map = {{0, 0, 1.0f}, {0, 1, 1.0f}};
-    for (uint32_t c = 0; channels > 1 && c < channels && c < kMasterChannels; c++)
-        o.map.push_back({uint8_t(c), uint8_t(c), 1.0f});
+    if (channels == 1) o.map = {{0, 0, {}}, {0, 1, {}}};
+    for (uint32_t c = 0; channels > 1 && c < channels && c < kMasterChannels; c++) {
+        uint32_t out = channels == 4 && c >= 2 ? c + 2 : c;
+        o.map.push_back({uint8_t(c), uint8_t(out), {}});
+    }
     return {o};
 }
 
@@ -561,7 +588,7 @@ void RenderSource(Voice& v, float* out) {
         double t = v.frame - f;
         for (uint32_t c = 0; c < v.channels; c++) {
             float a = SourceSample(v, f, c);
-            out[s * v.channels + c] = float(a + (SourceSample(v, g, c) - a) * t) * v.volume;
+            out[s * v.channels + c] = float(a + (SourceSample(v, g, c) - a) * t) * v.level.At(s);
         }
         v.frame += step;
         v.played += step;
@@ -582,15 +609,18 @@ float* Destination(Voice* dest, std::vector<float>& master, uint32_t& channels) 
 }
 
 // the voice's frame to where it goes; map entries past its or the destination's channels are dropped
-void Route(const Voice& v, const std::vector<float>& in, std::vector<float>& master) {
+void Route(Voice& v, const std::vector<float>& in, std::vector<float>& master) {
     uint32_t in_channels = uint32_t(in.size() / kFrame);
-    for (const Output& o : v.outputs) {
+    for (Output& o : v.outputs) {
         if (o.dest) o.dest->left = 1 + (o.dest->chain ? o.dest->chain->tail : 0);
         uint32_t channels = 0;
         float* dst = Destination(o.dest, master, channels);
-        for (const MapEntry& m : o.map) {
-            if (m.in >= in_channels || m.out >= channels) continue;
-            for (uint32_t s = 0; s < kFrame; s++) dst[s * channels + m.out] += in[s * in_channels + m.in] * m.volume;
+        for (MapEntry& m : o.map) {
+            if (m.in < in_channels && m.out < channels) {
+                for (uint32_t s = 0; s < kFrame; s++)
+                    dst[s * channels + m.out] += in[s * in_channels + m.in] * m.level.At(s);
+            }
+            m.level.now = m.level.to;
         }
     }
 }
@@ -603,18 +633,39 @@ struct Rendered {
     std::vector<float> samples;
 };
 
+void Halt(Voice& v) {
+    v.started = v.starting = v.pending = v.dry = v.drained = false;
+    v.stopping = 0;
+}
+
+// a source's state moves on by a frame; false when it plays nothing in it
+bool NextFrame(Voice& v) {
+    if (!v.started) return false;
+    v.starting = false;
+    if (v.stopping > kStopFrames) Halt(v);
+    else if (v.stopping) v.level.to = v.stopping++ < kStopFrames ? v.level.to / 2 : 0;
+    return v.started && !v.drained && !v.packets.empty();
+}
+
+// a voice without packets waits for more, or stops when none follow
+void RunDry(Voice& v) {
+    v.dry = !v.stopping && !v.ending;
+    v.drained = !v.dry;
+    if (v.ending && !v.stopping) v.stopping = 1;
+}
+
 std::vector<Rendered> RenderSources() {
     std::vector<Rendered> list;
     std::lock_guard lock(g_lock);
     sound::BeginFrame();
     for (Voice* v : g_order) {
-        if (v->ending && v->packets.empty()) {
-            v->started = false;
-            v->ending = false;
+        if (!v->source) continue;
+        if (NextFrame(*v)) {
+            list.push_back({v->handle, v->chain, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)});
+            RenderSource(*v, list.back().samples.data());
+            v->level.now = v->level.to;
         }
-        if (!v->source || !v->started || v->packets.empty()) continue;
-        list.push_back({v->handle, v->chain, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)});
-        RenderSource(*v, list.back().samples.data());
+        if (v->started && v->packets.empty() && !v->drained) RunDry(*v);
     }
     return list;
 }
@@ -626,39 +677,41 @@ void RunEffects(PPCContext& ctx, Rendered& r) {
     if (RunChain(ctx, *r.chain, r.samples)) sound::SaveEffects(r.handle, r.samples);
 }
 
+// the submixes by stage, the ones of a stage together
+std::map<uint32_t, std::vector<uint32_t>> Stages() {
+    std::lock_guard lock(g_lock);
+    std::map<uint32_t, std::vector<uint32_t>> stages;
+    for (Voice* v : g_order)
+        if (!v->source) stages[v->stage].push_back(v->handle);
+    return stages;
+}
+
+// what reached the submixes of a stage since they last ran; what one sends to its own or an earlier stage waits a frame
+std::vector<Rendered> TakeStage(const std::vector<uint32_t>& submixes) {
+    std::lock_guard lock(g_lock);
+    std::vector<Rendered> list;
+    for (uint32_t handle : submixes) {
+        Voice* v = Find(handle);
+        if (!v || (!v->left && !sound::g_remixing)) continue;
+        if (v->left) v->left--;
+        list.push_back({handle, v->chain, v->mix});
+        for (float& x : list.back().samples) x *= v->volume;
+        std::fill(v->mix.begin(), v->mix.end(), 0.0f);
+    }
+    return list;
+}
+
 // a frame of the whole graph into the 5.1 master
 void MixFrame(PPCContext& ctx, float* out) {
-    std::vector<Rendered> sources = RenderSources();
-    for (Rendered& r : sources) RunEffects(ctx, r);
     std::vector<float> master(size_t(kFrame) * kMasterChannels, 0.0f);
-    std::vector<uint32_t> submixes;
-    {
+    auto finish = [&](std::vector<Rendered> list) {
+        for (Rendered& r : list) RunEffects(ctx, r);
         std::lock_guard lock(g_lock);
-        for (Voice* v : g_order) {
-            if (v->source) continue;
-            std::fill(v->mix.begin(), v->mix.end(), 0.0f);
-            submixes.push_back(v->handle);
-        }
-        for (const Rendered& r : sources)
+        for (const Rendered& r : list)
             if (Voice* v = Find(r.handle)) Route(*v, r.samples, master);
-    }
-    for (uint32_t handle : submixes) {
-        Rendered r{handle, nullptr, {}};
-        {
-            std::lock_guard lock(g_lock);
-            Voice* v = Find(handle);
-            if (!v || (!v->left && !sound::g_remixing)) continue;
-            if (v->left) v->left--;
-            r.chain = v->chain;
-            r.samples = v->mix;
-        }
-        RunEffects(ctx, r);
-        std::lock_guard lock(g_lock);
-        Voice* v = Find(handle);
-        if (!v) continue;
-        for (float& x : r.samples) x *= v->volume;
-        Route(*v, r.samples, master);
-    }
+    };
+    finish(RenderSources());
+    for (const auto& [stage, submixes] : Stages()) finish(TakeStage(submixes));
     std::lock_guard lock(g_lock);
     if (g_master)
         for (float& x : master) x *= g_master->volume;
@@ -831,12 +884,17 @@ uint64_t GetMasteringVoice(PPCContext&, const Args& a) {
     return kOk;
 }
 
+// it plays at its volume from the first frame
+void Begin(Voice& v) {
+    Halt(v);
+    v.started = v.starting = true;
+    v.level = {v.volume, v.volume};
+}
+
 uint64_t StartDeferredVoices(PPCContext&, const Args&) {
     std::lock_guard lock(g_lock);
-    for (Voice* v : g_order) {
-        v->started = v->started || v->pending;
-        v->pending = false;
-    }
+    for (Voice* v : g_order)
+        if (v->pending) Begin(*v);
     return kOk;
 }
 
@@ -903,8 +961,7 @@ uint64_t CreateSourceVoiceInner(PPCContext& ctx, const Args& a) { return CreateS
 uint32_t CreateSubmix(PPCContext& ctx, uint32_t init, uint32_t voice_out) {
     auto v = std::make_unique<Voice>();
     v->channels = std::clamp<uint32_t>(R8(init + kSubmixChannels), 1, kMaxChannels);
-    v->rate = R32(init + kSubmixRate);
-    if (v->rate && v->rate != kRate) LOGR("xaudio: submix at %u Hz mixes at %u", v->rate, kRate);
+    v->stage = R8(init + kSubmixStage);
     v->mix.assign(size_t(kFrame) * v->channels, 0.0f);
     uint32_t out_channels = R8(init + kSubmixEffectChannels);
     v->chain = MakeChain(ctx, R32(init + kSubmixEffects), v->channels, out_channels ? out_channels : kMasterChannels);
@@ -1026,19 +1083,24 @@ uint64_t SetVoiceOutputVolume(PPCContext&, const Args& a) {
             uint32_t ce = R32(channels + 4);
             for (uint32_t k = 0; k < m && ce; k++) {
                 uint32_t idx = R8(ce + k * 8);
-                if (idx < map.size()) map[idx].volume = GF(ce + k * 8 + 4);
+                if (idx < map.size()) map[idx].level.to = GF(ce + k * 8 + 4);
             }
         }
         return kOk;
     });
 }
 
-// (voice, u8 state out): a started voice that ran dry still plays, as the console's waits for more packets
+// (voice, u8 state out)
 uint64_t GetVoiceState(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
-        uint8_t state = v.pending ? kStateStarted : 0;
-        if (v.started) state = kStatePlaying | kStateStarted;
+        uint8_t state = kStateVoice;
+        if (v.started) state |= kStatePlaying;
+        if (v.starting) state |= kStateStarting;
+        if (v.stopping) state |= kStateStopping;
+        if (v.ending) state |= kStateLast;
+        if (v.dry) state |= kStateDry;
+        if (v.pending) state |= kStateDeferred;
         W8(out, state);
         return kOk;
     });
@@ -1068,34 +1130,36 @@ uint64_t GetFormat(PPCContext&, const Args& a) {
 uint64_t SetVolume(PPCContext&, const Args& a) {
     float volume = float(a.Float(0));
     return WithVoice(a[0], [&](Voice& v) {
-        v.volume = volume;
+        v.volume = v.level.to = volume;
         return kOk;
     });
 }
 
-// (voice, flags): the position stays for a later Start
+// (voice, flags): a voice that is heard fades out first; the position stays for a later Start
 uint64_t Stop(PPCContext&, const Args& a) {
-    return WithVoice(a[0], [](Voice& v) {
-        v.started = false;
-        v.pending = false;
-        v.ending = false;
+    uint32_t flags = a[1];
+    return WithVoice(a[0], [&](Voice& v) {
+        bool heard = v.started && !v.starting && !v.drained && !v.packets.empty();
+        if (heard && !(flags & kStopNow)) v.stopping = 1;
+        else Halt(v);
         return kOk;
     });
 }
 
 // Source voices
 
-// (voice, flags): one already playing stays as it is, a last packet stays last; a title without the deferred start call
-// starts at once
+// (voice, flags): one already playing stays as it is, one that stops plays on, a last packet stays last; a title
+// without the deferred start call starts at once
 uint64_t Start(PPCContext&, const Args& a) {
     uint32_t flags = a[1];
 #ifndef SUB_XAudioStartDeferredVoices
     flags &= ~kStartDeferred;
 #endif
     return WithVoice(a[0], [&](Voice& v) {
-        if (v.started) return kOk;
-        v.pending = (flags & kStartDeferred) != 0;
-        v.started = !v.pending;
+        bool deferred = (flags & kStartDeferred) != 0;
+        if (v.started && (deferred || !v.stopping)) return kOk;
+        if (deferred) v.pending = true;
+        else Begin(v);
         return kOk;
     });
 }
@@ -1140,6 +1204,7 @@ uint64_t SubmitPacket(PPCContext&, const Args& a) {
         }
         if (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
+        v.dry = false;
         v.packets.push_back(k);
         v.ending = (flags & kSubmitLast) != 0;
         return kOk;
@@ -1162,6 +1227,7 @@ uint64_t SubmitBuffer(PPCContext&, const Args& a) {
         k.play_end = R32(p + kBufferPlayEnd);
         k.context = R32(p + kBufferPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
+        v.dry = false;
         if (v.packets.empty()) v.frame = k.play_begin;
         v.packets.push_back(k);
         v.ending = (flags & kSubmitLast) != 0;
@@ -1185,11 +1251,13 @@ uint64_t SetFormat(PPCContext&, const Args& a) {
     });
 }
 
-// each packet's callback runs in the caller, as the console's does
+// it stops the voice, and each packet's callback runs in the caller, as the console's does
 uint64_t FlushPackets(PPCContext& ctx, const Args& a) {
     std::vector<Done> done;
     uint64_t hr = WithVoice(a[0], [&](Voice& v) {
         DropPackets(v, kAborted, done);
+        Halt(v);
+        v.ending = false;
         v.frame = 0;
         v.xma_packet = 0;
         v.pcm.clear();
@@ -1377,8 +1445,8 @@ void Fields(sound::State& s, Output& o) {
 }
 
 void Fields(sound::State& s, Voice& v) {
-    s(v.source, v.type, v.channels, v.rate, v.volume, v.pitch, v.outputs, v.packets, v.frame, v.played, v.started,
-      v.pending, v.ending, v.xma_ready);
+    s(v.source, v.type, v.channels, v.rate, v.volume, v.level, v.pitch, v.outputs, v.stage, v.mix, v.packets,
+      v.frame, v.played, v.started, v.starting, v.pending, v.ending, v.dry, v.drained, v.stopping, v.xma_ready);
 }
 
 // what every voice is set to and plays as a capture starts
@@ -1405,7 +1473,6 @@ void LoadVoice(uint32_t handle, sound::State& state) {
     g_engine_refs = 1;
     if (master) g_master = &v;
     else g_order.push_back(&v);
-    v.mix.assign(v.source ? 0 : size_t(kFrame) * v.channels, 0.0f);
     if (!v.source || v.type != kTypeXma) return;
     v.xma = std::make_unique<audio::XmaDecoder>(v.rate, v.channels);
     v.xma_budget = ~0u;

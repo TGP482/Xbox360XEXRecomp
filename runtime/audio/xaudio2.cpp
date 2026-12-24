@@ -11,16 +11,18 @@
 #include <xaudio2.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "audio/resampler.h"
 #include "core/log.h"
 
 using Microsoft::WRL::ComPtr;
@@ -30,6 +32,7 @@ namespace audio {
 namespace {
 
 constexpr uint32_t kRing = 16;
+constexpr uint32_t kMaxPlaces = 4096;  // a device rate further from 48000 Hz than this in shape is left to XAudio2
 constexpr uint32_t kMaxFrames = 1024;
 constexpr uint32_t kQueueMin = 3;  // buffers of the mix kept queued, XAudio2 takes two at a time
 constexpr uint32_t kQueueMax = 10;
@@ -37,12 +40,13 @@ constexpr auto kSettle = std::chrono::minutes(2);
 
 using Clock = std::chrono::steady_clock;
 
-using Slot = std::array<float, kMaxFrames * kChannels>;
+using Slot = std::vector<float>;
 
 struct Device {
     ComPtr<IXAudio2> x2;
     IXAudio2MasteringVoice* master = nullptr;
     IXAudio2SourceVoice* voice = nullptr;
+    std::unique_ptr<Resampler> resampler;  // where the device does not run at the mix's rate
     std::vector<Slot> ring = std::vector<Slot>(kRing);
     uint32_t next = 0;
     bool fed = false;
@@ -62,17 +66,17 @@ constexpr DWORD kFront = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
 constexpr DWORD kBack = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
 constexpr DWORD kSide = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
 
-WAVEFORMATEXTENSIBLE FloatFormat(uint32_t channels) {
+WAVEFORMATEXTENSIBLE FloatFormat(uint32_t channels, uint32_t rate) {
     static const DWORD kMasks[] = {0, SPEAKER_FRONT_CENTER, SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT, 0, 0, 0,
                                    SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
                                        SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT};
     WAVEFORMATEXTENSIBLE f{};
     f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     f.Format.nChannels = WORD(channels);
-    f.Format.nSamplesPerSec = kOutputRate;
+    f.Format.nSamplesPerSec = rate;
     f.Format.wBitsPerSample = 32;
     f.Format.nBlockAlign = WORD(channels * 4);
-    f.Format.nAvgBytesPerSec = kOutputRate * channels * 4;
+    f.Format.nAvgBytesPerSec = rate * channels * 4;
     f.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
     f.Samples.wValidBitsPerSample = 32;
     f.dwChannelMask = channels < std::size(kMasks) ? kMasks[channels] : 0;
@@ -126,18 +130,22 @@ void ApplyMatrix(Device& d) {
          details.InputSampleRate);
 }
 
-// the next ring slot, the audio output setting applied first
-float* NextSlot(Device& d) {
+// frames of kChannels as the device takes them, the audio output setting applied first
+void Queue(Device& d, const float* samples, uint32_t frames) {
     if (g_mode_changed.exchange(false)) ApplyMatrix(d);
-    float* slot = d.ring[d.next].data();
+    Slot& slot = d.ring[d.next];
     d.next = (d.next + 1) % kRing;
-    return slot;
-}
-
-void Queue(Device& d, const float* slot, uint32_t frames) {
+    if (d.resampler) {
+        slot.resize(size_t(d.resampler->Most(frames)) * kChannels);
+        slot.resize(size_t(d.resampler->Process(samples, frames, slot.data())) * kChannels);
+    } else {
+        slot.assign(samples, samples + frames * kChannels);
+    }
+    // the console clips each channel here, Windows would turn a loud mix down instead
+    for (float& s : slot) s = std::clamp(s, -1.0f, 1.0f);
     XAUDIO2_BUFFER b{};
-    b.AudioBytes = frames * kChannels * sizeof(float);
-    b.pAudioData = reinterpret_cast<const BYTE*>(slot);
+    b.AudioBytes = UINT32(slot.size() * sizeof(float));
+    b.pAudioData = reinterpret_cast<const BYTE*>(slot.data());
     d.voice->SubmitSourceBuffer(&b);
     d.fed = true;
 }
@@ -163,12 +171,22 @@ bool OpenOutput() {
     std::lock_guard lock(g_lock);
     if (g_device) return true;
     auto d = std::make_unique<Device>();
-    WAVEFORMATEXTENSIBLE f = FloatFormat(kChannels);
-    if (FAILED(XAudio2Create(&d->x2, 0, XAUDIO2_DEFAULT_PROCESSOR)) || FAILED(d->x2->CreateMasteringVoice(&d->master)) ||
-        FAILED(d->x2->CreateSourceVoice(&d->voice, &f.Format)) || FAILED(d->voice->Start())) {
+    auto silent = [] {
         LOGE("audio: the host audio device could not be opened, the game runs silent");
         return false;
-    }
+    };
+    if (FAILED(XAudio2Create(&d->x2, 0, XAUDIO2_DEFAULT_PROCESSOR)) || FAILED(d->x2->CreateMasteringVoice(&d->master)))
+        return silent();
+    XAUDIO2_VOICE_DETAILS details{};
+    d->master->GetVoiceDetails(&details);
+    uint32_t rate = details.InputSampleRate;
+    if (rate / std::gcd(rate, kOutputRate) > kMaxPlaces) rate = kOutputRate;
+    if (rate != kOutputRate) d->resampler = std::make_unique<Resampler>(kOutputRate, rate, kChannels);
+    // a slot must not move while it plays
+    uint32_t most = d->resampler ? d->resampler->Most(kMaxFrames) : kMaxFrames;
+    for (Slot& slot : d->ring) slot.reserve(size_t(most) * kChannels);
+    WAVEFORMATEXTENSIBLE f = FloatFormat(kChannels, rate);
+    if (FAILED(d->x2->CreateSourceVoice(&d->voice, &f.Format)) || FAILED(d->voice->Start())) return silent();
     g_mode_changed = false;
     ApplyMatrix(*d);
     g_device = d.release();
@@ -191,23 +209,15 @@ void WaitForRoom() {
 
 void Submit(const float* samples, uint32_t frames) {
     std::lock_guard lock(g_lock);
-    if (!g_device || frames > kMaxFrames) return;
-    float* slot = NextSlot(*g_device);
-    // the console clips each channel here, Windows would turn a loud mix down instead
-    for (uint32_t i = 0; i < frames * kChannels; i++) slot[i] = std::clamp(samples[i], -1.0f, 1.0f);
-    Queue(*g_device, slot, frames);
+    if (g_device && frames <= kMaxFrames) Queue(*g_device, samples, frames);
 }
 
 void SubmitStereo(const float* samples, uint32_t frames) {
     std::lock_guard lock(g_lock);
     if (!g_device || frames > kMaxFrames) return;
-    float* slot = NextSlot(*g_device);
-    std::fill(slot, slot + frames * kChannels, 0.0f);
-    for (uint32_t i = 0; i < frames; i++) {
-        slot[i * kChannels] = samples[i * 2];
-        slot[i * kChannels + 1] = samples[i * 2 + 1];
-    }
-    Queue(*g_device, slot, frames);
+    std::vector<float> wide(size_t(frames) * kChannels);
+    for (uint32_t i = 0; i < frames; i++) std::copy_n(samples + i * 2, 2, &wide[i * kChannels]);
+    Queue(*g_device, wide.data(), frames);
 }
 
 void SetOutputMode(uint32_t mode) {

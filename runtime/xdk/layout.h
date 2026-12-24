@@ -387,6 +387,10 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XAudio2_Early
 #define XDK_XAudio2_Early 0
 #endif
+// XAudio2: GetState has no flags argument and always gives the samples played
+#ifndef XDK_XAudio2_StateNoFlags
+#define XDK_XAudio2_StateNoFlags 0
+#endif
 // XAudio2: levels ramp four frames at a time
 #ifndef XDK_XAudio2_RampsByFour
 #define XDK_XAudio2_RampsByFour 0

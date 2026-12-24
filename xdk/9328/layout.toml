@@ -105,3 +105,5 @@ XAudio2_VoiceDetailsRate = 0x8
 # the first XAudio2: what a flush drops, when a changed level counts, XMA ends and the reported buffer follow its own rules
 # (measured on this title's library as recompiled code)
 XAudio2_Early = 1
+# GetState 827F1DD8 takes the voice and the state, no flags
+XAudio2_StateNoFlags = 1

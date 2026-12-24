@@ -48,6 +48,7 @@ constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front rig
 constexpr uint32_t kMasterChannelMask = 0x3F;
 XDK_VALUE kRampsByFour = XDK_XAudio2_RampsByFour;
 XDK_VALUE kEarly = XDK_XAudio2_Early;
+XDK_VALUE kStateNoFlags = XDK_XAudio2_StateNoFlags;
 constexpr uint32_t kRampFrames = 48;  // at 48 kHz, a level reaches a new value over a pass's first frames
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
 constexpr int kEnginePriority = 15;  // as XAudio's own thread
@@ -1329,10 +1330,10 @@ uint64_t ExitLoop(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, state out, flags)
+// (voice, state out, flags), no flags in older builds: the register holds whatever the title left there
 uint64_t GetState(PPCContext&, const Args& a) {
     uint32_t out = a[1];
-    uint32_t flags = a[2];
+    uint32_t flags = kStateNoFlags ? 0 : a[2];
     return WithSource(a[0], [&](Voice& v) {
         // the early library names the buffer its XMA unit reads
         auto now = kEarly ? Unread(v) : v.buffers.begin();

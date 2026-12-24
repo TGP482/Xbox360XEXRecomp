@@ -103,5 +103,7 @@ VertexInfo_Elements = 0x24
 # XAUDIO2_VOICE_DETAILS after its creation flags: channels, then the rate, no active flags (GetVoiceDetails 920C3438)
 XAudio2_VoiceDetailsChannels = 0x4
 XAudio2_VoiceDetailsRate = 0x8
+# GetState 920B7E78 takes the voice and the state, no flags
+XAudio2_StateNoFlags = 1
 # neither XAudio2_Early nor XAudio2_RampsByFour: submit, start, stop, flush and the mix are 20500's. The XMA voice still
 # feeds its unit as 9328's does (920BB588), not measured

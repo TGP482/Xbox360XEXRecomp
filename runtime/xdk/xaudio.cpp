@@ -1292,17 +1292,19 @@ uint64_t Discontinuity(PPCContext&, const Args& a) {
     });
 }
 
+// the sample a subframe starts at, in the XMA frame at a bit of the packet's buffer
+uint32_t XmaSample(const Packet& k, uint32_t bit, uint32_t subframe) {
+    sound::Keep(k.buffer, k.bytes);
+    uint32_t frame = audio::XmaDecoder::FrameAt(static_cast<const uint8_t*>(HostPtr(k.buffer)), k.bytes, bit);
+    return frame * audio::XmaDecoder::kFrameSamples + subframe * audio::XmaDecoder::kSubframeSamples;
+}
+
 // the first stream's, as the others loop with it; without an end the whole buffer
 void ReadXmaLoop(Packet& k, uint32_t p) {
     uint32_t end = R32(p + kPacketXmaLoopEnd);
     if (!end || !k.buffer) return;
-    sound::Keep(k.buffer, k.bytes);
-    auto sample = [&](uint32_t bit, uint32_t subframe) {
-        uint32_t frame = audio::XmaDecoder::FrameAt(static_cast<const uint8_t*>(HostPtr(k.buffer)), k.bytes, bit);
-        return frame * audio::XmaDecoder::kFrameSamples + subframe * audio::XmaDecoder::kSubframeSamples;
-    };
-    k.loop_start = sample(R32(p + kPacketLoopStart), R8(p + kPacketXmaFirstSubframe));
-    k.loop_end = sample(end, R8(p + kPacketXmaLastSubframe) + 1);
+    k.loop_start = XmaSample(k, R32(p + kPacketLoopStart), R8(p + kPacketXmaFirstSubframe));
+    k.loop_end = XmaSample(k, end, R8(p + kPacketXmaLastSubframe) + 1);
 }
 
 // (voice, packet, flags)
@@ -1399,13 +1401,17 @@ uint64_t GetPacketPosition(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, bytes in): into the current packet
+// (voice, place in): into the current packet, in bytes. XMA's is {the bit of a frame, u16 samples into it}
 uint64_t SetPacketPosition(PPCContext&, const Args& a) {
-    uint32_t bytes = R32(a[1]);
+    uint32_t place = R32(a[1]);
     return WithVoice(a[0], [&](Voice& v) {
-        if (v.type == kTypeXma) return kOk;
+        if (v.type == kTypeXma) {
+            uint32_t subframe = R16(a[1] + 4) / audio::XmaDecoder::kSubframeSamples;
+            if (place && !v.packets.empty()) v.frame = XmaSample(v.packets.front(), place, subframe);
+            return kOk;
+        }
         v.played = StreamPosition(v);
-        v.frame = bytes / BlockAlign(v);
+        v.frame = place / BlockAlign(v);
         v.line.due = 2;
         return kOk;
     });

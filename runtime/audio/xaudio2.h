@@ -9,9 +9,9 @@ constexpr uint32_t kOutputRate = 48000;
 // the console's master: front left, front right, centre, sub, back left, back right
 constexpr uint32_t kChannels = 6;
 
-// false and silent when no device opens
+// false and silent when no device opens, WaitForRoom takes one that comes later
 bool OpenOutput();
-// returns once the queue has room for the next frame of the mix
+// returns once the queue has room for the next frame of the mix, or with no device when that frame is due
 void WaitForRoom();
 // for the sound capture: buffers left to play as the last one was asked for, and how often there were none
 inline std::atomic<uint32_t> g_queued{0};

@@ -3,7 +3,6 @@
 // library's engine and its render driver never run. A pass is 256 frames at 48 kHz, or as long at a submix's own rate,
 // as the console's is.
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -13,7 +12,6 @@
 #include <numbers>
 #include <span>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -2388,20 +2386,14 @@ void MixPass(PPCContext& ctx, float* out) {
     NotifyEngines(ctx, kOnPassEnd);
 }
 
-// a pass at a time into the host's voice, keeping a few queued; the clock paces it without a device
+// a pass at a time into the host's voice, keeping a few queued
 void StartMixer() {
     StartHostThread("xaudio2", [](PPCContext& ctx) {
         SetPriority(*Current(), kEnginePriority);
-        bool host = audio::OpenOutput();
+        audio::OpenOutput();
         std::vector<float> pass(size_t(kPassFrames) * kMasterChannels);
-        auto deadline = std::chrono::steady_clock::now();
         for (;;) {
-            if (host) {
-                audio::WaitForRoom();
-            } else {
-                deadline += std::chrono::microseconds(1000000ull * kPassFrames / kRate);
-                std::this_thread::sleep_until(deadline);
-            }
+            audio::WaitForRoom();
             MixPass(ctx, pass.data());
             audio::Submit(pass.data(), kPassFrames);
         }

@@ -4,14 +4,12 @@
 // reverb among them, and run as such.
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1075,22 +1073,15 @@ void RunCallbacks(PPCContext& ctx, uint32_t when) {
     for (const Callback& c : list) CallGuest(ctx, c.fn, {c.context});
 }
 
-// the host side: a frame at a time into the host's voice, keeping a few frames queued; the clock paces it without
-// a device
+// the host side: a frame at a time into the host's voice, keeping a few frames queued
 void StartMixer() {
     StartHostThread("xaudio", [](PPCContext& ctx) {
         SetPriority(*Current(), kEnginePriority);
-        bool host = audio::OpenOutput();
+        audio::OpenOutput();
         static_assert(kMasterChannels == audio::kChannels);
         std::vector<float> frame(size_t(kFrame) * kMasterChannels);
-        auto deadline = std::chrono::steady_clock::now();
         for (;;) {
-            if (host) {
-                audio::WaitForRoom();
-            } else {
-                deadline += std::chrono::microseconds(1000000ull * kFrame / kRate);
-                std::this_thread::sleep_until(deadline);
-            }
+            audio::WaitForRoom();
             RunCallbacks(ctx, 0);
             MixFrame(ctx, frame.data());
             RunCallbacks(ctx, 1);

@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "audio/device_watch.h"
 #include "audio/resampler.h"
 #include "audio/sub_filter.h"
 #include "core/log.h"
@@ -39,6 +40,8 @@ constexpr uint32_t kMaxFrames = 1024;
 constexpr uint32_t kQueueMin = 3;  // buffers of the mix kept queued, XAudio2 takes two at a time
 constexpr uint32_t kQueueMax = 10;
 constexpr auto kSettle = std::chrono::minutes(2);
+constexpr auto kRetry = std::chrono::seconds(1);          // between tries to open a device
+constexpr auto kCatchUp = std::chrono::milliseconds(50);  // most an unheard mix makes up after a stall
 
 using Clock = std::chrono::steady_clock;
 
@@ -56,10 +59,19 @@ struct Device {
     uint32_t target = kQueueMin;  // buffers kept queued
     uint32_t least = kQueueMin;   // fewest that were left since the target last changed
     Clock::time_point changed = Clock::now();
+
+    ~Device() {
+        if (voice) voice->DestroyVoice();
+        if (master) master->DestroyVoice();
+    }
 };
 
 std::mutex g_lock;
+DeviceWatch g_watch;
 Device* g_device = nullptr;
+bool g_paused = false;
+Clock::time_point g_retry;  // when to look for a device again
+Clock::time_point g_due;    // when the next frame is due without one
 std::atomic<uint32_t> g_mode{kOutputAuto};
 std::atomic<bool> g_mode_changed{false};
 
@@ -170,18 +182,13 @@ void SetTarget(Device& d, uint32_t queued) {
     d.changed = Clock::now();
 }
 
-}  // namespace
-
-bool OpenOutput() {
-    std::lock_guard lock(g_lock);
-    if (g_device) return true;
+// null when no device opens
+Device* Open() {
+    g_watch.lost = false;
     auto d = std::make_unique<Device>();
-    auto silent = [] {
-        LOGE("audio: the host audio device could not be opened, the game runs silent");
-        return false;
-    };
-    if (FAILED(XAudio2Create(&d->x2, 0, XAUDIO2_DEFAULT_PROCESSOR)) || FAILED(d->x2->CreateMasteringVoice(&d->master)))
-        return silent();
+    if (FAILED(XAudio2Create(&d->x2, 0, XAUDIO2_DEFAULT_PROCESSOR))) return nullptr;
+    if (FAILED(d->x2->RegisterForCallbacks(&g_watch))) return nullptr;
+    if (FAILED(d->x2->CreateMasteringVoice(&d->master))) return nullptr;
     XAUDIO2_VOICE_DETAILS details{};
     d->master->GetVoiceDetails(&details);
     uint32_t rate = details.InputSampleRate;
@@ -192,17 +199,42 @@ bool OpenOutput() {
     uint32_t most = d->resampler ? d->resampler->Most(kMaxFrames) : kMaxFrames;
     for (Slot& slot : d->ring) slot.reserve(size_t(most) * kChannels);
     WAVEFORMATEXTENSIBLE f = FloatFormat(kChannels, rate);
-    if (FAILED(d->x2->CreateSourceVoice(&d->voice, &f.Format)) || FAILED(d->voice->Start())) return silent();
+    if (FAILED(d->x2->CreateSourceVoice(&d->voice, &f.Format))) return nullptr;
+    if (!g_paused && FAILED(d->voice->Start())) return nullptr;
     g_mode_changed = false;
     ApplyMatrix(*d);
-    g_device = d.release();
-    return true;
+    return d.release();
+}
+
+// lets go of a lost device and looks for one every second while there is none
+void Reopen() {
+    if (g_device && !g_watch.lost) return;
+    if (g_device) LOGR("audio: output device lost, reopening");
+    delete std::exchange(g_device, nullptr);
+    if (Clock::now() < g_retry) return;
+    g_retry = Clock::now() + kRetry;
+    g_device = Open();
+}
+
+}  // namespace
+
+bool OpenOutput() {
+    std::lock_guard lock(g_lock);
+    if (!g_device) g_device = Open();
+    if (!g_device) LOGE("audio: no host audio device opens, the game runs silent until one does");
+    return g_device != nullptr;
 }
 
 void WaitForRoom() {
     for (;; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
         std::lock_guard lock(g_lock);
-        if (!g_device) return;
+        Reopen();
+        if (!g_device) {
+            // with no device the mix still runs at its rate, so the title's sounds play out and end
+            g_due = std::max(g_due, Clock::now() - kCatchUp);
+            if (g_paused || Clock::now() < g_due) continue;
+            return;
+        }
         XAUDIO2_VOICE_STATE st{};
         g_device->voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
         SetTarget(*g_device, st.BuffersQueued);
@@ -215,15 +247,14 @@ void WaitForRoom() {
 
 void Submit(const float* samples, uint32_t frames) {
     std::lock_guard lock(g_lock);
-    if (g_device && frames <= kMaxFrames) Queue(*g_device, samples, frames);
+    if (!g_device) g_due += std::chrono::microseconds(1000000ull * frames / kOutputRate);
+    else if (frames <= kMaxFrames) Queue(*g_device, samples, frames);
 }
 
 void SubmitStereo(const float* samples, uint32_t frames) {
-    std::lock_guard lock(g_lock);
-    if (!g_device || frames > kMaxFrames) return;
     std::vector<float> wide(size_t(frames) * kChannels);
     for (uint32_t i = 0; i < frames; i++) std::copy_n(samples + i * 2, 2, &wide[i * kChannels]);
-    Queue(*g_device, wide.data(), frames);
+    Submit(wide.data(), frames);
 }
 
 void SetOutputMode(uint32_t mode) {
@@ -232,6 +263,7 @@ void SetOutputMode(uint32_t mode) {
 
 void SetPaused(bool paused) {
     std::lock_guard lock(g_lock);
+    g_paused = paused;
     if (!g_device) return;
     if (paused) g_device->voice->Stop();
     else g_device->voice->Start();

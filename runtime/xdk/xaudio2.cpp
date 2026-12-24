@@ -22,6 +22,7 @@
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
+#include "xdk/sound_capture.h"
 
 // a title with no XAudio2 named leaves the engine out
 #ifdef SUB_XAudio2Create
@@ -30,10 +31,16 @@ using namespace kernel;
 
 namespace xaudio2 {
 
+// a running capture keeps the guest memory calls read
+using sound::GF;
+using sound::R16;
+using sound::R32;
+using sound::R8;
+
 namespace {
 
 constexpr uint32_t kRate = audio::kOutputRate;
-constexpr uint32_t kPassFrames = 256;
+constexpr uint32_t kPassFrames = sound::kFrame;
 constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front right, centre, LFE, back left, back right
 constexpr uint32_t kMasterChannelMask = 0x3F;
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
@@ -345,12 +352,13 @@ bool IsIid(uint32_t va, const uint8_t (&iid)[16]) { return va && std::memcmp(Hos
 
 // Guest objects
 
-using Method = uint64_t (*)(PPCContext& ctx, const Args& a);
+// a call that changes the sound goes through the capture, which has it by name
+uint64_t Run(sound::Method method, PPCContext& ctx);
 
 // a vtable slot: the method's result to r3
-template <Method F>
+template <sound::Method F>
 void Slot(PPCContext& ctx, uint8_t*) {
-    ctx.r[3] = F(ctx, Args{ctx});
+    ctx.r[3] = Run(F, ctx);
 }
 
 template <size_t N>
@@ -360,12 +368,19 @@ uint32_t MakeVtable(PPCFunc* const (&slots)[N]) {
     return vt;
 }
 
-uint32_t NewObject(uint32_t vtable) {
+template <size_t N>
+uint32_t NewObject(PPCFunc* const (&slots)[N]) {
+    if (sound::g_remixing) return sound::Made(0);
+    static const uint32_t vtable = MakeVtable(slots);
     uint32_t o = mem::AllocSystem(kObjectBytes);
     if (!o) return 0;
     std::memset(HostPtr(o), 0, kObjectBytes);
     W32(o, vtable);
-    return o;
+    return sound::Made(o);
+}
+
+void FreeObject(uint32_t object) {
+    if (!sound::g_remixing) mem::FreeSystem(object);
 }
 
 // an operation set other than 0 waits for CommitChanges with its number or kCommitAll
@@ -472,6 +487,7 @@ uint32_t LockEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
 }
 
 void ReleaseEffect(PPCContext& ctx, Effect& fx, bool locked) {
+    if (sound::g_remixing) return;
     if (locked) CallMethod(ctx, fx.xapo, kUnlockForProcessSlot, {});
     CallMethod(ctx, fx.xapo, kReleaseSlot, {});
     if (fx.lock) mem::FreeSystem(fx.lock);
@@ -483,8 +499,10 @@ void ReleaseChain(PPCContext& ctx, Chain& c) {
     c.effects.clear();
 }
 
-// in place when the XAPO takes it and its channels stay, as XAudio2 runs it
+// AddRef'd; in place when the XAPO takes it and its channels stay, as XAudio2 runs it
 uint32_t OpenEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
+    if (sound::g_remixing) return kOk;
+    CallMethod(ctx, fx.xapo, kAddRefSlot, {});
     uint32_t flags = RegistrationFlags(ctx, fx.xapo);
     bool same = fx.in_channels == fx.out_channels;
     fx.in_place = (flags & kInPlaceRequired) || ((flags & kInPlaceSupported) && same);
@@ -519,7 +537,6 @@ uint32_t PrepareChain(PPCContext& ctx, uint32_t chain, uint32_t channels, uint32
             ReleaseChain(ctx, *c);
             return kInvalidCall;
         }
-        CallMethod(ctx, fx.xapo, kAddRefSlot, {});
         if (uint32_t hr = OpenEffect(ctx, fx, rate)) {
             ReleaseEffect(ctx, fx, false);
             ReleaseChain(ctx, *c);
@@ -577,6 +594,7 @@ uint32_t EffectAt(uint32_t voice, uint32_t index) {
 
 // IXAPOParameters' SetParameters or GetParameters on the effect, from the title's thread outside g_lock
 uint32_t CallParameters(PPCContext& ctx, uint32_t xapo, uint32_t slot, uint32_t params, uint32_t bytes) {
+    if (sound::g_remixing) return kOk;
     static const uint32_t iid = [] {
         uint32_t va = mem::AllocSystem(sizeof kIidXapoParameters);
         std::memcpy(HostPtr(va), kIidXapoParameters, sizeof kIidXapoParameters);
@@ -591,6 +609,7 @@ uint32_t CallParameters(PPCContext& ctx, uint32_t xapo, uint32_t slot, uint32_t 
 
 // a copy taken for an operation set, set as the title gave it
 void SetCopiedParameters(PPCContext& ctx, uint32_t xapo, const std::vector<uint8_t>& bytes) {
+    if (sound::g_remixing) return;
     uint32_t copy = mem::AllocSystem(uint32_t(bytes.size()));
     std::memcpy(HostPtr(copy), bytes.data(), bytes.size());
     CallParameters(ctx, xapo, kSetParametersSlot, copy, uint32_t(bytes.size()));
@@ -613,7 +632,7 @@ void FreeVoice(Voice& v) {
     std::erase_if(e.deferred_parameters, [&](const DeferredParameters& d) { return d.voice == v.object; });
     uint32_t object = v.object;
     g_voices.erase(object);
-    mem::FreeSystem(object);
+    FreeObject(object);
 }
 
 // the engine's voices go with it, their chains into the list
@@ -624,7 +643,7 @@ void FreeEngine(Engine& e, std::vector<std::shared_ptr<Chain>>& chains) {
     }
     uint32_t object = e.object;
     g_engines.erase(object);
-    mem::FreeSystem(object);
+    FreeObject(object);
 }
 
 // Sends
@@ -1116,9 +1135,7 @@ PPCFunc* const kSourceSlots[] = {
 };
 
 Voice* NewVoice(Engine& e, Kind kind, uint32_t channels, uint32_t rate, uint32_t flags) {
-    static const uint32_t voice_vtable = MakeVtable(kVoiceSlots);
-    static const uint32_t source_vtable = MakeVtable(kSourceSlots);
-    uint32_t object = NewObject(kind == Kind::Source ? source_vtable : voice_vtable);
+    uint32_t object = kind == Kind::Source ? NewObject(kSourceSlots) : NewObject(kVoiceSlots);
     if (!object) return nullptr;
     auto v = std::make_unique<Voice>();
     v->object = object;
@@ -1461,11 +1478,19 @@ Pending Take(Voice& v, std::vector<float> buf) {
 
 // the effects of every pending voice, g_lock let go around their code
 void RunEffects(PPCContext& ctx, std::unique_lock<std::mutex>& lock, std::vector<Pending>& list) {
+    if (sound::g_remixing) {
+        for (Pending& p : list)
+            if (sound::LoadEffects(p.voice, p.buf)) p.channels = uint32_t(p.buf.size() / kPassFrames);
+        return;
+    }
     bool any = std::any_of(list.begin(), list.end(), [](const Pending& p) { return p.chain != nullptr; });
     if (!any) return;
     lock.unlock();
-    for (Pending& p : list)
-        if (p.chain) RunChain(ctx, *p.chain, p.enabled, p.buf, p.channels);
+    for (Pending& p : list) {
+        if (!p.chain) continue;
+        RunChain(ctx, *p.chain, p.enabled, p.buf, p.channels);
+        sound::SaveEffects(p.voice, p.buf);
+    }
     lock.lock();
 }
 
@@ -1511,20 +1536,21 @@ void Finish(std::vector<Pending>& list) {
     }
 }
 
+// straight from guest memory, KeepAhead tells a running capture
 float SampleAt(const Voice& v, const Buffer& b, uint32_t frame, uint32_t channel) {
     if (Coded(v)) return v.pcm[size_t(frame) * v.channels + channel] / 32768.0f;
     uint32_t at = b.audio + frame * v.block_align + channel * v.sample_bytes;
     switch (v.sample) {
     case Sample::Unsigned8:
-        return (int(R8(at)) - 128) / 128.0f;
+        return (int(kernel::R8(at)) - 128) / 128.0f;
     case Sample::Signed16:
-        return int16_t(R16(at)) / 32768.0f;
+        return int16_t(kernel::R16(at)) / 32768.0f;
     case Sample::Signed24:
-        return int32_t((uint32_t(R16(at)) << 16 | uint32_t(R8(at + 2)) << 8)) / 2147483648.0f;
+        return int32_t((uint32_t(kernel::R16(at)) << 16 | uint32_t(kernel::R8(at + 2)) << 8)) / 2147483648.0f;
     case Sample::Signed32:
-        return int32_t(R32(at)) / 2147483648.0f;
+        return int32_t(kernel::R32(at)) / 2147483648.0f;
     case Sample::Float32:
-        return GF(at);
+        return ::GF(at);
     }
     return 0.0f;
 }
@@ -1538,11 +1564,15 @@ uint32_t DecodedFrames(const Voice& v) { return uint32_t(v.pcm.size() / v.channe
 // the next packet of a coded buffer; a WMA packet the decoder gives less of is filled to its table's length
 void DecodePacket(Voice& v, const Buffer& b) {
     uint32_t i = v.packet++;
+    uint32_t bytes = v.xma ? kXmaPacketBytes : v.packet_bytes;
+    uint32_t packet = b.audio + i * bytes;
+    sound::Keep(packet, bytes);
+    auto* data = static_cast<const uint8_t*>(HostPtr(packet));
     if (v.xma) {
-        v.xma->Packet(static_cast<const uint8_t*>(HostPtr(b.audio + i * kXmaPacketBytes)), v.pcm);
+        v.xma->Packet(data, v.pcm);
         return;
     }
-    v.wma->Packet(static_cast<const uint8_t*>(HostPtr(b.audio + i * v.packet_bytes)), v.pcm);
+    v.wma->Packet(data, v.pcm);
     size_t samples = R32(b.decoded_bytes + i * 4) / v.sample_bytes;
     if (v.pcm.size() < samples) v.pcm.resize(samples);
 }
@@ -1585,12 +1615,22 @@ bool NextBuffer(Voice& v, std::vector<Event>& events) {
     return true;
 }
 
+// PCM the rest of the pass can read, for a running capture
+void KeepAhead(const Voice& v, uint32_t left, double step) {
+    if (Coded(v) || v.buffers.empty()) return;
+    const Buffer& b = v.buffers.front();
+    uint32_t first = uint32_t(v.position);
+    uint32_t end = std::min(EndOf(b), first + uint32_t(left * step) + 2);
+    if (first < end) sound::Keep(b.audio + first * v.block_align, (end - first) * v.block_align);
+}
+
 // a pass of the source, resampled by its rate and frequency ratio
 void RenderSource(Voice& v, std::vector<float>& out, std::vector<Event>& events) {
     constexpr uint32_t kMaxTurns = 64;  // loops or buffers that play nothing in one pass
     double step = double(v.rate) / kRate * v.ratio;
     uint32_t turns = 0;
     uint32_t s = 0;
+    KeepAhead(v, kPassFrames, step);
     while (s < kPassFrames && !v.buffers.empty()) {
         Buffer& b = v.buffers.front();
         if (!b.started && v.callback) events.push_back({v.callback, kOnBufferStart, b.context});
@@ -1598,6 +1638,7 @@ void RenderSource(Voice& v, std::vector<float>& out, std::vector<Event>& events)
         uint32_t f = uint32_t(v.position);
         if (!FrameReady(v, b, f)) {
             if (++turns > kMaxTurns || !NextBuffer(v, events)) break;
+            KeepAhead(v, kPassFrames - s, step);
             continue;
         }
         uint32_t g = FrameReady(v, b, f + 1) ? f + 1 : f;
@@ -1705,6 +1746,7 @@ PassCalls Calls() {
 }
 
 void Notify(PPCContext& ctx, const std::vector<uint32_t>& callbacks, uint32_t slot) {
+    if (sound::g_remixing) return;
     for (uint32_t cb : callbacks) CallGuest(ctx, R32(R32(cb) + slot), {cb});
 }
 
@@ -1720,6 +1762,7 @@ void NotifyEngines(PPCContext& ctx, uint32_t slot) {
 }
 
 void Run(PPCContext& ctx, const std::vector<Event>& events) {
+    if (sound::g_remixing) return;
     for (const Event& e : events) CallGuest(ctx, R32(R32(e.callback) + e.slot), {e.callback, e.arg});
 }
 
@@ -1742,12 +1785,14 @@ void MixVoices(PPCContext& ctx, float* out) {
     std::vector<Event> events;
     {
         std::unique_lock lock(g_lock);
+        sound::BeginFrame();
         events = TakeFlushed();
         std::fill(out, out + kPassFrames * kMasterChannels, 0.0f);
         for (uint32_t engine : StartedEngines()) {
             ProcessEngine(ctx, lock, engine, events);
             MixMaster(ctx, lock, engine, out);
         }
+        sound::AddFrame(out);
     }
     Run(ctx, events);
     Notify(ctx, calls.voice_end, kOnVoicePassEnd);
@@ -1786,25 +1831,142 @@ void StartMixer() {
     });
 }
 
-}  // namespace
-
 // (engine out, flags, processor): made initialised and started, as the library's Initialize leaves it
-HLE_FUNC(XAudio2Create) {
+uint64_t Create(PPCContext&, const Args& a) {
     XDK_REQUIRE("xaudio2", XDK_KEY(XAudio2_VoiceDetailsChannels), XDK_KEY(XAudio2_VoiceDetailsRate));
     uint32_t out = a[0];
     uint32_t flags = a[1];
     if (!out || (flags & ~kDebugEngine)) return kInvalidCall;
-    static const uint32_t vtable = MakeVtable(kEngineSlots);
     std::lock_guard lock(g_lock);
-    uint32_t object = NewObject(vtable);
+    uint32_t object = NewObject(kEngineSlots);
     if (!object) return kOutOfMemory;
     auto e = std::make_unique<Engine>();
     e->object = object;
     g_engines[object] = std::move(e);
-    std::call_once(g_started, StartMixer);
+    if (!sound::g_remixing) std::call_once(g_started, StartMixer);
     W32(out, object);
     return kOk;
 }
+
+// Capture
+
+constexpr sound::Call kCalls[] = {
+    {"Create", Create, 3},
+    {"AddRef", AddRef, 1},
+    {"Release", Release, 1},
+    {"RegisterForCallbacks", RegisterForCallbacks, 2},
+    {"UnregisterForCallbacks", UnregisterForCallbacks, 2},
+    {"CreateSourceVoice", CreateSourceVoice, 8, true},
+    {"CreateSubmixVoice", CreateSubmixVoice, 8},
+    {"CreateMasteringVoice", CreateMasteringVoice, 7},
+    {"StartEngine", StartEngine, 1},
+    {"StopEngine", StopEngine, 1},
+    {"CommitChanges", CommitChanges, 2},
+    {"SetOutputVoices", SetOutputVoices, 2},
+    {"SetEffectChain", SetEffectChain, 2},
+    {"EnableEffect", EnableEffect, 3},
+    {"DisableEffect", DisableEffect, 3},
+    {"SetEffectParameters", SetEffectParameters, 5},
+    {"SetFilterParameters", SetFilterParameters, 3},
+    {"SetOutputFilterParameters", SetOutputFilterParameters, 4},
+    {"SetVolume", SetVolume, 3, true},
+    {"SetChannelVolumes", SetChannelVolumes, 4},
+    {"SetOutputMatrix", SetOutputMatrix, 6},
+    {"DestroyVoice", DestroyVoice, 1},
+    {"Start", Start, 3},
+    {"Stop", Stop, 3},
+    {"SubmitSourceBuffer", SubmitSourceBuffer, 3},
+    {"FlushSourceBuffers", FlushSourceBuffers, 1},
+    {"Discontinuity", Discontinuity, 1},
+    {"ExitLoop", ExitLoop, 2},
+    {"SetFrequencyRatio", SetFrequencyRatio, 3, true},
+    {"SetSourceSampleRate", SetSourceSampleRate, 2},
+    {"SetMusic", SetMusic, 2},
+};
+
+uint64_t Run(sound::Method method, PPCContext& ctx) {
+    if (sound::g_on)
+        for (const sound::Call& c : kCalls)
+            if (c.run == method) return sound::Run(c, ctx);
+    return method(ctx, Args{ctx});
+}
+
+// the engine or voice of a guest object in a mix again, empty until the capture's own comes
+Engine& PlaceEngine(uint32_t object) {
+    std::unique_ptr<Engine>& e = g_engines[object];
+    if (!e) e = std::make_unique<Engine>();
+    e->object = object;
+    return *e;
+}
+
+Voice& PlaceVoice(uint32_t object) {
+    std::unique_ptr<Voice>& v = g_voices[object];
+    if (!v) v = std::make_unique<Voice>();
+    v->object = object;
+    return *v;
+}
+
+void Fields(sound::State& s, FilterState& f) { s(f.low, f.band); }
+void Fields(sound::State& s, Send& o) {
+    s(o.voice, o.use_filter, o.filter, o.state, o.matrix);
+    if (s.Reading() && o.voice) PlaceVoice(o.voice);
+}
+void Fields(sound::State& s, Voice& v) {
+    s(v.kind, v.flags, v.channels, v.rate, v.stage, v.volume, v.channel_volumes, v.out_channels, v.filter,
+      v.filter_state, v.sends, v.sample, v.sample_bytes, v.block_align, v.ratio, v.max_ratio, v.started, v.buffers,
+      v.position, v.played, v.wma_format, v.packet_bytes);
+}
+
+enum class Coding : uint8_t { None, Xma, Wma };
+
+// what every engine and voice is set to and plays as a capture starts; changes waiting for CommitChanges are not saved
+void StartCapture() {
+    std::lock_guard pass(g_pass_lock);
+    std::lock_guard lock(g_lock);
+    if (!sound::Start()) return;
+    for (auto& [object, e] : g_engines) {
+        uint32_t none = 0;
+        sound::State engine;
+        engine(none, e->started);
+        sound::SaveVoice(object, engine);
+        for (Voice* v : e->order) {
+            for (const Buffer& b : v->buffers)
+                if (Coded(*v)) sound::Keep(b.audio, b.packets * (v->xma ? kXmaPacketBytes : v->packet_bytes));
+            Coding coding = v->xma ? Coding::Xma : v->wma ? Coding::Wma : Coding::None;
+            sound::State state;
+            state(e->object, coding);
+            Fields(state, *v);
+            sound::SaveVoice(v->object, state);
+        }
+    }
+}
+
+void Load(uint32_t object, sound::State& state) {
+    uint32_t engine = 0;
+    state(engine);
+    if (!engine) return state(PlaceEngine(object).started);
+    Voice& v = PlaceVoice(object);
+    Coding coding = Coding::None;
+    state(coding);
+    Fields(state, v);
+    v.engine = &PlaceEngine(engine);
+    v.engine->order.push_back(&v);
+    if (v.kind == Kind::Master) v.engine->master = &v;
+    v.mix.assign(size_t(kPassFrames) * v.channels, 0.0f);
+    if (coding == Coding::Xma) v.xma = std::make_unique<audio::XmaDecoder>(v.rate, v.channels);
+    if (coding == Coding::Wma) v.wma = std::make_unique<audio::WmaDecoder>(v.wma_format);
+    if (Coded(v) && !v.buffers.empty()) Decode(v, v.buffers.front(), uint32_t(v.position));
+}
+
+constexpr sound::Engine kCapture = {kCalls, StartCapture, Load, MixPass};
+[[maybe_unused]] const bool g_captured = [] {
+    sound::g_engine = &kCapture;
+    return true;
+}();
+
+}  // namespace
+
+HLE_FUNC(XAudio2Create) { return Run(Create, ctx); }
 
 }  // namespace xaudio2
 

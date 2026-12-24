@@ -140,6 +140,8 @@ function(add_xex_code library name gen target)
         -fno-math-errno -mno-stack-arg-probe -fno-strict-aliasing -nostdinc -nostdinc++ -w
         "SHELL:-mllvm -inline-threshold=500")
     target_link_libraries(${library} PRIVATE ${target})
+    # linked again after the executable: an older DLL is built anew on the next start
+    set_target_properties(${library} PROPERTIES LINK_DEPENDS $<TARGET_FILE:${target}>)
     target_link_options(${library} PRIVATE -fuse-ld=lld -Wl,/noentry,/nodefaultlib,/opt:noicf
         -Wl,/def:${gen}/exports.def)
 endfunction()

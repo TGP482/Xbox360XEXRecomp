@@ -7,6 +7,7 @@
 #include <vector>
 #include <utility>
 
+#include "audio/xma.h"
 #include "audio/xma_decoder.h"
 #include "core/log.h"
 #include "kernel/exports.h"
@@ -26,6 +27,7 @@ constexpr uint32_t kSubframeSamples = 128;  // per channel, the unit the output 
 constexpr uint32_t kSampleRates[] = {24000, 32000, 44100, 48000};
 constexpr uint32_t kPacketBits = kPacketBytes * 8;
 constexpr uint32_t kPacketHeaderBits = 32;
+constexpr uint32_t kPacketSkip = 3;  // the header's byte of packets up to the stream's next one
 constexpr uint32_t kLoopForever = 255;
 
 // XMA_CONTEXT_INIT
@@ -55,6 +57,8 @@ struct Context {
     uint32_t blocks = 0;
     uint32_t write = 0;  // blocks
     uint32_t read = 0;
+    uint32_t taken = 0;        // bytes of the block at read consumed already
+    bool interleaved = false;  // other streams' packets lie between its own
     bool output_valid = false;
     bool enabled = false;
     uint32_t channels = 1;
@@ -104,9 +108,10 @@ bool Loops(const Context& c) { return c.loops && c.loop_end; }
 bool DecodeBuffer(Context& c, size_t count) {
     while (c.pcm.size() - c.pcm_at < count * c.channels) {
         if (c.packet >= c.packets[c.current]) return false;
-        uint32_t packet = c.input[c.current] + c.packet++ * kPacketBytes;
+        auto* packet = static_cast<const uint8_t*>(HostPtr(c.input[c.current] + c.packet * kPacketBytes));
+        c.packet += c.interleaved ? 1 + packet[kPacketSkip] : 1;
         size_t before = c.pcm.size();
-        c.decoder->Packet(static_cast<const uint8_t*>(HostPtr(packet)), c.pcm);
+        c.decoder->Packet(packet, c.pcm);
         if (!c.late_done || c.pcm.size() == before) continue;
         auto first = c.pcm.begin() + ptrdiff_t(before);
         c.pcm.erase(first, first + ptrdiff_t(Xma::kLate * c.channels));
@@ -150,10 +155,18 @@ bool ReadPacket(Context& c) {
     bool more = DecodeBuffer(c, (c.pcm.size() - c.pcm_at) / c.channels + 1);
     // a buffer that loops is kept until it is done with that
     if (c.packet < c.packets[c.current] || (Loops(c) && (more || DecodeLate(c)))) return true;
+    c.packet -= c.packets[c.current];  // skipped in the next buffer
     c.input_valid[c.current] = false;
     c.current ^= 1;
-    c.packet = 0;
     return true;
+}
+
+// a bit offset into the input buffer; the decoder finds a packet's first whole frame itself
+void SeekInput(Context& c, uint32_t bits) {
+    // no frame starts in the packet when the offset is past the end
+    uint32_t last = std::max(c.packets[c.current], 1u) - 1;
+    c.packet = std::min(bits / kPacketBits, last);
+    if (c.decoder) c.decoder->Jump();
 }
 
 uint32_t FreeBlocks(const Context& c) {
@@ -322,14 +335,11 @@ KERNEL_EXPORT(0x231, XMAIsInputBuffer1Valid) {
     return WithContext(a[0], 0, [](Context& c) { return uint32_t(c.input_valid[1]); });
 }
 
-// (context, bits into the input buffer); the decoder finds a packet's first whole frame itself
+// (context, bits into the input buffer)
 KERNEL_EXPORT(0x237, XMASetInputBufferReadOffset) {
-    uint32_t packet = a[1] / kPacketBits;
+    uint32_t bits = a[1];
     return WithContext(a[0], kFail, [&](Context& c) {
-        // no frame starts in the packet when the offset is past the end
-        uint32_t last = std::max(c.packets[c.current], 1u) - 1;
-        c.packet = std::min(packet, last);
-        if (c.decoder) c.decoder->Jump();
+        SeekInput(c, bits);
         return kOk;
     });
 }
@@ -338,5 +348,105 @@ KERNEL_EXPORT(0x237, XMASetInputBufferReadOffset) {
 KERNEL_EXPORT(0x238, XMAGetInputBufferReadOffset) {
     return WithContext(a[0], 0, [](Context& c) { return c.packet * kPacketBits + kPacketHeaderBits; });
 }
+
+namespace xma {
+
+uint32_t Open(const Output& output) {
+    uint32_t handle = mem::AllocSystem(16);
+    if (!handle) return 0;
+    auto c = std::make_unique<Context>();
+    c->output = output.buffer;
+    c->blocks = output.blocks;
+    c->channels = output.channels;
+    c->rate = kSampleRates[output.rate & 3];
+    c->output_valid = true;
+    c->interleaved = true;
+    c->decoder = std::make_unique<Xma>(c->rate, c->channels);
+    std::lock_guard lock(g_lock);
+    g_contexts[handle] = std::move(c);
+    return handle;
+}
+
+void Close(uint32_t context) {
+    std::lock_guard lock(g_lock);
+    if (g_contexts.erase(context)) mem::FreeSystem(context);
+}
+
+void Enable(uint32_t context, bool on) {
+    std::lock_guard lock(g_lock);
+    Context* c = Find(context);
+    if (!c) return;
+    c->enabled = on;
+    Run(*c);
+}
+
+bool TakesInput(uint32_t context) {
+    return WithContext(context, 0, [](Context& c) { return uint32_t(!c.input_valid[0] || !c.input_valid[1]); });
+}
+
+bool Submit(uint32_t context, uint32_t data, uint32_t packets) {
+    return WithContext(context, 0, [&](Context& c) {
+        uint32_t to = c.input_valid[c.current] ? c.current ^ 1 : c.current;
+        if (c.input_valid[to]) return 0u;
+        c.input[to] = data;
+        c.packets[to] = packets;
+        c.input_valid[to] = true;
+        return 1u;
+    });
+}
+
+bool Idle(uint32_t context) {
+    return WithContext(context, 1, [](Context& c) {
+        return uint32_t(!c.input_valid[0] && !c.input_valid[1] && c.pcm.empty() && c.late_done);
+    });
+}
+
+namespace {
+uint32_t BytesOut(const Context& c) {
+    if (!c.blocks) return 0;
+    return (c.write + c.blocks - c.read) % c.blocks * kBlockBytes - c.taken;
+}
+}  // namespace
+
+uint32_t Available(uint32_t context) {
+    return WithContext(context, 0, [](Context& c) { return BytesOut(c); });
+}
+
+uint32_t Consume(uint32_t context, uint32_t bytes, uint32_t& at) {
+    return WithContext(context, 0, [&](Context& c) {
+        uint32_t from = c.read * kBlockBytes + c.taken;
+        at = c.output + from;
+        uint32_t to_end = c.blocks * kBlockBytes - from;
+        uint32_t count = std::min({bytes, BytesOut(c), to_end});
+        if (!count) return 0u;
+        c.read = (from + count) / kBlockBytes % c.blocks;
+        c.taken = (from + count) % kBlockBytes;
+        c.output_valid = true;
+        return count;
+    });
+}
+
+void Flush(uint32_t context) {
+    WithContext(context, 0, [](Context& c) {
+        c.input_valid[0] = c.input_valid[1] = false;
+        c.current = c.packet = 0;
+        c.write = c.read = c.taken = 0;
+        c.output_valid = true;
+        c.pcm.clear();
+        c.pcm_at = 0;
+        c.late_done = true;
+        c.decoder->Restart();
+        return 0u;
+    });
+}
+
+void Seek(uint32_t context, uint32_t bits) {
+    WithContext(context, 0, [&](Context& c) {
+        SeekInput(c, bits);
+        return 0u;
+    });
+}
+
+}  // namespace xma
 
 }  // namespace kernel

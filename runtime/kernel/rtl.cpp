@@ -103,6 +103,16 @@ KERNEL_EXPORT(0x126, RtlFillMemoryUlong) {
     return 0;
 }
 
+// (crc so far, data, length): the CRC-32 of zip files
+KERNEL_EXPORT(0x27B, RtlComputeCrc32) {
+    uint32_t crc = ~a[0];
+    for (uint32_t i = 0; i < a[2]; i++) {
+        crc ^= R8(a[1] + i);
+        for (int bit = 0; bit < 8; bit++) crc = crc & 1 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
+    }
+    return ~crc;
+}
+
 // strings: ANSI_STRING and UNICODE_STRING are Length, MaximumLength, Buffer; wide characters are big endian
 
 KERNEL_EXPORT(0x12C, RtlInitAnsiString) {
@@ -125,6 +135,23 @@ KERNEL_EXPORT(0x12D, RtlInitUnicodeString) {
     W16(d + 2, uint16_t(s ? n * 2 + 2 : 0));
     W32(d + 4, s);
     return 0;
+}
+
+KERNEL_EXPORT(0x149, RtlUpperChar) { return uint8_t(std::toupper(uint8_t(a[0]))); }
+
+// (text, length, text, length, ignore case): below, at or above 0
+KERNEL_EXPORT(0x11D, RtlCompareStringN) {
+    bool ignore_case = a[4] & 0xFF;
+    for (uint32_t i = 0; i < std::min(a[1], a[3]); i++) {
+        int x = R8(a[0] + i);
+        int y = R8(a[2] + i);
+        if (ignore_case) {
+            x = std::toupper(x);
+            y = std::toupper(y);
+        }
+        if (x != y) return uint32_t(x - y);
+    }
+    return a[1] - a[3];
 }
 
 KERNEL_EXPORT(0x127, RtlFreeAnsiString) {
@@ -399,13 +426,25 @@ KERNEL_EXPORT(0x13B, sprintf) {
     return s.size();
 }
 
-// (buffer, count, format, va_list): a result longer than count fills count bytes unterminated and returns -1
-KERNEL_EXPORT(0x14D, _vsnprintf) {
-    std::string s = Format(ReadCString(a[2]), GuestArgs(ctx, a[3], true), false);
-    uint32_t count = a[1];
+namespace {
+
+// a result longer than count fills count bytes unterminated and returns -1
+uint32_t WriteBounded(uint32_t buffer, uint32_t count, const std::string& s) {
     uint32_t n = std::min<uint32_t>(uint32_t(s.size()) + 1, count);
-    std::memcpy(HostPtr(a[0]), s.c_str(), n);
+    std::memcpy(HostPtr(buffer), s.c_str(), n);
     return s.size() < count ? uint32_t(s.size()) : 0xFFFFFFFFu;
+}
+
+}  // namespace
+
+// (buffer, count, format, ...)
+KERNEL_EXPORT(0x13A, _snprintf) {
+    return WriteBounded(a[0], a[1], Format(ReadCString(a[2]), GuestArgs(ctx, 3), false));
+}
+
+// (buffer, count, format, va_list)
+KERNEL_EXPORT(0x14D, _vsnprintf) {
+    return WriteBounded(a[0], a[1], Format(ReadCString(a[2]), GuestArgs(ctx, a[3], true), false));
 }
 
 // (buffer, format, va_list)

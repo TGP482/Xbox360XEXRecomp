@@ -175,6 +175,7 @@ int64_t Now100ns();                     // system time, 100 ns since 1601
 int64_t GuestNs();                      // steady ns since start that stop while held
 void HoldGuestTime(bool held);          // the guest's clocks stand still while held
 int64_t ToDeadline(int64_t due_100ns);  // relative or absolute to a steady clock deadline in ns
+void InitDpc(uint32_t dpc, uint32_t routine, uint32_t context);  // as KeInitializeDpc
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);
 struct Thread;
 // apc_routine runs on apc_thread with (apc_context, due low, due high) each time the timer fires

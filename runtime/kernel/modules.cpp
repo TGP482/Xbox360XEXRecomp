@@ -285,8 +285,29 @@ KERNEL_EXPORT(0x197, XexGetProcedureAddress) {
     return address ? kSuccess : kObjectNameNotFound;
 }
 
-// privileges a title holds from its XEX header; none is granted beyond the defaults
+// (path ANSI_STRING, buffer, size): another image's headers, its security info's offset made an address
+KERNEL_EXPORT(0x19B, XexLoadImageHeaders) {
+    constexpr uint32_t kSecurityInfo = 0x10;
+    std::string path = ReadAnsiString(a[0]);
+    std::vector<uint8_t> file;
+    if (!ReadGameFile(path, file)) return kObjectNameNotFound;
+    xex::Image img;
+    std::string error;
+    if (!img.Load(file, error)) return kInvalidImageFormat;
+    if (img.header.size() > a[2]) return kBufferTooSmall;
+    std::memcpy(HostPtr(a[1]), img.header.data(), img.header.size());
+    W32(a[1] + kSecurityInfo, a[1] + R32(a[1] + kSecurityInfo));
+    return kSuccess;
+}
+
+// privileges a title holds from its XEX header, only the utility drive's answered. The first lets the library link
+// cache: to the disk itself, a host folder here, instead of mounting an image file with a file system driver of its own
 KERNEL_EXPORT(0x194, XexCheckExecutablePrivilege) {
+    constexpr uint32_t kPlainUtilityDrive = 11;
+    constexpr uint32_t kTwoUtilityDrives = 23;
+    constexpr uint32_t kSystemFlags = 0x00030000;
+    if (a[0] == kPlainUtilityDrive) return 1;
+    if (a[0] == kTwoUtilityDrives) return XexHeaderField(kSystemFlags) >> kTwoUtilityDrives & 1;
     LOGR("XexCheckExecutablePrivilege %u", a[0]);
     return 0;
 }

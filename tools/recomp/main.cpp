@@ -346,6 +346,14 @@ static std::set<std::pair<std::string, uint32_t>> HostExports(const fs::path& so
     return exports;
 }
 
+// Kernel exports only reached through what the host never starts: the file system driver a title brings for its utility
+// drive, which mounts as a plain folder, and transfers of USB devices, of which it has none.
+static bool NeverStarted(const Function& import) {
+    static const std::set<uint32_t> ordinals = {0x34, 0x35, 0x37, 0x39, 0x3B, 0x41, 0x45, 0x47,
+                                                0x109, 0x6D, 0x7A, 0x2B1, 0x2E1};
+    return import.library == "xboxkrnl.exe" && ordinals.count(import.ordinal);
+}
+
 static void PrintCallers(const HostNeed& need) {
     std::fprintf(stderr, ", called by");
     for (uint32_t c : need.callers) std::fprintf(stderr, " %08X", c);
@@ -362,7 +370,7 @@ static void ReportHostNeeds(const Analysis& an, const fs::path& xdk_dir) {
     for (const HostNeed& need : an.HostNeeds(ReplacedByHost(sources, an.cfg))) {
         const Function& f = an.functions.at(need.function);
         if (need.reg) hardware.push_back(need);
-        else if (!exports.count({f.library, f.ordinal})) imports.push_back(need);
+        else if (!exports.count({f.library, f.ordinal}) && !NeverStarted(f)) imports.push_back(need);
     }
     if (!hardware.empty())
         std::fprintf(stderr, "library code that uses the console's hardware itself, the game crashes if it runs. Name "

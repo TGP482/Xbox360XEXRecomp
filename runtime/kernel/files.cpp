@@ -23,6 +23,8 @@ std::mutex g_links_lock;
 std::map<std::string, std::string> g_links;  // upper case "\??\GAME:" -> "\Device\Cdrom0"
 std::map<std::string, fs::path> g_devices;   // upper case device -> host directory
 constexpr char kCdRom[] = "\\DEVICE\\CDROM0";
+// the partitions of the utility drive, cache:
+constexpr const char* kCaches[] = {"\\DEVICE\\HARDDISK0\\CACHE0", "\\DEVICE\\HARDDISK0\\CACHE1"};
 // host folders over disc folders, the folder's parts upper case
 struct Overlay {
     std::vector<std::string> folder;
@@ -41,6 +43,7 @@ constexpr uint32_t kSynchronousIo = 0x30;  // FILE_SYNCHRONOUS_IO_ALERT and _NON
 constexpr uint32_t kAttributeDirectory = 0x10;
 constexpr uint32_t kAttributeNormal = 0x80;
 constexpr uint32_t kDiskFull = 0xC000007F;
+constexpr uint32_t kBytesPerSector = 512;
 
 // the first lines about missing files and unknown requests, enough to follow a boot
 constexpr int kReportedLines = 200;
@@ -127,6 +130,7 @@ struct File : Object {
     bool listed = false;
     bool delete_on_close = false;
     bool synchronous = false;  // else a finished transfer still reports pending, as on the console
+    bool volume = false;       // a cache partition itself, opened to be formatted
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
     File() : Object(ObjType::File) {}
     ~File() override;
@@ -253,6 +257,19 @@ std::string ReadCString(uint32_t va, size_t max) {
     return s;
 }
 
+namespace {
+
+// the start of the disk, where the block at 0x800 says what the utility drive's partitions hold
+fs::path DiskStart(const fs::path& data_dir) {
+    constexpr size_t kDiskStartBytes = 0x1000;
+    fs::path path = data_dir / "partition0.bin";
+    std::error_code ec;
+    if (!fs::exists(path, ec)) std::ofstream(path, std::ios::binary) << std::string(kDiskStartBytes, '\0');
+    return path;
+}
+
+}  // namespace
+
 std::string g_data_dir;
 
 const std::string& DataDir() { return g_data_dir; }
@@ -264,12 +281,13 @@ void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     fs::path d = data_dir;
     g_devices[kCdRom] = game_dir;
     g_devices["\\DEVICE\\HARDDISK0\\PARTITION1"] = d / "hdd";
-    g_devices["\\DEVICE\\HARDDISK0\\CACHE0"] = d / "cache0";
-    g_devices["\\DEVICE\\HARDDISK0\\CACHE1"] = d / "cache1";
+    g_devices[kCaches[0]] = d / "cache0";
+    g_devices[kCaches[1]] = d / "cache1";
     for (auto& [k, v] : g_devices) {
         std::error_code ec;
         if (k != kCdRom) fs::create_directories(v, ec);
     }
+    g_devices["\\DEVICE\\HARDDISK0\\PARTITION0"] = DiskStart(d);
     g_links["\\??\\GAME:"] = "\\Device\\Cdrom0";
     g_links["\\??\\D:"] = "\\Device\\Cdrom0";
     const Disc* disc = MountedDisc();
@@ -547,8 +565,25 @@ uint32_t OpenHostFile(const std::string& host, bool exists, const OpenRequest& r
     return kSuccess;
 }
 
+bool IsCache(const std::string& name) {
+    return std::find(std::begin(kCaches), std::end(kCaches), Upper(name)) != std::end(kCaches);
+}
+
+// with no separator after its name a partition opens as the raw disk
+uint32_t OpenVolume(const std::string& host, const OpenRequest& r) {
+    auto f = std::make_shared<File>();
+    f->host = host;
+    f->xbox = r.name;
+    f->volume = true;
+    f->synchronous = r.options & kSynchronousIo;
+    W32(r.handle_out, NewHandle(f));
+    IoStatus(r.iosb, kSuccess, kOpened);
+    return kSuccess;
+}
+
 uint32_t Open(uint32_t attrs, const OpenRequest& r) {
     Target t = Resolve(r.name, R32(attrs));
+    if (IsCache(r.name) && !(r.options & kDirectoryFile)) return OpenVolume(t.host, r);
     if (t.disc) return OpenOnDisc(t.entry, r);
     if (t.host.empty()) {
         Report("no mapping for %s", r.name.c_str());
@@ -610,6 +645,43 @@ size_t Move(File& f, bool write, uint64_t pos, uint32_t at, uint32_t chunk) {
     return std::fread(HostPtr(at), 1, chunk, f.fp);
 }
 
+constexpr uint32_t kDefaultClusterSectors = 32;
+
+// beside a cache's folder: the sectors a cluster its last format chose, which titles check when they mount it
+fs::path ClusterFile(const fs::path& cache) { return cache.string() + ".cluster"; }
+
+uint32_t ClusterSectors(const File& f) {
+    std::string host = f.host.string();
+    std::lock_guard<std::mutex> lock(g_links_lock);
+    for (const char* name : kCaches) {
+        const fs::path& cache = g_devices[name];
+        if (host.compare(0, cache.string().size(), cache.string()) != 0) continue;
+        uint32_t sectors = 0;
+        std::ifstream(ClusterFile(cache)) >> sectors;
+        return sectors ? sectors : kDefaultClusterSectors;
+    }
+    return kDefaultClusterSectors;
+}
+
+// a format of a cache partition empties its folder; it ends with the FATX header, the only block that counts here
+void Format(const File& f, uint32_t header) {
+    constexpr uint32_t kHeaderClusterSectors = 8;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(f.host, ec)) fs::remove_all(e.path(), ec);
+    std::ofstream(ClusterFile(f.host)) << R32(header + kHeaderClusterSectors);
+    LOGR("files: %s formatted", f.xbox.c_str());
+}
+
+uint32_t TransferVolume(File& f, const Args& a, bool write, const Completion& c) {
+    constexpr uint32_t kFatxMagic = 0x58544146;  // "XTAF"
+    uint32_t buf = a[5];
+    uint32_t len = a[6];
+    if (!write) std::memset(HostPtr(buf), 0, len);
+    else if (Offset(f, a[7]) == 0 && len >= kSegment && R32(buf) == kFatxMagic) Format(f, buf);
+    Finish(f, kSuccess, len, c);
+    return f.synchronous ? kSuccess : kPending;
+}
+
 // (handle, event, apc, apc_context, iosb, buffer, length, offset); a scatter or gather buffer is an array of
 // FILE_SEGMENT_ELEMENT, one 4 KB page each
 uint32_t Transfer(const Args& a, bool write, bool segments) {
@@ -617,6 +689,7 @@ uint32_t Transfer(const Args& a, bool write, bool segments) {
     uint32_t buf = a[5];
     uint32_t len = a[6];
     auto f = FileFromHandle(a[0]);
+    if (f && f->volume) return TransferVolume(*f, a, write, c);
     if (!f || (!f->fp && !f->entry)) return kInvalidHandle;
     if (write && f->entry) return kAccessDenied;
     ResetEvent(*f);
@@ -667,6 +740,7 @@ enum : uint32_t {
     kFileNetworkOpen = 34,
     kFsVolume = 1,
     kFsSize = 3,
+    kFsDevice = 4,
     kFsAttribute = 5,
     kFsFullSize = 7,
 };
@@ -788,21 +862,22 @@ KERNEL_EXPORT(0xF7, NtSetInformationFile) {
     return status;
 }
 
-// (handle, iosb, out, length, class): 16 GiB total, 8 GiB free in 16 KiB units
+// (handle, iosb, out, length, class): 16 GiB total, 8 GiB free in 16 KiB units, a cache's units as it was formatted
 KERNEL_EXPORT(0xEF, NtQueryVolumeInformationFile) {
     constexpr uint64_t kTotalUnits = 0x100000;
     constexpr uint64_t kFreeUnits = 0x80000;
-    constexpr uint32_t kSectorsPerUnit = 32;
-    constexpr uint32_t kBytesPerSector = 512;
+    constexpr uint32_t kDisk = 7;
     uint32_t iosb = a[1];
     uint32_t out = a[2];
     uint32_t cls = a[4];
+    auto f = FileFromHandle(a[0]);
+    uint32_t sectors_per_unit = f ? ClusterSectors(*f) : kDefaultClusterSectors;
     std::memset(HostPtr(out), 0, a[3]);
     switch (cls) {
         case kFsSize:
             W64(out, kTotalUnits);
             W64(out + 8, kFreeUnits);
-            W32(out + 0x10, kSectorsPerUnit);
+            W32(out + 0x10, sectors_per_unit);
             W32(out + 0x14, kBytesPerSector);
             IoStatus(iosb, kSuccess, 0x18);
             return kSuccess;
@@ -810,9 +885,13 @@ KERNEL_EXPORT(0xEF, NtQueryVolumeInformationFile) {
             W64(out, kTotalUnits);
             W64(out + 8, kFreeUnits);
             W64(out + 0x10, kFreeUnits);
-            W32(out + 0x18, kSectorsPerUnit);
+            W32(out + 0x18, sectors_per_unit);
             W32(out + 0x1C, kBytesPerSector);
             IoStatus(iosb, kSuccess, 0x20);
+            return kSuccess;
+        case kFsDevice:
+            W32(out, kDisk);
+            IoStatus(iosb, kSuccess, 8);
             return kSuccess;
         case kFsVolume:
             W32(out + 8, 0x12345678);  // VolumeSerialNumber
@@ -922,13 +1001,27 @@ KERNEL_EXPORT(0xDB, NtFlushBuffersFile) {
 // (partition, pages): XSetFileCacheSize's file cache; the host OS caches reads itself
 KERNEL_EXPORT(0x21, FscSetCacheElementCount) { return kSuccess; }
 
+// (handle): the volume is mounted again at its next open; a format took effect as it was written
+KERNEL_EXPORT(0x3C, IoDismountVolumeByFileHandle) { return kSuccess; }
+
 // (handle, event, apc, apc_context, iosb, code, in, in_length, out, out_length)
 KERNEL_EXPORT(0xD9, NtDeviceIoControlFile) {
+    constexpr uint32_t kDiskGeometry = 0x70000;   // sectors, bytes per sector
+    constexpr uint32_t kDiskPartition = 0x74004;  // 64 bit start and length
+    constexpr uint32_t kCacheBytes = 0x80000000;
     uint32_t code = a[5];
     uint32_t out = a[8];
     uint32_t out_len = a[9];
-    Report("NtDeviceIoControlFile: code %08X", code);
     if (out && out_len) std::memset(HostPtr(out), 0, out_len);
+    auto f = FileFromHandle(a[0]);
+    if (f && f->volume && code == kDiskGeometry && out_len >= 8) {
+        W32(out, kCacheBytes / kBytesPerSector);
+        W32(out + 4, kBytesPerSector);
+    } else if (f && f->volume && code == kDiskPartition && out_len >= 16) {
+        W64(out + 8, kCacheBytes);
+    } else {
+        Report("NtDeviceIoControlFile: code %08X", code);
+    }
     IoStatus(a[4], kSuccess, out_len);
     return kSuccess;
 }

@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <bitset>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <unordered_map>
 
 #include "app/app.h"
 #include "kernel/crypto.h"
@@ -207,9 +209,24 @@ KERNEL_EXPORT(0x4D, KeAcquireSpinLockAtRaisedIrql) {
     return 0;
 }
 
+// (lock): whether the lock was free and is now held
+KERNEL_EXPORT(0xAE, KeTryToAcquireSpinLockAtRaisedIrql) { return AtomicCompareSwap32(a[0], 0, Me()); }
+
 KERNEL_EXPORT(0x89, KeReleaseSpinLockFromRaisedIrql) {
     ReleaseSpinLock(a[0]);
     return 0;
+}
+
+// (dpc, routine, context)
+KERNEL_EXPORT(0x6F, KeInitializeDpc) {
+    InitDpc(a[0], a[1], a[2]);
+    return 0;
+}
+
+// (dpc, argument, argument)
+KERNEL_EXPORT(0x7B, KeInsertQueueDpc) {
+    QueueDpc(a[0], a[1], a[2]);
+    return 1;
 }
 
 // time
@@ -298,6 +315,8 @@ KERNEL_EXPORT(0xBA, MmAllocatePhysicalMemoryEx) { return mem::AllocPhysical(a[1]
 
 // (size): pool memory from the system heap, 0 when it is full
 KERNEL_EXPORT(0x9, ExAllocatePool) { return mem::AllocSystem(a[0]); }
+KERNEL_EXPORT(0xA, ExAllocatePoolWithTag) { return mem::AllocSystem(a[0]); }
+KERNEL_EXPORT(0xB, ExAllocatePoolTypeWithTag) { return mem::AllocSystem(a[0]); }
 
 KERNEL_EXPORT(0xF, ExFreePool) {
     mem::FreeSystem(a[0]);
@@ -316,6 +335,59 @@ KERNEL_EXPORT(0xC5, MmQueryAllocationSize) { return mem::AllocationSize(a[0]); }
 KERNEL_EXPORT(0xC4, MmQueryAddressProtect) { return mem::QueryProtect(a[0]); }
 // (address, size, protect): titles set the caching of physical pages, host pages stay read write
 KERNEL_EXPORT(0xC7, MmSetAddressProtect) { return 0; }
+
+namespace {
+
+// the pages of a scattered buffer the title sees in one piece until it unlocks them
+struct LockedSegments {
+    std::vector<uint32_t> pages;
+    uint32_t size = 0;
+};
+std::mutex g_segments_lock;
+std::unordered_map<uint32_t, LockedSegments> g_segments;  // by the address of the piece
+
+void CopySegments(const LockedSegments& s, uint32_t piece, bool out) {
+    for (uint32_t i = 0; i < s.pages.size(); i++) {
+        uint32_t at = piece + i * mem::kPage;
+        uint32_t bytes = std::min(mem::kPage, s.size - i * mem::kPage);
+        std::memcpy(HostPtr(out ? s.pages[i] : at), HostPtr(out ? at : s.pages[i]), bytes);
+    }
+}
+
+}  // namespace
+
+// (mode, FILE_SEGMENT_ELEMENT array, size, access): the segments in one piece, 0 without memory for it
+KERNEL_EXPORT(0xC0, MmLockAndMapSegmentArray) {
+    constexpr uint32_t kReadWrite = 4;
+    constexpr uint32_t kElementBytes = 8;  // a 64 bit pointer
+    LockedSegments s;
+    s.size = a[2];
+    for (uint32_t i = 0; i * mem::kPage < s.size; i++) s.pages.push_back(R32(a[1] + i * kElementBytes + 4));
+    uint32_t piece = 0;
+    uint32_t region = s.size;
+    if (mem::AllocateVirtual(piece, region, mem::kMemCommit | mem::kMemReserve, kReadWrite)) return 0;
+    CopySegments(s, piece, false);
+    std::lock_guard<std::mutex> lock(g_segments_lock);
+    g_segments[piece] = std::move(s);
+    return piece;
+}
+
+// (piece): what the title wrote to it goes to the segments
+KERNEL_EXPORT(0xC9, MmUnlockAndUnmapSegmentArray) {
+    LockedSegments s;
+    {
+        std::lock_guard<std::mutex> lock(g_segments_lock);
+        auto it = g_segments.find(a[0]);
+        if (it == g_segments.end()) return 0;
+        s = std::move(it->second);
+        g_segments.erase(it);
+    }
+    CopySegments(s, a[0], true);
+    uint32_t piece = a[0];
+    uint32_t region = 0;
+    mem::FreeVirtual(piece, region, mem::kMemRelease);
+    return 0;
+}
 
 // MM_STATISTICS: Length, TotalPhysicalPages, KernelPages, TitleAvailablePages, TitleTotalVirtualMemoryBytes,
 // TitleReservedVirtualMemoryBytes, TitlePhysicalPages, then counts left at zero
@@ -546,6 +618,8 @@ KERNEL_EXPORT(0x110, ObReferenceObjectByHandle) {
     return kSuccess;
 }
 
+// the host counts its objects itself
+KERNEL_EXPORT(0x10F, ObReferenceObject) { return 0; }
 KERNEL_EXPORT(0x105, ObDereferenceObject) { return 0; }
 
 // (object, handle out)
@@ -603,6 +677,14 @@ KERNEL_EXPORT(0xFC, NtSuspendThread) {
     if (!t) return kInvalidHandle;
     uint32_t prev = Suspend(*t);
     if (a[1]) W32(a[1], prev);
+    return kSuccess;
+}
+
+// (thread, routine, three arguments)
+KERNEL_EXPORT(0xE3, NtQueueApcThread) {
+    Thread* t = ThreadFromHandle(a[0]);
+    if (!t) return kInvalidHandle;
+    QueueApc(*t, a[1], a[2], a[3], a[4]);
     return kSuccess;
 }
 
@@ -678,7 +760,7 @@ KERNEL_EXPORT(0x155, KeTlsSetValue) {
     return 1;
 }
 
-// SHA-1 in steps, its state kept in the title's own block
+// hashes in steps, their state kept in the title's own block
 
 KERNEL_EXPORT(0x18F, XeCryptShaInit) {
     crypto::ShaInit(HostPtr(a[0]));
@@ -699,11 +781,139 @@ KERNEL_EXPORT(0x191, XeCryptShaFinal) {
     return kSuccess;
 }
 
+// (three times data and length, digest out, bytes of it wanted): SHA-1 of the three one after the other
+KERNEL_EXPORT(0x192, XeCryptSha) {
+    alignas(8) uint8_t state[128];
+    uint8_t digest[20];
+    crypto::ShaInit(state);
+    for (uint32_t i = 0; i < 6; i += 2)
+        if (a[i]) crypto::ShaUpdate(state, static_cast<const uint8_t*>(HostPtr(a[i])), a[i + 1]);
+    crypto::ShaFinal(state, digest);
+    std::memcpy(HostPtr(a[6]), digest, std::min<size_t>(a[7], sizeof(digest)));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x184, XeCryptMd5Init) {
+    crypto::Md5Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+// (state, data, length)
+KERNEL_EXPORT(0x185, XeCryptMd5Update) {
+    crypto::Md5Update(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+// (state, digest out, bytes of it wanted): titles that want none read the digest from the state
+KERNEL_EXPORT(0x186, XeCryptMd5Final) {
+    constexpr uint32_t kStateDigest = 4;
+    constexpr uint32_t kDigestBytes = 16;
+    crypto::Md5Final(HostPtr(a[0]));
+    std::memcpy(HostPtr(a[1]), HostPtr(a[0] + kStateDigest), std::min(a[2], kDigestBytes));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x310, XeCryptSha256Init) {
+    crypto::Sha256Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x311, XeCryptSha256Update) {
+    crypto::Sha256Update(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x312, XeCryptSha256Final) {
+    uint8_t digest[32];
+    crypto::Sha256Final(HostPtr(a[0]), digest);
+    std::memcpy(HostPtr(a[1]), digest, std::min<size_t>(a[2], sizeof(digest)));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x314, XeCryptSha384Init) {
+    crypto::Sha384Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x31F, XeCryptSha512Init) {
+    crypto::Sha512Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+namespace {
+
+uint32_t UpdateSha512(const Args& a) {
+    crypto::Sha512Update(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+uint32_t EndSha512(const Args& a, size_t digest_bytes) {
+    uint8_t digest[64];
+    crypto::Sha512Final(HostPtr(a[0]), digest);
+    std::memcpy(HostPtr(a[1]), digest, std::min<size_t>(a[2], digest_bytes));
+    return kSuccess;
+}
+
+}  // namespace
+
+KERNEL_EXPORT(0x315, XeCryptSha384Update) { return UpdateSha512(a); }
+KERNEL_EXPORT(0x323, XeCryptSha512Update) { return UpdateSha512(a); }
+KERNEL_EXPORT(0x318, XeCryptSha384Final) { return EndSha512(a, 48); }
+KERNEL_EXPORT(0x324, XeCryptSha512Final) { return EndSha512(a, 64); }
+
+// the console's signature on a hash: here the hash itself, which says this machine wrote the data as well
+namespace {
+
+constexpr uint32_t kSignatureBytes = 0x228;
+constexpr uint32_t kSignedHashBytes = 20;
+
+}  // namespace
+
+// (hash, signature out)
+KERNEL_EXPORT(0x256, XeKeysConsolePrivateKeySign) {
+    std::memset(HostPtr(a[1]), 0, kSignatureBytes);
+    std::memcpy(HostPtr(a[1]), HostPtr(a[0]), kSignedHashBytes);
+    return 1;
+}
+
+// (hash, signature, signed by this console out)
+KERNEL_EXPORT(0x257, XeKeysConsoleSignatureVerification) {
+    bool ours = std::memcmp(HostPtr(a[0]), HostPtr(a[1]), kSignedHashBytes) == 0;
+    if (a[2]) W32(a[2], ours);
+    return ours;
+}
+
 // (config out): the host mixes the console's 5.1 master and folds it to the device, so the output is digital 5.1
 KERNEL_EXPORT(0x1FF, XAudioGetSpeakerConfig) {
     constexpr uint32_t kDolbyDigital = 0x10000;  // XAUDIOSPEAKERCONFIG_DIGITAL_DOLBYDIGITAL
     if (a[0]) W32(a[0], kDolbyDigital);
     return kSuccess;
 }
+
+// the ducker lowers the game under voice chat, which the host never does: no sound is loud enough to start it
+KERNEL_EXPORT(0x34D, XAudioEnableDucker) { return kSuccess; }
+
+KERNEL_EXPORT(0x350, XAudioGetDuckerLevel) {
+    ctx.f[1] = 1.0;
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x351, XAudioGetDuckerThreshold) {
+    ctx.f[1] = std::numeric_limits<float>::max();
+    return kSuccess;
+}
+
+namespace {
+
+uint32_t DuckerMilliseconds(PPCContext& ctx) {
+    ctx.f[1] = 1.0;
+    return kSuccess;
+}
+
+}  // namespace
+
+KERNEL_EXPORT(0x353, XAudioGetDuckerAttackTime) { return DuckerMilliseconds(ctx); }
+KERNEL_EXPORT(0x355, XAudioGetDuckerReleaseTime) { return DuckerMilliseconds(ctx); }
+KERNEL_EXPORT(0x357, XAudioGetDuckerHoldTime) { return DuckerMilliseconds(ctx); }
 
 }  // namespace kernel

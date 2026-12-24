@@ -421,6 +421,15 @@ void RunDpcs(PPCContext& ctx) {
     }
 }
 
+void InitDpc(uint32_t dpc, uint32_t routine, uint32_t context) {
+    constexpr uint8_t kDpcObject = 19;
+    constexpr uint32_t kDpcBytes = 0x1C;
+    std::memset(HostPtr(dpc), 0, kDpcBytes);
+    W16(dpc, kDpcObject);
+    W32(dpc + kDpcRoutine, routine);
+    W32(dpc + kDpcContext, context);
+}
+
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2) {
     std::lock_guard<std::mutex> lock(g_dpc_lock);
     W32(dpc + kDpcArgument1, arg1);

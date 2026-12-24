@@ -5,7 +5,7 @@ namespace audio {
 
 bool OpenOutput() { return false; }
 uint32_t QueuedBuffers() { return 0; }
+void Submit(const float*, uint32_t) {}
 void SubmitStereo(const float*, uint32_t) {}
-std::unique_ptr<Reverb> MakeReverb(uint32_t, uint32_t, uint32_t) { return nullptr; }
 
 }  // namespace audio

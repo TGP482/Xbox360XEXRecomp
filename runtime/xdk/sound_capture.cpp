@@ -293,6 +293,8 @@ void SaveEffects(uint32_t voice, const std::vector<float>& samples) {
     if (g_in_frame) g_capture.Write(Kind::Effects, voice, samples.data(), samples.size() * sizeof(float));
 }
 
+bool HasEffects(uint32_t voice) { return g_effects.contains(voice); }
+
 bool LoadEffects(uint32_t voice, std::vector<float>& samples) {
     auto it = g_effects.find(voice);
     if (it == g_effects.end()) return false;

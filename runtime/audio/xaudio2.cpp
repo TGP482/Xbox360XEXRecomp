@@ -8,9 +8,7 @@
 
 #include <windows.h>
 #include <wrl/client.h>
-#include <xapo.h>
 #include <xaudio2.h>
-#include <xaudio2fx.h>
 
 #include <algorithm>
 #include <array>
@@ -74,42 +72,6 @@ WAVEFORMATEXTENSIBLE FloatFormat(uint32_t channels) {
     f.SubFormat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};  // IEEE float
     return f;
 }
-
-class HostReverb final : public Reverb {
-public:
-    ComPtr<IXAPO> apo;
-    ComPtr<IXAPOParameters> params;
-    uint32_t in = 0;
-    uint32_t out = 0;
-
-    uint32_t InChannels() const override { return in; }
-    uint32_t OutChannels() const override { return out; }
-
-    void Set(const I3dl2& p) override {
-        XAUDIO2FX_REVERB_I3DL2_PARAMETERS i{100,
-                                            p.room,
-                                            p.room_hf,
-                                            p.rolloff,
-                                            p.decay,
-                                            p.decay_hf,
-                                            p.reflections,
-                                            p.reflections_delay,
-                                            p.reverb,
-                                            p.reverb_delay,
-                                            p.diffusion,
-                                            p.density,
-                                            p.hf_reference};
-        XAUDIO2FX_REVERB_PARAMETERS native{};
-        ReverbConvertI3DL2ToNative(&i, &native);
-        params->SetParameters(&native, sizeof native);
-    }
-
-    void Process(const float* src, float* dst, uint32_t frames) override {
-        XAPO_PROCESS_BUFFER_PARAMETERS pin{const_cast<float*>(src), XAPO_BUFFER_VALID, frames};
-        XAPO_PROCESS_BUFFER_PARAMETERS pout{dst, XAPO_BUFFER_VALID, frames};
-        apo->Process(1, &pin, 1, &pout, TRUE);
-    }
-};
 
 // the master's speakers have a centre, a sub and a back or side pair
 bool HasSurround(DWORD mask) {
@@ -250,30 +212,6 @@ void SetPaused(bool paused) {
     if (!g_device) return;
     if (paused) g_device->voice->Stop();
     else g_device->voice->Start();
-}
-
-std::unique_ptr<Reverb> MakeReverb(uint32_t in_channels, uint32_t out_channels, uint32_t frames) {
-    auto r = std::make_unique<HostReverb>();
-    ComPtr<IUnknown> unknown;
-    if (FAILED(XAudio2CreateReverb(&unknown)) || FAILED(unknown.As(&r->apo)) || FAILED(unknown.As(&r->params))) {
-        LOGE("audio: the host reverb could not be made");
-        return nullptr;
-    }
-    // the shapes the host reverb takes, nearest the console's first
-    const std::pair<uint32_t, uint32_t> shapes[] = {
-        {in_channels, out_channels}, {1, out_channels}, {2, out_channels}, {1, 2}, {2, 2}};
-    for (auto [in, out] : shapes) {
-        WAVEFORMATEXTENSIBLE fin = FloatFormat(in);
-        WAVEFORMATEXTENSIBLE fout = FloatFormat(out);
-        XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS pin{&fin.Format, frames};
-        XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS pout{&fout.Format, frames};
-        if (FAILED(r->apo->LockForProcess(1, &pin, 1, &pout))) continue;
-        r->in = in;
-        r->out = out;
-        return r;
-    }
-    LOGE("audio: no host reverb shape for %u to %u channels", in_channels, out_channels);
-    return nullptr;
 }
 
 }  // namespace audio

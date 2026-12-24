@@ -94,7 +94,8 @@ void Keep(uint32_t va, uint32_t bytes);  // guest memory the mixer reads
 uint32_t Made(uint32_t voice);           // a call's new voice; a mix again gets the captured one back
 void BeginFrame();                       // under the engine's lock, as a frame the capture began within is left out
 void SaveEffects(uint32_t voice, const std::vector<float>& samples);
-bool LoadEffects(uint32_t voice, std::vector<float>& samples);  // false when none ran on it this frame
+bool HasEffects(uint32_t voice);  // a mix again's, this frame
+bool LoadEffects(uint32_t voice, std::vector<float>& samples);
 void AddFrame(const float* mix);
 
 // guest memory a call reads, kept with it

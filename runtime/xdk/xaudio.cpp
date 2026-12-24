@@ -1,7 +1,7 @@
 // XAudio (the XDK's audio engine) entry points the title calls, implemented on a host mixer that plays through
-// XAudio2. The library's own engine programs the audio hardware, so none of it runs: voices, packets, submixes and
-// the reverb live here, a frame of 256 samples at 48 kHz at a time, as the console mixes. Effects a title registers
-// are its own code and run as such.
+// XAudio2. The library's own engine programs the audio hardware, so none of it runs: voices, packets and submixes live
+// here, a frame of 256 samples at 48 kHz at a time, as the console mixes. Effects are the title's code, the library's
+// reverb among them, and run as such.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -55,7 +55,6 @@ constexpr uint32_t kQueueMax = 10;
 constexpr int kEnginePriority = 15;  // the library's own thread sets it
 constexpr uint32_t kXmaPacketBytes = audio::XmaDecoder::kPacketBytes;
 constexpr uint32_t kXmaPacketsPerFrame = 16;  // a working stream needs one or two
-constexpr uint8_t kReverbEffect = 3;  // the id of the library's reverb in its effect table
 
 // an effect table: {u8 count, entries of 12 bytes {u8 id, GetSize, Create}}. An effect's vtable has GetInfo(this,
 // {u8 flags, u16 at 2, the frames it rings on after its input ends} out) at 8, GetParam and SetParam(this, param, type,
@@ -70,7 +69,6 @@ constexpr uint32_t kEffectSetParam = 0x10;
 constexpr uint32_t kEffectProcess = 0x18;
 constexpr uint32_t kInfoBytes = 8;
 constexpr uint32_t kInfoTail = 2;
-constexpr uint32_t kReverbTail = 20 * kRate / kFrame;  // the library's reverb rings on for 20 seconds
 // GetInfo's flags, what Process does: one that takes its input and gives an output puts it in another buffer
 constexpr uint8_t kWorksInPlace = 0x1;
 constexpr uint8_t kTakesInput = 0x2;
@@ -138,7 +136,8 @@ constexpr uint8_t kStateLast = 0x08;      // no packets follow the queued ones
 constexpr uint8_t kStateDry = 0x10;       // it played all it had
 constexpr uint8_t kStateDeferred = 0x40;  // Start waits for XAudioStartDeferredVoices
 constexpr uint32_t kStopNow = 0x1;     // Stop without its fade
-constexpr uint32_t kStopFrames = 10;   // a fade halves the volume each frame, the last one ends at zero
+constexpr uint32_t kStopFrames = 10;   // a fade halves the volume each frame, the last one ends at zero; then the
+                                       // effects' tail plays if it is longer
 constexpr uint32_t kStartDeferred = 0x1;  // Start waits for XAudioStartDeferredVoices
 constexpr uint32_t kSubmitLast = 0x1;     // Submit: no packets follow this one
 
@@ -173,18 +172,12 @@ struct Packet {
     uint32_t context = 0;
 };
 
-// the library's reverb, run as the host's
-struct Reverb {
-    std::unique_ptr<audio::Reverb> host;
-    std::vector<float> in;
-    std::vector<float> out;
-};
+void FreeAllocator(uint32_t object);
 
 // made by its Create and run by its Process on the mixer thread
 struct Effect {
     uint32_t object = 0;  // zero when it could not be made and once released
     uint8_t flags = 0;
-    std::unique_ptr<Reverb> reverb;  // in the object's place
     std::atomic<bool> enabled = true;
 };
 
@@ -193,8 +186,10 @@ struct Chain {
     std::deque<Effect> effects;
     uint32_t buffer = 0;  // the voice's frame, a library buffer
     uint32_t tail = 0;    // frames they run on after the voice's input ends
+    uint32_t allocator = 0;
     ~Chain() {
         if (buffer) mem::FreeSystem(buffer);
+        FreeAllocator(allocator);
     }
 };
 
@@ -305,36 +300,45 @@ std::vector<Output> DefaultOutputs(uint32_t channels) {
     return {o};
 }
 
-std::unique_ptr<Reverb> MakeReverb(uint32_t in, uint32_t out) {
-    auto r = std::make_unique<Reverb>();
-    r->host = audio::MakeReverb(in, out, kFrame);
-    if (!r->host) return nullptr;
-    r->in.resize(size_t(kFrame) * r->host->InChannels());
-    r->out.resize(size_t(kFrame) * r->host->OutChannels());
-    return r;
-}
-
 void PF(uint32_t va, float f) {
     uint32_t v;
     std::memcpy(&v, &f, 4);
     W32(va, v);
 }
 
-// the allocator object Create takes: alloc(this, size) at 0x14, the other slots do nothing
-void AllocatorAlloc(PPCContext& ctx, uint8_t*) { ctx.r[3] = mem::AllocSystem(uint32_t(ctx.r[4]), 128); }
+// the allocator object Create takes: alloc(this, bytes) at 0x14, the other slots do nothing. Effects do not free what
+// they take, it goes with the voice
+std::mutex g_block_lock;
+std::unordered_map<uint32_t, std::vector<uint32_t>> g_blocks;  // by their allocator
+
+void AllocatorAlloc(PPCContext& ctx, uint8_t*) {
+    uint32_t block = mem::AllocSystem(uint32_t(ctx.r[4]), 128);
+    std::lock_guard lock(g_block_lock);
+    if (block) g_blocks[uint32_t(ctx.r[3])].push_back(block);
+    ctx.r[3] = block;
+}
 void AllocatorNothing(PPCContext& ctx, uint8_t*) { ctx.r[3] = 0; }
 
-uint32_t Allocator() {
-    constexpr uint32_t kSlots = 8;
-    constexpr uint32_t kAllocSlot = 0x14 / 4;
-    static const uint32_t object = [] {
-        uint32_t o = mem::AllocSystem(4 + kSlots * 4);
-        W32(o, o + 4);
+uint32_t NewAllocator() {
+    static const uint32_t vtable = [] {
+        constexpr uint32_t kSlots = 8;
+        constexpr uint32_t kAllocSlot = 0x14 / 4;
+        uint32_t vt = mem::AllocSystem(kSlots * 4);
         for (uint32_t i = 0; i < kSlots; i++)
-            W32(o + 4 + i * 4, dispatch::HostThunk(i == kAllocSlot ? AllocatorAlloc : AllocatorNothing));
-        return o;
+            W32(vt + i * 4, dispatch::HostThunk(i == kAllocSlot ? AllocatorAlloc : AllocatorNothing));
+        return vt;
     }();
+    uint32_t object = mem::AllocSystem(4);
+    W32(object, vtable);
     return object;
+}
+
+void FreeAllocator(uint32_t object) {
+    if (!object) return;
+    std::lock_guard lock(g_block_lock);
+    for (uint32_t block : g_blocks[object]) mem::FreeSystem(block);
+    g_blocks.erase(object);
+    mem::FreeSystem(object);
 }
 
 uint32_t NewEffectBuffer(uint32_t channels) {
@@ -359,7 +363,7 @@ uint32_t CallEffect(PPCContext& ctx, uint32_t object, uint32_t slot, std::initia
 void MakeEffect(PPCContext& ctx, Chain& c, Effect& e, uint32_t create, uint32_t init) {
     uint32_t out = mem::AllocSystem(kInfoBytes);
     W32(out, 0);
-    uint32_t hr = uint32_t(CallGuest(ctx, create, {init, Allocator(), out}));
+    uint32_t hr = uint32_t(CallGuest(ctx, create, {init, c.allocator, out}));
     uint32_t object = kernel::R32(out);
     if (!hr && object) hr = CallEffect(ctx, object, kEffectInfo, {out});
     e.flags = kernel::R8(out);
@@ -375,8 +379,7 @@ uint32_t CreateOf(uint8_t id) {
     return it != g_effect_create.end() ? it->second : 0;
 }
 
-// {u8 count, entries of pointers to {u8 effect id, init}}: the library's reverb runs as the host's, any other effect
-// as its guest code; called without g_lock
+// {u8 count, entries of pointers to {u8 effect id, init}}; called without g_lock
 std::shared_ptr<Chain> MakeChain(PPCContext& ctx, uint32_t chain, uint32_t channels, uint32_t out_channels) {
     if (!chain || sound::g_remixing) return nullptr;
     uint32_t n = R8(chain);
@@ -384,15 +387,13 @@ std::shared_ptr<Chain> MakeChain(PPCContext& ctx, uint32_t chain, uint32_t chann
     if (!n || !list) return nullptr;
     auto c = std::make_shared<Chain>();
     c->buffer = NewEffectBuffer(std::max(channels, out_channels));
+    c->allocator = NewAllocator();
     for (uint32_t i = 0; i < n; i++) {
         uint32_t init = R32(list + i * 4);
         uint8_t id = R8(init);
         uint32_t create = CreateOf(id);
         Effect& e = c->effects.emplace_back();
-        if (id == kReverbEffect) {
-            e.reverb = MakeReverb(channels, out_channels);
-            c->tail = std::max(c->tail, kReverbTail);
-        } else if (create) {
+        if (create) {
             MakeEffect(ctx, *c, e, create, init);
         } else {
             static std::atomic<bool> logged = false;
@@ -419,38 +420,14 @@ void ReadBuffer(uint32_t buffer, std::vector<float>& samples) {
             samples[s * channels + c] = ::GF(buffer + kBufferHeader + (c * kFrame + s) * 4);
 }
 
-// samples come back holding the reverb's output
-void RunReverb(Reverb& r, std::vector<float>& samples) {
-    uint32_t channels = uint32_t(samples.size() / kFrame);
-    uint32_t in = r.host->InChannels();
-    for (uint32_t s = 0; s < kFrame; s++) {
-        for (uint32_t c = 0; c < in; c++) {
-            float sum = 0;
-            for (uint32_t k = c; k < channels; k += in) sum += samples[s * channels + k];
-            r.in[s * in + c] = sum;
-        }
-    }
-    r.host->Process(r.in.data(), r.out.data(), kFrame);
-    samples = r.out;
-}
-
-// a frame through a voice's effects, which may change its channels; false when none is on. With g_effect_lock held
-bool RunChain(PPCContext& ctx, Chain& chain, std::vector<float>& samples) {
+// a frame through a voice's effects, which may change its channels; with g_effect_lock held
+void RunChain(PPCContext& ctx, Chain& chain, std::vector<float>& samples) {
     // two buffers of the engine's own, for effects that do not work in place
     static const uint32_t spare[2] = {NewEffectBuffer(kMasterChannels), NewEffectBuffer(kMasterChannels)};
     uint32_t current = chain.buffer;
-    bool ran = false;
     WriteBuffer(current, samples);
     for (Effect& e : chain.effects) {
-        if (!e.enabled || (!e.object && !e.reverb)) continue;
-        ran = true;
-        if (e.reverb) {
-            ReadBuffer(current, samples);
-            RunReverb(*e.reverb, samples);
-            current = spare[current == spare[0]];
-            WriteBuffer(current, samples);
-            continue;
-        }
+        if (!e.enabled || !e.object) continue;
         bool reads = (e.flags & (kWorksInPlace | kTakesInput)) != 0;
         bool gives = (e.flags & kGivesOutput) != 0;
         bool moves = gives && (e.flags & kTakesInput);
@@ -460,21 +437,13 @@ bool RunChain(PPCContext& ctx, Chain& chain, std::vector<float>& samples) {
         CallEffect(ctx, e.object, kEffectProcess,
                    {reads ? from + kBufferContext : 0, moves || !reads ? current + kBufferContext : 0});
     }
-    if (ran) ReadBuffer(current, samples);
-    return ran;
+    ReadBuffer(current, samples);
 }
 
 void ReleaseChain(PPCContext& ctx, Chain& chain) {
     std::lock_guard lock(g_effect_lock);
     for (Effect& e : chain.effects)
         if (uint32_t object = std::exchange(e.object, 0)) CallEffect(ctx, object, kEffectRelease, {});
-}
-
-// the library's reverb parameters: I3DL2, 12 words
-void SetReverb(Reverb& r, uint32_t p) {
-    auto i32 = [](uint32_t va) { return int32_t(R32(va)); };
-    r.host->Set({i32(p), i32(p + 4), GF(p + 8), GF(p + 12), GF(p + 16), i32(p + 20), GF(p + 24), i32(p + 28),
-                 GF(p + 32), GF(p + 36), GF(p + 40), GF(p + 44)});
 }
 
 // Sources
@@ -638,13 +607,11 @@ void Halt(Voice& v) {
     v.stopping = 0;
 }
 
-// a source's state moves on by a frame; false when it plays nothing in it
-bool NextFrame(Voice& v) {
-    if (!v.started) return false;
+// a source's state moves on by a frame
+void NextFrame(Voice& v) {
     v.starting = false;
-    if (v.stopping > kStopFrames) Halt(v);
+    if (v.stopping > std::max(kStopFrames, v.chain ? v.chain->tail : 0)) Halt(v);
     else if (v.stopping) v.level.to = v.stopping++ < kStopFrames ? v.level.to / 2 : 0;
-    return v.started && !v.drained && !v.packets.empty();
 }
 
 // a voice without packets waits for more, or stops when none follow
@@ -660,21 +627,25 @@ std::vector<Rendered> RenderSources() {
     sound::BeginFrame();
     for (Voice* v : g_order) {
         if (!v->source) continue;
-        if (NextFrame(*v)) {
+        if (v->started) NextFrame(*v);
+        bool plays = v->started && !v->drained && !v->packets.empty();
+        // effects run on without packets
+        if (plays || (v->started && v->chain) || sound::HasEffects(v->handle))
             list.push_back({v->handle, v->chain, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)});
-            RenderSource(*v, list.back().samples.data());
-            v->level.now = v->level.to;
-        }
-        if (v->started && v->packets.empty() && !v->drained) RunDry(*v);
+        if (plays) RenderSource(*v, list.back().samples.data());
+        if (!v->started) continue;
+        v->level.now = v->level.to;
+        if (v->packets.empty() && !v->drained) RunDry(*v);
     }
     return list;
 }
 
 void RunEffects(PPCContext& ctx, Rendered& r) {
-    if (sound::g_remixing) sound::LoadEffects(r.handle, r.samples);
+    sound::LoadEffects(r.handle, r.samples);
     if (!r.chain) return;
     std::lock_guard lock(g_effect_lock);
-    if (RunChain(ctx, *r.chain, r.samples)) sound::SaveEffects(r.handle, r.samples);
+    RunChain(ctx, *r.chain, r.samples);
+    sound::SaveEffects(r.handle, r.samples);
 }
 
 // the submixes by stage, the ones of a stage together
@@ -692,7 +663,7 @@ std::vector<Rendered> TakeStage(const std::vector<uint32_t>& submixes) {
     std::vector<Rendered> list;
     for (uint32_t handle : submixes) {
         Voice* v = Find(handle);
-        if (!v || (!v->left && !sound::g_remixing)) continue;
+        if (!v || (!v->left && !sound::HasEffects(handle))) continue;
         if (v->left) v->left--;
         list.push_back({handle, v->chain, v->mix});
         for (float& x : list.back().samples) x *= v->volume;
@@ -1047,13 +1018,7 @@ uint64_t EffectParam(PPCContext& ctx, const Args& a, uint32_t slot) {
     if (!chain) return kInvalidArg;
     std::lock_guard lock(g_effect_lock);
     Effect& e = chain->effects[index];
-    if (e.object) return CallEffect(ctx, e.object, slot, {a[2], a[3], a[4]});
-    // the reverb's take type 3, {data, bytes}
-    constexpr uint32_t kTypeData = 3;
-    constexpr uint32_t kReverbBytes = 0x30;
-    if (e.reverb && slot == kEffectSetParam && a[3] == kTypeData && a[4] && R32(a[4] + 4) == kReverbBytes)
-        SetReverb(*e.reverb, R32(a[4]));
-    return kOk;
+    return e.object ? CallEffect(ctx, e.object, slot, {a[2], a[3], a[4]}) : kOk;
 }
 
 uint64_t GetEffectParam(PPCContext& ctx, const Args& a) { return EffectParam(ctx, a, kEffectGetParam); }
@@ -1376,6 +1341,7 @@ uint32_t MakeVtable(std::initializer_list<Slot> slots) {
 
 // the same in every build seen
 constexpr uint32_t kGetEffectStateSlot = 0x14;
+constexpr uint32_t kSetEffectStateSlot = 0x18;
 constexpr uint32_t kGetEffectParamSlot = 0x1C;
 
 uint32_t VoiceVtable() {
@@ -1383,7 +1349,7 @@ uint32_t VoiceVtable() {
         {XDK_XAudioVoiceSlot_AddRef, Method<AddRef>()},
         {XDK_XAudioVoiceSlot_Release, Method<Release>()},
         {kGetEffectStateSlot, Method<GetEffectState>()},
-        {XDK_XAudioVoiceSlot_SetEffectState, Method<SetEffectState>()},
+        {kSetEffectStateSlot, Method<SetEffectState>()},
         {kGetEffectParamSlot, Method<GetEffectParam>()},
         {XDK_XAudioVoiceSlot_SetEffectParam, Method<SetEffectParam>()},
         {XDK_XAudioVoiceSlot_SetVoiceOutput, Method<SetVoiceOutput>()},

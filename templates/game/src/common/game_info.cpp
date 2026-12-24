@@ -1,16 +1,18 @@
 #include "app/app.h"
 #include "app/panel.h"
+#include "game_names.h"
 
 // what the runtime asks of the game; strings must be set, hooks may stay null
+// GAME_TITLE, GAME_EXE and GAME_XEX come from config/game.toml, L"" makes them wide
 const app::GameInfo app::kGame = {
-    .title = L"Game Title",               // window and splash
-    .short_title = L"Game",               // message boxes
-    .name = L"Game",                      // window classes, crash dumps, handover event
-    .log = "game",                        // log file prefix
+    .title = L"" GAME_TITLE " - XEX Recomp",        // window and splash
+    .short_title = L"" GAME_TITLE " - XEX Recomp",  // message boxes
+    .name = L"" GAME_EXE,                 // window classes, crash dumps, handover event
+    .log = GAME_EXE,                      // log file prefix
     .settings = "settings.toml",          // settings file beside the exe
     .splash = L"splash",                  // optional splash.png or splash.bmp beside the exe
-    .missing = L"Put the game in the assets folder: its disc image (.iso), or default.xex with its folders beside it.",
-    .images = {{"default.xex", "Game"}},  // each recompiled xex and its exe, for title launches
+    .missing = L"Put the game in the assets folder: its disc image (.iso), or " GAME_XEX " with its folders beside it.",
+    .images = {{GAME_XEX, GAME_EXE}},     // each recompiled xex and its exe, for title launches
     .options = {},                        // game settings kept in the settings file
     .load = nullptr,                      // reads more from the settings file's toml::table
     .save = nullptr,                      // writes more into it

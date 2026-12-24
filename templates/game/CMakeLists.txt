@@ -1,4 +1,4 @@
-# Game Title (Xbox 360), statically recompiled
+# One Xbox 360 game, statically recompiled
 
 cmake_minimum_required(VERSION 3.25)
 project(game LANGUAGES C CXX)
@@ -26,16 +26,31 @@ include(${SDK}/cmake/XexRecomp.cmake)
 file(GLOB XEX_HOST_SOURCES CONFIGURE_DEPENDS src/*/*.cpp)
 list(FILTER XEX_HOST_SOURCES EXCLUDE REGEX "/src/game/")
 
-# partitions as xex_symbols wrote them into config/game.toml
+# no config yet: build.bat writes it with xex_symbols, the change reconfigures
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS config/game.toml)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/game.toml)
-    file(STRINGS config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
-    string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
+    file(STRINGS config/game.toml GAME_SYMBOLS REGEX "^\\[symbols\\]")
 endif()
-# no config yet: build.bat writes it with xex_symbols, the change reconfigures
-if(NOT GAME_PARTITIONS)
-    set(GAME_PARTITIONS 8)
+if(NOT GAME_SYMBOLS)
+    message(STATUS "config/game.toml is not written yet, run build.bat")
+    return()
 endif()
 
-# target name = GAME_EXE in build.bat, xex = GAME_XEX
-add_xex_image(Game default.xex game.toml ${GAME_PARTITIONS} game)
+# the game's names and partitions, as config/game.toml has them
+xex_config_value(GAME_PATH game.toml path)
+xex_config_value(GAME_LIBRARY game.toml library)
+xex_config_value(GAME_TITLE game.toml title_name)
+xex_config_value(GAME_PARTITIONS game.toml partitions)
+get_filename_component(GAME_XEX "${GAME_PATH}" NAME)
+get_filename_component(GAME_EXE "${GAME_LIBRARY}" NAME_WLE)
+
+# for build.bat and release.bat, and for src/common/game_info.cpp
+file(WRITE ${CMAKE_BINARY_DIR}/game_exe.txt "${GAME_EXE}\n")
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/names/game_names.h @ONLY CONTENT
+"#define GAME_TITLE \"${GAME_TITLE}\"
+#define GAME_EXE \"${GAME_EXE}\"
+#define GAME_XEX \"${GAME_XEX}\"
+")
+
+add_xex_image(${GAME_EXE} ${GAME_XEX} game.toml ${GAME_PARTITIONS} game)
+target_include_directories(${GAME_EXE} PRIVATE ${CMAKE_BINARY_DIR}/names)

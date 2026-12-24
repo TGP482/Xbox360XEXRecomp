@@ -146,6 +146,21 @@ function(xex_gen_sources out gen partitions)
     set(${out} ${sources} PARENT_SCOPE)
 endfunction()
 
+# A quoted or whole number value of a config's [xex] table, empty when it has none.
+function(xex_config_value out config key)
+    set(value)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
+        file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} line REGEX "^${key} *=" LIMIT_COUNT 1 ENCODING UTF-8)
+        string(REPLACE "\\;" ";" line "${line}")  # file(STRINGS) escapes semicolons
+        if(line MATCHES "= *\"([^\"]*)\"")
+            set(value "${CMAKE_MATCH_1}")
+        elseif(line MATCHES "= *([0-9]+)")
+            set(value "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    set(${out} "${value}" PARENT_SCOPE)
+endfunction()
+
 # The folder a config's [xex] path keeps the game in: assets, or another when one repository holds two games.
 function(xex_assets_dir out config)
     set(dir assets)

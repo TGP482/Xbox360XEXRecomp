@@ -773,12 +773,91 @@ void PrintScan(const std::map<std::string, uint32_t>& symbols, const std::map<st
     if (!miss.empty()) std::fprintf(stderr, "  missing (0, the host traps if the game calls one):%s\n", miss.c_str());
 }
 
+// The game's name, from the XDBF resource the console lists it by
+
+constexpr uint32_t kXdbfMagic = 0x58444246;  // "XDBF"
+constexpr uint32_t kXdbfHeader = 24;
+constexpr uint32_t kXdbfEntry = 18;
+constexpr uint32_t kXdbfFreeEntry = 8;
+constexpr uint32_t kStringTables = 3;  // the namespace whose entries are string tables, one per language
+constexpr uint32_t kEnglish = 1;
+constexpr uint32_t kStringMagic = 0x58535452;  // "XSTR"
+constexpr uint32_t kStringHeader = 14;
+constexpr uint32_t kTitleString = 0x8000;
+
+uint32_t U16(const xex::Image& x, uint32_t va) {
+    const uint8_t* p = x.Ptr(va);
+    return uint32_t(p[0]) << 8 | p[1];
+}
+
+// the title in one language's string table, empty without one
+std::string TitleString(const xex::Image& x, uint32_t table) {
+    if (!x.Contains(table, kStringHeader) || x.U32(table) != kStringMagic) return {};
+    uint32_t count = U16(x, table + 12);
+    uint32_t p = table + kStringHeader;
+    for (uint32_t i = 0; i < count && x.Contains(p, 4); i++) {
+        uint32_t id = U16(x, p);
+        uint32_t length = U16(x, p + 2);
+        p += 4;
+        if (id == kTitleString && x.Contains(p, length))
+            return std::string(reinterpret_cast<const char*>(x.Ptr(p)), length);
+        p += length;
+    }
+    return {};
+}
+
+// the English title, else the first language's
+std::string ResourceTitle(const xex::Image& x) {
+    std::string first;
+    for (auto& r : x.resources) {
+        if (!x.Contains(r.va, kXdbfHeader) || x.U32(r.va) != kXdbfMagic) continue;
+        uint32_t entries = r.va + kXdbfHeader;
+        uint32_t count = x.U32(r.va + 12);
+        uint32_t data = entries + x.U32(r.va + 8) * kXdbfEntry + x.U32(r.va + 16) * kXdbfFreeEntry;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t entry = entries + i * kXdbfEntry;
+            if (!x.Contains(entry, kXdbfEntry)) break;
+            if (U16(x, entry) != kStringTables) continue;
+            std::string title = TitleString(x, data + x.U32(entry + 10));
+            if (x.U32(entry + 6) == kEnglish && !title.empty()) return title;
+            if (first.empty()) first = title;
+        }
+    }
+    return first;
+}
+
+// the title as the window shows it: no trademark signs, single spaces, nothing a quoted string has to escape
+std::string CleanTitle(std::string s) {
+    for (std::string mark : {"\u2122", "\u00AE", "\u00A9", "(TM)", "(R)", "(C)"})
+        for (size_t p = s.find(mark); p != std::string::npos; p = s.find(mark)) s.erase(p, mark.size());
+    std::string title;
+    for (char c : s) {
+        if (uint8_t(c) < ' ') c = ' ';
+        if (c == '"') c = '\'';
+        bool extra_space = c == ' ' && (title.empty() || title.back() == ' ');
+        if (c != '\\' && !extra_space) title += c;
+    }
+    if (title.ends_with(' ')) title.pop_back();
+    return title.empty() ? "Game" : title;
+}
+
+// letters and digits alone, as the exe, its DLL and the CMake target are named by it
+std::string ExeName(const std::string& title) {
+    std::string exe;
+    for (char c : title)
+        if (std::isalnum(uint8_t(c))) exe += c;
+    return exe.empty() ? "Game" : exe;
+}
+
+// Scan output
+
 struct ScanArgs {
     fs::path xex;
     fs::path xdk;
     fs::path out;
     std::string name;
     std::string library;
+    std::string title;
 };
 
 std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build) {
@@ -790,14 +869,18 @@ std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build) {
     if (build) s += "xdk = " + std::to_string(build) + "\n";
     s += "out = \"generated/" + args.name + "\"\n";
     s += "partitions = " + std::to_string(Partitions(img)) + "\n";
+    s += "title_name = \"" + args.title + "\"  # shown in the window and message boxes\n";
     s += "library = \"" + args.library + "\"  # <exe>.dll, which the executable delay loads\n";
     return s;
 }
 
-int Scan(const ScanArgs& args) {
+int Scan(ScanArgs args) {
     Image img;
     if (!img.Load(args.xex)) return 1;
     PrintLibraries(args.xex, img.x);
+    args.title = CleanTitle(ResourceTitle(img.x));
+    if (args.library.empty()) args.library = ExeName(args.title) + ".dll";
+    std::fprintf(stderr, "  named %s, %s\n", args.title.c_str(), args.library.c_str());
     uint16_t build = 0;
     fs::path dir = SignatureDir(img.x, args.xdk, build);
     SigFile sf;
@@ -854,9 +937,9 @@ int main(int argc, char** argv) {
     if (!a.empty() && a[0] == "--sign" && a.size() >= 2 && !out.empty())
         return Sign(out, std::vector<fs::path>(a.begin() + 1, a.end()), add);
     if (a.size() == 2 && a[0] == "--image" && !out.empty()) return WriteImage(a[1], update, out);
-    if (a.size() != 2 || library.empty()) {
+    if (a.size() != 2) {
         std::fprintf(stderr,
-                     "usage: xex_symbols <game.xex> <sdk>/xdk --library <exe>.dll [--out config/game.toml] [--name game]\n"
+                     "usage: xex_symbols <game.xex> <sdk>/xdk [--library <exe>.dll] [--out config/game.toml] [--name game]\n"
                      "       xex_symbols --sign <config.toml>... --out signatures.toml [--add]\n"
                      "       xex_symbols --image <game.xex> [--update <title update package>] --out image.bin\n");
         return 1;

@@ -18,9 +18,11 @@ This tool is for making your own port. If you just want to play one, use the lin
 
 ## Game Setup
 ### 1. Name Your Port
-- Set `GAME_TITLE`, `GAME_XEX` and `GAME_EXE` at the top of `build.bat`, and `GAME_EXE` in `release.bat`.
-- Use the same exe and xex names in the `add_xex_image` line of `CMakeLists.txt`.
-- Fill in `src/common/game_info.cpp`, which holds the window title, file names, the languages the game ships with and the game's own settings.
+The first build reads the game's name from its `.xex` and uses it for the exe, the window title and the release zip.
+
+- If the game's main `.xex` isn't `default.xex`, set `GAME_XEX` at the top of `build.bat`.
+- To change the names after the first build, edit `title_name` (window title) and `library` (exe name, written as `<exe>.dll`) in `config\game.toml` and build again.
+- Fill in `src/common/game_info.cpp`, which holds the languages the game ships with and the game's own settings.
 
 ### 2. Add the Required Game Files
 Place your extracted game data files in the `assets` folder, with the game's `.xex` and its folders beside it. Never upload game files, keys or generated code to your repository.
@@ -54,7 +56,7 @@ python sdk/tools/symbols/xex2pe.py config/game.toml image.bin game.exe
 ```
 
 ### Games With More Than One XEX
-Give each `.xex` its own config and `add_xex_image` line. Run `xex_symbols` with `--name` to set the folder its generated code goes in, which is also the last value in `add_xex_image`. If the game loads its own DLLs while it runs, list them under `modules` in the config's `[xex]` section.
+Give each `.xex` its own config and `add_xex_image` line. Run `xex_symbols` with `--name` to set the folder its generated code goes in, which is also the last value in `add_xex_image`, and with `--library` to give its exe a name of its own. If the game loads its own DLLs while it runs, list them under `modules` in the config's `[xex]` section.
 
 ### Title Updates and DLC
 Both go in the `assets` folder as the packages the console downloads. DLC is installed when the game starts, but a Title Update has to be added to the config first:

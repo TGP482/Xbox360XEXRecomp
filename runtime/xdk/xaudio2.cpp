@@ -247,6 +247,7 @@ struct FilterState {
 // a voice's output to another; voice 0 is its engine's mastering voice
 struct Send {
     uint32_t voice = 0;
+    uint64_t id = 0;  // changes wait for this one, not for another to the same voice
     bool use_filter = false;
     Filter filter;
     Filter filter_now;  // the one in force
@@ -361,6 +362,7 @@ struct Engine {
 std::mutex g_lock;
 std::unordered_map<uint32_t, std::unique_ptr<Engine>> g_engines;  // by the guest object
 std::unordered_map<uint32_t, std::shared_ptr<Voice>> g_voices;
+uint64_t g_sends = 0;
 // as in the library, a title may free its effects and callbacks once the call that drops them returns: the mixer holds
 // the first around effects and voice callbacks, the second around engine callbacks, both taken before g_lock
 std::recursive_mutex g_pass_lock;
@@ -734,7 +736,7 @@ uint32_t OutputRate(const Voice& v) {
 bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
     out.clear();
     if (!sends) {
-        out.emplace_back();
+        out.emplace_back().id = ++g_sends;
         return true;
     }
     uint32_t n = R32(sends + kSendsCount);
@@ -744,6 +746,7 @@ bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
         Voice* to = FindVoice(R32(d + kSendVoice));
         if (!to || to == &v || to->kind == Kind::Source || to->engine != v.engine) return false;
         Send s;
+        s.id = ++g_sends;
         s.voice = to == v.engine->master ? 0 : to->object;
         s.use_filter = (R32(d + kSendFlags) & kSendUseFilter) != 0;
         out.push_back(std::move(s));
@@ -858,8 +861,8 @@ const std::vector<float>& Levels(const Voice& v, Send& s, const Voice& to) {
 void SetMixed(Voice& v, Send& s, uint32_t opset, bool in_pass) {
     Voice* to = Destination(v, s);
     if (!to) return;
-    auto apply = [dest = s.voice, m = MixedLevels(v, s, *to), f = s.filter](Voice& w) {
-        auto t = std::find_if(w.sends.begin(), w.sends.end(), [&](const Send& k) { return k.voice == dest; });
+    auto apply = [id = s.id, m = MixedLevels(v, s, *to), f = s.filter](Voice& w) {
+        auto t = std::find_if(w.sends.begin(), w.sends.end(), [&](const Send& k) { return k.id == id; });
         if (t == w.sends.end()) return;
         t->mixed = m;
         t->filter_now = f;
@@ -892,7 +895,18 @@ uint64_t SetOutputVoices(PPCContext&, const Args& a) {
     return WithVoice(a[0], [&](Voice& v) {
         std::vector<Send> list;
         if (v.kind == Kind::Master || !ReadSends(v, sends, list)) return kInvalidCall;
-        v.sends = std::move(list);
+        uint32_t rate = OutputRate(v);
+        v.sends.swap(list);
+        if (OutputRate(v) != rate) {
+            // the effects of a source are made for its rate
+            if (v.kind == Kind::Source && v.chain) {
+                v.sends.swap(list);
+                return kInvalidCall;
+            }
+            v.line = {};
+            v.filter = {};  // the library loses it
+            v.filter_state = {};
+        }
         MixSends(v);
         if (v.kind == Kind::Submix) {
             std::erase(v.engine->order, &v);
@@ -2423,7 +2437,7 @@ void Fields(sound::State& s, FilterState& f) { s(f.low, f.band); }
 void Fields(sound::State& s, Line& l) { s(l.from, l.to, l.at, l.primed); }
 void Fields(sound::State& s, Unit& u) { s(u.ring, u.blocks, u.at, u.loops, u.looped, u.tail); }
 void Fields(sound::State& s, Send& o) {
-    s(o.voice, o.use_filter, o.filter, o.filter_now, o.state, o.matrix, o.mixed, o.levels);
+    s(o.voice, o.id, o.use_filter, o.filter, o.filter_now, o.state, o.matrix, o.mixed, o.levels);
     if (s.Reading() && o.voice) PlaceVoice(o.voice);
 }
 void Fields(sound::State& s, Voice& v) {

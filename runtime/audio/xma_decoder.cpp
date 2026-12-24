@@ -3,6 +3,7 @@
 #include "audio/xma_decoder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -13,7 +14,6 @@ namespace audio {
 
 namespace {
 
-constexpr uint32_t kFrameSamples = 512;
 constexpr uint32_t kPacketBits = XmaDecoder::kPacketBytes * 8;
 // XMA packet header: frames 6 bits, bits of the open frame continued here 15, 3 unused, packets to skip 8
 constexpr uint32_t kHeaderBits = 32;
@@ -209,7 +209,7 @@ void XmaDecoder::Impl::Append(Stream& s) const {
     for (int i = 0; i < frame->nb_samples; i++) {
         for (uint32_t c = 0; c < s.channels; c++) {
             const float* plane = reinterpret_cast<const float*>(frame->extended_data[std::min(int(c), planes - 1)]);
-            s.pcm[at++] = int16_t(std::clamp(plane[i], -1.0f, 1.0f) * 32767.0f);
+            s.pcm[at++] = int16_t(std::clamp(std::round(plane[i] * 32768.0f), -32768.0f, 32767.0f));
         }
     }
 }
@@ -238,6 +238,23 @@ void XmaDecoder::Packet(const uint8_t* data, std::vector<int16_t>& pcm) {
 
 void XmaDecoder::Jump() {
     for (Stream& s : impl_->streams) s.open_bits = 0;
+}
+
+uint32_t XmaDecoder::FrameAt(const uint8_t* buffer, uint32_t bytes, uint32_t bit) {
+    uint32_t frames = 0;
+    for (uint32_t p = 0; p < bytes / kPacketBytes; p += 1 + ReadBits(buffer + p * kPacketBytes, kSkipAt, kSkipBits)) {
+        const uint8_t* packet = buffer + p * kPacketBytes;
+        uint32_t at = kHeaderBits + ReadBits(packet, kContinuedAt, kLengthBits);
+        for (bool more = true; more && at < kPacketBits; frames++) {
+            if (p * kPacketBits + at >= bit) return frames;
+            uint32_t left = kPacketBits - at;
+            uint32_t length = left > kLengthBits ? ReadBits(packet, at, kLengthBits) : left;
+            if (length <= kLengthBits || length > left) length = left;  // it runs on into the next packet
+            more = Bit(packet, at + length - 1);
+            at += length;
+        }
+    }
+    return frames;
 }
 
 }  // namespace audio

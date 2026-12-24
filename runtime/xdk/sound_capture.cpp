@@ -27,7 +27,7 @@ struct FileHead {
     char magic[8];
     uint32_t version;
 };
-constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 2};
+constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 3};
 enum class Kind : uint32_t { Memory, Voice, Call, Effects, Frame };
 struct RecordHead {
     Kind kind;

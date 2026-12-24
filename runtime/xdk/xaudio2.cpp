@@ -272,6 +272,7 @@ struct Voice {
     uint32_t packet_bytes = 0;
     std::vector<int16_t> pcm;
     uint32_t packet = 0;         // the next to decode
+    bool xma_ready = false;      // samples wait for the mixer, which finds none in the pass that asks for the first
     std::vector<Event> flushed;  // buffer ends of flushed buffers, run at the next pass
 };
 
@@ -996,6 +997,10 @@ Buffer ReadBuffer(const Voice& v, uint32_t p, uint32_t wma) {
     uint32_t loop_length = v.wma ? 0 : R32(p + kBufferLoopLength);
     b.loop_begin = v.wma ? b.play_begin : R32(p + kBufferLoopBegin);
     b.loop_end = loop_length ? b.loop_begin + loop_length : b.play_end;
+    // the decoder starts and stops at its subframes
+    if (v.xma)
+        for (uint32_t* at : {&b.play_begin, &b.play_end, &b.loop_begin, &b.loop_end})
+            *at -= *at == kToTheEnd ? 0 : *at % audio::XmaDecoder::kSubframeSamples;
     return b;
 }
 
@@ -1570,6 +1575,8 @@ void DecodePacket(Voice& v, const Buffer& b) {
     auto* data = static_cast<const uint8_t*>(HostPtr(packet));
     if (v.xma) {
         v.xma->Packet(data, v.pcm);
+        // room for the whole buffer by its first packet, as growing copies a long sound inside a pass
+        if (i == 0) v.pcm.reserve(v.pcm.size() * b.packets * 2);
         return;
     }
     v.wma->Packet(data, v.pcm);
@@ -1635,6 +1642,7 @@ void RenderSource(Voice& v, std::vector<float>& out, std::vector<Event>& events)
         Buffer& b = v.buffers.front();
         if (!b.started && v.callback) events.push_back({v.callback, kOnBufferStart, b.context});
         b.started = true;
+        if (v.xma && !std::exchange(v.xma_ready, true)) return;
         uint32_t f = uint32_t(v.position);
         if (!FrameReady(v, b, f)) {
             if (++turns > kMaxTurns || !NextBuffer(v, events)) break;
@@ -1651,6 +1659,7 @@ void RenderSource(Voice& v, std::vector<float>& out, std::vector<Event>& events)
         v.played += step;
         s++;
     }
+    if (v.buffers.empty()) v.xma_ready = false;
 }
 
 // the bytes the voice needs queued beyond what it has to play this pass, for OnVoiceProcessingPassStart
@@ -1914,7 +1923,7 @@ void Fields(sound::State& s, Send& o) {
 void Fields(sound::State& s, Voice& v) {
     s(v.kind, v.flags, v.channels, v.rate, v.stage, v.volume, v.channel_volumes, v.out_channels, v.filter,
       v.filter_state, v.sends, v.sample, v.sample_bytes, v.block_align, v.ratio, v.max_ratio, v.started, v.buffers,
-      v.position, v.played, v.wma_format, v.packet_bytes);
+      v.position, v.played, v.wma_format, v.packet_bytes, v.xma_ready);
 }
 
 enum class Coding : uint8_t { None, Xma, Wma };

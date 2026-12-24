@@ -115,6 +115,10 @@ constexpr uint32_t kPacketBytes = 0x04;
 constexpr uint32_t kPacketLoops = 0x08;
 constexpr uint32_t kPacketLoopStart = 0x0C;
 constexpr uint32_t kPacketLoopLength = 0x10;
+// XMA's loop is each stream's own, 12 bytes from kPacketLoopStart {start, end in bits, u8 last subframe, u8 first}
+constexpr uint32_t kPacketXmaLoopEnd = 0x10;
+constexpr uint32_t kPacketXmaLastSubframe = 0x14;
+constexpr uint32_t kPacketXmaFirstSubframe = 0x15;
 XDK_VALUE kPacketContext = XDK_XAudio_PacketContext;
 // the source part's 8 word packet: loop start and end, then where play starts and ends, in frames
 constexpr uint32_t kBufferLoopEnd = 0x10;
@@ -204,6 +208,7 @@ struct Voice {
     std::vector<int16_t> pcm;  // XMA decoded, interleaved
     uint32_t xma_packet = 0;   // next XMA packet in the current buffer
     uint32_t xma_budget = 0;   // XMA packets it may still decode this frame
+    bool xma_ready = false;    // samples wait for the mixer, which finds none in the frame that asks for the first
 };
 
 struct Callback {
@@ -535,6 +540,7 @@ void RenderSource(Voice& v, float* out) {
     uint32_t s = 0;
     uint32_t turns = 0;
     v.xma_budget = kXmaPacketsPerFrame;
+    if (v.type == kTypeXma && !std::exchange(v.xma_ready, true)) return;
     KeepAhead(v, kFrame, step);
     while (s < kFrame && !v.packets.empty()) {
         uint32_t f = uint32_t(v.frame);
@@ -561,6 +567,7 @@ void RenderSource(Voice& v, float* out) {
         v.played += step;
         s++;
     }
+    if (v.packets.empty()) v.xma_ready = false;
 }
 
 // Mixing
@@ -1101,6 +1108,19 @@ uint64_t Discontinuity(PPCContext&, const Args& a) {
     });
 }
 
+// the first stream's, as the others loop with it; without an end the whole buffer
+void ReadXmaLoop(Packet& k, uint32_t p) {
+    uint32_t end = R32(p + kPacketXmaLoopEnd);
+    if (!end || !k.buffer) return;
+    sound::Keep(k.buffer, k.bytes);
+    auto sample = [&](uint32_t bit, uint32_t subframe) {
+        uint32_t frame = audio::XmaDecoder::FrameAt(static_cast<const uint8_t*>(HostPtr(k.buffer)), k.bytes, bit);
+        return frame * audio::XmaDecoder::kFrameSamples + subframe * audio::XmaDecoder::kSubframeSamples;
+    };
+    k.loop_start = sample(R32(p + kPacketLoopStart), R8(p + kPacketXmaFirstSubframe));
+    k.loop_end = sample(end, R8(p + kPacketXmaLastSubframe) + 1);
+}
+
 // (voice, packet, flags)
 uint64_t SubmitPacket(PPCContext&, const Args& a) {
     uint32_t p = a[1];
@@ -1111,8 +1131,9 @@ uint64_t SubmitPacket(PPCContext&, const Args& a) {
         k.bytes = R32(p + kPacketBytes);
         k.loops = R32(p + kPacketLoops);
         if (k.loops > kMaxLoops) k.loops = kLoopForever;
-        // XMA loops its whole buffer here, this call's region units for it untraced
-        if (v.type != kTypeXma) {
+        if (v.type == kTypeXma) {
+            if (k.loops) ReadXmaLoop(k, p);
+        } else {
             k.loop_start = R32(p + kPacketLoopStart) / BlockAlign(v);
             uint32_t length = R32(p + kPacketLoopLength) / BlockAlign(v);
             k.loop_end = length ? k.loop_start + length : 0;
@@ -1158,6 +1179,7 @@ uint64_t SetFormat(PPCContext&, const Args& a) {
         v.frame = 0;
         v.xma_packet = 0;
         v.pcm.clear();
+        v.xma_ready = false;
         v.outputs = output ? ReadOutputs(output) : DefaultOutputs(v.channels);
         return kOk;
     });
@@ -1171,6 +1193,7 @@ uint64_t FlushPackets(PPCContext& ctx, const Args& a) {
         v.frame = 0;
         v.xma_packet = 0;
         v.pcm.clear();
+        v.xma_ready = false;
         return kOk;
     });
     RunDone(ctx, done);
@@ -1194,11 +1217,11 @@ uint64_t SetPacketPosition(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, count): the current packet's
+// (voice, count): the current packet's, but XMA the decoder has begun keeps its own
 uint64_t SetPacketLoopCount(PPCContext&, const Args& a) {
     uint32_t count = a[1];
     return WithVoice(a[0], [&](Voice& v) {
-        if (!v.packets.empty()) v.packets.front().loops = count > kMaxLoops ? kLoopForever : count;
+        if (!v.packets.empty() && !v.xma_ready) v.packets.front().loops = count > kMaxLoops ? kLoopForever : count;
         return kOk;
     });
 }
@@ -1355,7 +1378,7 @@ void Fields(sound::State& s, Output& o) {
 
 void Fields(sound::State& s, Voice& v) {
     s(v.source, v.type, v.channels, v.rate, v.volume, v.pitch, v.outputs, v.packets, v.frame, v.played, v.started,
-      v.pending, v.ending);
+      v.pending, v.ending, v.xma_ready);
 }
 
 // what every voice is set to and plays as a capture starts

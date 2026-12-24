@@ -80,7 +80,9 @@ If more than one release is found, the player picks which one to start.
 ### Supported XDK Versions
 Games built with the following XDK versions are supported: 2417, 2920, 3215, 3424, 3529, 7978, 9328, 20500 and 20764.
 
-Any other version needs its own folder in `xdk`, with a `layout.toml` and a `signatures.toml`. The signatures are made from a game with a finished config:
+With any other version, `xex_symbols` works out where Direct3D keeps its data from the closest version it knows, and writes it to `[layout]` in `config\game.toml`. It lists the values it isn't sure about, which you should check by hand.
+
+To add the version to the SDK, move that `[layout]` to a `layout.toml` in its own folder in `xdk`, and set `xdk` in the config's `[xex]` section to the version. Then make its signatures from the finished config:
 ```
 xex_symbols --sign config/game.toml --out sdk/xdk/<version>/signatures.toml
 ```

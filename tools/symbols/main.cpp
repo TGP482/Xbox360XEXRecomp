@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -273,6 +274,50 @@ struct RunIndex {
     }
 };
 
+// Far fields of Direct3D's device. Their offsets move with each build, the code around their uses hardly does: a mark
+// is the hash of the instructions around a use, and tells the offset in a build whose layout isn't known
+
+constexpr uint32_t kFarField = 0x400;  // the library's other structures are smaller
+constexpr uint32_t kLastField = 0x7FFF;
+
+bool IsFarField(const std::string& name, uint32_t offset) {
+    return name.starts_with("Device_") && offset >= kFarField;
+}
+
+using Marks = std::map<uint32_t, std::set<uint32_t>>;  // the offsets used where each mark is
+
+void AddMarks(const Image& img, const Function& f, Marks& marks) {
+    constexpr size_t kAround = 4;  // instructions on either side
+    constexpr uint32_t kOri = 24;
+    std::vector<uint32_t> words = Masked(img, f);
+    words.insert(words.begin(), kAround, 0);
+    words.insert(words.end(), kAround + 1, 0);
+    for (size_t i = kAround; i + kAround + 1 < words.size(); i++) {
+        uint32_t op = words[i] >> 26;
+        uint32_t offset = words[i] & (IsDsForm(op) ? 0xFFFC : 0xFFFF);
+        if (!IsDForm(op) || op == kOri || !Ra(words[i]) || offset < kFarField || offset > kLastField) continue;
+        std::vector<uint32_t> shapes;
+        for (size_t k = i - kAround; k <= i + kAround; k++) shapes.push_back(Shape(words[k], words[k + 1]));
+        marks[uint32_t(Hash(shapes))].insert(offset);
+    }
+}
+
+// the marks of Direct3D's code, which lies around the functions named here
+Marks DeviceMarks(const Image& img, const std::map<std::string, uint32_t>& symbols) {
+    constexpr uint32_t kMargin = 0x10000;  // about half the library
+    uint32_t first = UINT32_MAX;
+    uint32_t last = 0;
+    for (auto& [name, va] : symbols) {
+        if (!va || !name.starts_with("D3DDevice_")) continue;
+        first = std::min(first, va);
+        last = std::max(last, va);
+    }
+    Marks marks;
+    for (const Function& f : img.functions)
+        if (f.va + kMargin >= first && f.va <= last + kMargin) AddMarks(img, f, marks);
+    return marks;
+}
+
 // Signatures
 
 struct Sig {
@@ -319,6 +364,9 @@ struct DataRef {
 struct SigFile {
     std::map<std::string, std::vector<Sig>> symbols;
     std::map<std::string, DataRef> data;
+    std::map<std::string, std::set<uint32_t>> marks;  // of the device's far fields
+    std::map<std::string, uint32_t> layout;           // the build's layout.toml
+    int build = 0;
 };
 
 void ReadCalls(const toml::array& a, Sig& s) {
@@ -393,6 +441,31 @@ std::optional<toml::table> ParseToml(const fs::path& p) {
     }
 }
 
+// eight hex digits each
+std::string WriteMarks(const std::set<uint32_t>& marks) {
+    std::string r;
+    char b[12];
+    for (uint32_t m : marks) {
+        std::snprintf(b, sizeof b, "%08X", unsigned(m));
+        r += b;
+    }
+    return r;
+}
+
+std::set<uint32_t> ReadMarks(const std::string& text) {
+    std::set<uint32_t> marks;
+    for (size_t i = 0; i + 8 <= text.size(); i += 8) marks.insert(uint32_t(std::stoul(text.substr(i, 8), nullptr, 16)));
+    return marks;
+}
+
+bool LoadLayout(const fs::path& p, std::map<std::string, uint32_t>& layout) {
+    std::optional<toml::table> parsed = ParseToml(p);
+    if (!parsed) return false;
+    if (auto s = (*parsed)["layout"].as_table())
+        for (auto& [k, v] : *s) layout[std::string(k.str())] = uint32_t(v.value_or(int64_t(0)));
+    return true;
+}
+
 bool LoadSigs(const fs::path& p, SigFile& f) {
     std::optional<toml::table> parsed = ParseToml(p);
     if (!parsed) return false;
@@ -413,6 +486,8 @@ bool LoadSigs(const fs::path& p, SigFile& f) {
             }
             f.data[std::string(k.str())] = d;
         }
+    if (auto s = (*parsed)["marks"].as_table())
+        for (auto& [k, v] : *s) f.marks[std::string(k.str())] = ReadMarks(v.value_or(std::string()));
     return true;
 }
 
@@ -438,6 +513,7 @@ struct Config {
     std::string xex;
     std::map<std::string, uint32_t> symbols;
     std::map<std::string, uint32_t> data;
+    std::map<std::string, uint32_t> layout;
 };
 
 bool LoadConfig(const fs::path& p, Config& cfg) {
@@ -448,7 +524,7 @@ bool LoadConfig(const fs::path& p, Config& cfg) {
         for (auto& i : *a)
             if (auto s = i.value<std::string>(); s && !LoadConfig(p.parent_path() / *s, cfg)) return false;
     if (auto v = t["xex"]["path"].value<std::string>()) cfg.xex = *v;
-    for (auto [key, out] : {std::pair{"symbols", &cfg.symbols}, std::pair{"data", &cfg.data}})
+    for (auto [key, out] : {std::pair{"symbols", &cfg.symbols}, {"data", &cfg.data}, {"layout", &cfg.layout}})
         if (auto s = t[key].as_table())
             for (auto& [k, v] : *s) (*out)[std::string(k.str())] = uint32_t(v.value_or(int64_t(0)));
     return true;
@@ -514,8 +590,23 @@ void SignData(const Image& img, const Config& cfg, SigFile& sf, const std::map<s
     }
 }
 
+// a few marks for each far field, only ones no other field shares
+void SignLayout(const Image& img, const Config& cfg, SigFile& sf) {
+    constexpr size_t kEnoughMarks = 12;
+    Marks here = DeviceMarks(img, cfg.symbols);
+    for (auto& [name, offset] : cfg.layout) {
+        if (!IsFarField(name, offset)) continue;
+        std::set<uint32_t> marks = sf.marks[name];
+        for (auto& [mark, offsets] : here)
+            if (marks.size() < kEnoughMarks && offsets == std::set{offset}) marks.insert(mark);
+        if (marks.empty()) sf.marks.erase(name);
+        else sf.marks[name] = marks;
+    }
+}
+
 bool SignTitle(const fs::path& cp, SigFile& sf) {
     Config cfg;
+    cfg.layout = sf.layout;
     if (!LoadConfig(cp, cfg)) return false;
     fs::path root = cp.parent_path().parent_path();  // config/<name>.toml in the game repo
     Image img;
@@ -523,6 +614,7 @@ bool SignTitle(const fs::path& cp, SigFile& sf) {
     std::map<std::string, uint32_t> at;
     SignFunctions(img, cfg, sf, at);
     SignData(img, cfg, sf, at);
+    SignLayout(img, cfg, sf);
     std::fprintf(stderr, "%s: %zu functions, %zu data signed\n", cp.filename().string().c_str(), at.size(),
                  cfg.data.size());
     return true;
@@ -541,13 +633,18 @@ std::string SigFileText(const SigFile& sf) {
     }
     s += "\n[data]\n";
     for (auto& [k, d] : sf.data) s += k + " = {in = \"" + d.in + "\", insn = " + std::to_string(d.insn) + "}\n";
+    s += "\n[marks]\n";
+    for (auto& [k, marks] : sf.marks) s += k + " = \"" + WriteMarks(marks) + "\"\n";
     return s;
 }
 
-// with add, the signatures already in out stay and the configs' differing ones join them
+// with add, the signatures already in out stay and the configs' differing ones join them; the build's layout.toml is
+// beside out
 int Sign(const fs::path& out, const std::vector<fs::path>& configs, bool add) {
     SigFile sf;
     if (add && fs::exists(out) && !LoadSigs(out, sf)) return 1;
+    fs::path layout = out.parent_path() / "layout.toml";
+    if (fs::exists(layout) && !LoadLayout(layout, sf.layout)) return 1;
     for (auto& cp : configs)
         if (!SignTitle(cp, sf)) return 1;
     std::ofstream(out, std::ios::binary) << SigFileText(sf);
@@ -643,8 +740,11 @@ std::vector<SigFile> OtherSets(const fs::path& xdk, const fs::path& own) {
     for (auto& e : fs::directory_iterator(xdk, ec)) {
         fs::path file = e.path() / "signatures.toml";
         SigFile sf;
-        if (e.path() != own && fs::exists(file) && LoadSigs(file, sf)) sets.push_back(sf);
+        sf.build = std::atoi(e.path().filename().string().c_str());
+        if (e.path() == own || !fs::exists(file) || !LoadSigs(file, sf)) continue;
+        if (LoadLayout(e.path() / "layout.toml", sf.layout)) sets.push_back(sf);
     }
+    std::sort(sets.begin(), sets.end(), [](auto& a, auto& b) { return a.build < b.build; });
     return sets;
 }
 
@@ -760,7 +860,137 @@ std::map<std::string, uint32_t> FindData(const Image& img, const SigFile& sf,
     return data;
 }
 
-std::string Table(const std::map<std::string, uint32_t>& m) {
+// Layout of a build the SDK has none for
+
+// the offset most marks agree on, 0 when it is only one or another comes close
+uint32_t Agreed(const std::map<uint32_t, uint32_t>& votes) {
+    uint32_t best = 0;
+    uint32_t most = 0;
+    uint32_t next = 0;
+    for (auto& [offset, count] : votes) {
+        next = std::max(next, std::min(count, most));
+        if (count <= most) continue;
+        most = count;
+        best = offset;
+    }
+    return most >= 2 && most > 2 * next ? best : 0;
+}
+
+std::map<std::string, uint32_t> FarFields(const Marks& here, const std::vector<SigFile>& sets) {
+    std::map<std::string, std::set<uint32_t>> known;
+    for (const SigFile& sf : sets)
+        for (auto& [name, marks] : sf.marks) known[name].insert(marks.begin(), marks.end());
+    std::map<std::string, uint32_t> fields;
+    for (auto& [name, marks] : known) {
+        std::map<uint32_t, uint32_t> votes;
+        for (uint32_t mark : marks) {
+            auto it = here.find(mark);
+            if (it != here.end() && it->second.size() == 1) votes[*it->second.begin()]++;
+        }
+        if (uint32_t offset = Agreed(votes)) fields[name] = offset;
+    }
+    return fields;
+}
+
+// the set with the largest share of its marks here, sets.size() without one
+size_t MostAlike(const Marks& here, const std::vector<SigFile>& sets) {
+    size_t alike = sets.size();
+    double best = 0;
+    for (size_t i = 0; i < sets.size(); i++) {
+        size_t all = 0;
+        size_t both = 0;
+        for (auto& [name, marks] : sets[i].marks) {
+            all += marks.size();
+            for (uint32_t mark : marks) both += here.count(mark);
+        }
+        double share = all ? double(both) / double(all) : 0;
+        if (share <= best) continue;
+        best = share;
+        alike = i;
+    }
+    return alike;
+}
+
+// where a far field without marks here went: as far as the ones before and after it, 0 when those moved apart
+uint32_t Between(uint32_t offset, const std::map<uint32_t, uint32_t>& moved) {
+    auto after = moved.upper_bound(offset);
+    if (after == moved.begin() || after == moved.end()) return 0;
+    auto before = std::prev(after);
+    uint32_t by = after->second - after->first;
+    return before->second - before->first == by ? offset + by : 0;
+}
+
+// a key the build before or after sets[at] has another value for, or none
+bool Varies(const std::vector<SigFile>& sets, size_t at, const std::string& key) {
+    uint32_t value = sets[at].layout.at(key);
+    for (size_t i : {at - 1, at + 1}) {
+        if (i >= sets.size()) continue;
+        auto it = sets[i].layout.find(key);
+        if (it == sets[i].layout.end() || it->second != value) return true;
+    }
+    return false;
+}
+
+// a key of XAudio 1 or XAudio2, when the title links the other one
+bool OtherXAudio(const xex::Image& x, const std::string& key) {
+    auto second = [](auto& l) { return l.name.starts_with("XAUDIO2"); };
+    bool two = std::any_of(x.libraries.begin(), x.libraries.end(), second);
+    return key.starts_with("XAudio") && key.starts_with("XAudio2") != two;
+}
+
+struct NewLayout {
+    int like = 0;  // the build it is made from, 0 when none is alike
+    std::map<std::string, uint32_t> keys;
+    std::set<std::string> check;  // taken over, though the builds don't agree
+    std::string missing;
+    size_t found = 0;   // by their marks
+    size_t placed = 0;  // between those
+};
+
+NewLayout MakeLayout(const Image& img, const std::vector<SigFile>& sets, const std::map<std::string, uint32_t>& named) {
+    NewLayout out;
+    Marks here = DeviceMarks(img, named);
+    size_t at = MostAlike(here, sets);
+    if (at == sets.size()) return out;
+    out.like = sets[at].build;
+    std::map<std::string, uint32_t> far = FarFields(here, sets);
+    std::map<uint32_t, uint32_t> moved;  // offsets in the like build to the ones here
+    for (auto& [name, offset] : sets[at].layout)
+        if (far.count(name)) moved[offset] = far[name];
+    for (auto& [name, offset] : sets[at].layout) {
+        if (OtherXAudio(img.x, name)) continue;
+        if (!IsFarField(name, offset)) {
+            out.keys[name] = offset;
+            if (Varies(sets, at, name)) out.check.insert(name);
+        } else if (far.count(name)) {
+            out.keys[name] = far[name];
+            out.found++;
+        } else if (uint32_t place = Between(offset, moved)) {
+            out.keys[name] = place;
+            out.placed++;
+        } else {
+            out.missing += " " + name;
+        }
+    }
+    return out;
+}
+
+void PrintLayout(const NewLayout& layout) {
+    if (!layout.like) {
+        std::fprintf(stderr, "  no layout for this build, and none of the SDK's is like it\n");
+        return;
+    }
+    size_t same = layout.keys.size() - layout.found - layout.placed;
+    std::fprintf(stderr, "  layout made from %d's: %zu fields found, %zu placed between them, %zu taken over\n",
+                 layout.like, layout.found, layout.placed, same);
+    std::string check;
+    for (auto& name : layout.check) check += " " + name;
+    if (!check.empty()) std::fprintf(stderr, "  check these by hand, builds differ:%s\n", check.c_str());
+    if (layout.missing.empty()) return;
+    std::fprintf(stderr, "  not found, the game stops at the ones it needs:%s\n", layout.missing.c_str());
+}
+
+std::string Table(const std::map<std::string, uint32_t>& m, const std::set<std::string>& check = {}) {
     std::vector<std::string> keys;
     size_t w = 0;
     for (auto& [k, v] : m) {
@@ -769,7 +999,10 @@ std::string Table(const std::map<std::string, uint32_t>& m) {
     }
     std::sort(keys.begin(), keys.end(), [](auto& a, auto& b) { return Lower(a) < Lower(b); });
     std::string s;
-    for (auto& k : keys) s += k + std::string(w - k.size() + 1, ' ') + "= " + (m.at(k) ? Hex(m.at(k)) : "0") + "\n";
+    for (auto& k : keys) {
+        s += k + std::string(w - k.size() + 1, ' ') + "= " + (m.at(k) ? Hex(m.at(k)) : "0");
+        s += check.count(k) ? "  # check, builds differ\n" : "\n";
+    }
     return s;
 }
 
@@ -923,15 +1156,23 @@ int Scan(ScanArgs args) {
     std::vector<SigFile> sets = OtherSets(args.xdk, dir);
     FindByOtherBuilds(img, sets, found, report);
     std::map<std::string, uint32_t> data = FindData(img, sf, found);
-    sets.push_back(sf);
+    if (build) sets.push_back(sf);
     FindByRuns(img, sets, found, report);
     std::map<std::string, uint32_t> symbols = found;
     for (auto& [k, s] : sf.symbols) symbols.try_emplace(k, 0);
     PrintScan(symbols, data, report);
+    NewLayout layout;
+    if (!build) {
+        layout = MakeLayout(img, sets, found);
+        PrintLayout(layout);
+    }
     std::string s = XexTable(args, img, build);
     s += "\n# extra entry points\n[functions]\n";
     s += "\n# functions the host replaces or calls by name, 0 where the image has none\n[symbols]\n" + Table(symbols);
     s += "\n[data]\n" + Table(data);
+    if (layout.like)
+        s += "\n# the SDK has no layout for this XDK build, this one is made from " + std::to_string(layout.like) +
+             "'s\n[layout]\n" + Table(layout.keys, layout.check);
     if (args.out.empty()) std::fwrite(s.data(), 1, s.size(), stdout);
     else std::ofstream(args.out, std::ios::binary) << s;
     return 0;
@@ -972,7 +1213,7 @@ int main(int argc, char** argv) {
     if (a.size() != 2) {
         std::fprintf(stderr,
                      "usage: xex_symbols <game.xex> <sdk>/xdk [--library <exe>.dll] [--out config/game.toml] [--name game]\n"
-                     "       xex_symbols --sign <config.toml>... --out signatures.toml [--add]\n"
+                     "       xex_symbols --sign <config.toml>... --out xdk/<build>/signatures.toml [--add]\n"
                      "       xex_symbols --image <game.xex> [--update <title update package>] --out image.bin\n");
         return 1;
     }

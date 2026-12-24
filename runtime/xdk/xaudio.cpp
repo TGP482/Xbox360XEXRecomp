@@ -719,6 +719,72 @@ std::vector<Rendered> TakeStage(const std::vector<uint32_t>& submixes) {
     return list;
 }
 
+// voices.txt
+
+bool Silent(const Voice& v) {
+    if (v.level.to == 0) return true;
+    for (const Output& o : v.outputs)
+        for (const MapEntry& m : o.map)
+            if (m.level.to != 0) return false;
+    return true;
+}
+
+std::string_view StateOf(const Voice& v) {
+    if (&v == g_master) return "master";
+    if (!v.source) return "submix";
+    if (v.pending) return "waits for XAudioStartDeferredVoices";
+    if (!v.started) return sound::kStopped;
+    if (v.stopping) return "fades out";
+    if (v.packets.empty()) return "out of packets";
+    return Silent(v) ? "plays, silent" : "plays";
+}
+
+const char* TypeName(const Voice& v) {
+    if (v.type == kTypeXma) return "xma";
+    if (v.type == kTypePcm8) return "8 bit";
+    return v.type == kTypeFloat ? "float" : "16 bit";
+}
+
+void ListSource(const Voice& v) {
+    double heard = double(StepOf(v)) * 0x1p-32 * kRate;
+    sound::List(", %s channels %u rate %u pitch %g octaves heard at %.0f Hz", TypeName(v), v.channels, v.rate, v.pitch,
+                heard);
+    if (v.packets.empty()) return;
+    const Packet& p = v.packets.front();
+    sound::List("\n     packet %08X bytes %u, 1 of %u, at sample %u", p.buffer, p.bytes, uint32_t(v.packets.size()),
+                PacketPosition(v));
+    if (p.play_begin || p.play_end) sound::List(" plays %u to %u", p.play_begin, p.play_end);
+    if (p.loops) sound::List(" loops %d from %u to %u", int32_t(p.loops), p.loop_start, p.loop_end);
+}
+
+// where it goes and how loud
+void ListOutputs(const Voice& v) {
+    for (const Output& o : v.outputs) {
+        if (o.dest) sound::List("\n     to %08X", o.dest->handle);
+        else sound::List("\n     to the master");
+        for (const MapEntry& m : o.map) sound::List(" %u>%u %.1f", m.in, m.out, sound::Db(m.level.to));
+    }
+}
+
+void ListVoice(const Voice& v) {
+    if (v.source) ListSource(v);
+    else if (&v != g_master) sound::List(", stage %u channels %u", v.stage, v.channels);
+    sound::List("\n     volume %.1f", sound::Db(v.volume));
+    if (v.chain)
+        for (const Effect& e : v.chain->effects)
+            sound::List(" effect %08X%s", e.object ? kernel::R32(e.object) : 0, e.enabled ? "" : " off");
+    ListOutputs(v);
+}
+
+void ListVoices() {
+    auto list = [](const Voice& v) {
+        uint32_t packet = v.packets.empty() ? 0 : v.packets.front().buffer;
+        if (sound::HasNews(v.handle, StateOf(v), packet)) ListVoice(v);
+    };
+    for (const Voice* v : g_order) list(*v);
+    if (g_master) list(*g_master);
+}
+
 // a frame of the whole graph into the 5.1 master
 void MixFrame(PPCContext& ctx, float* out) {
     std::vector<float> master(size_t(kFrame) * kMasterChannels, 0.0f);
@@ -734,7 +800,7 @@ void MixFrame(PPCContext& ctx, float* out) {
     if (g_master)
         for (float& x : master) x *= g_master->volume;
     std::copy(master.begin(), master.end(), out);
-    sound::AddFrame(out);
+    if (sound::AddFrame(out)) ListVoices();
 }
 
 void RunDone(PPCContext& ctx, const std::vector<Done>& done) {

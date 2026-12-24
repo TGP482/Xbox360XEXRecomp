@@ -13,6 +13,7 @@
 #include <numbers>
 #include <set>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1971,6 +1972,85 @@ void NotifyEngines(PPCContext& ctx, uint32_t slot) {
     Notify(ctx, callbacks, slot);
 }
 
+// voices.txt
+
+std::string_view StateOf(const Voice& v) {
+    if (v.kind == Kind::Master) return "master";
+    if (v.kind == Kind::Submix) return "submix";
+    if (!v.started) return sound::kStopped;
+    if (v.buffers.empty()) return "out of buffers";
+    return v.volume == 0 ? "plays, silent" : "plays";
+}
+
+const char* TypeName(const Voice& v) {
+    if (v.xma) return "xma";
+    if (v.wma) return "wma";
+    switch (v.sample) {
+    case Sample::Unsigned8:
+        return "8 bit";
+    case Sample::Signed16:
+        return "16 bit";
+    case Sample::Signed24:
+        return "24 bit";
+    case Sample::Signed32:
+        return "32 bit";
+    case Sample::Float32:
+        return "float";
+    }
+    return "";
+}
+
+void ListSource(const Voice& v) {
+    sound::List(", %s channels %u rate %u ratio %g", TypeName(v), v.channels, v.rate, v.ratio);
+    if (v.buffers.empty()) return;
+    const Buffer& b = v.buffers.front();
+    sound::List("\n     buffer %08X, 1 of %u, at sample %u, plays %u to %u", b.audio, uint32_t(v.buffers.size()),
+                v.position, b.play_begin, b.play_end);
+    if (Looping(b)) sound::List(" loops %u from %u to %u", b.loops, b.loop_begin, b.loop_end);
+}
+
+// the cutoff its frequency stands for at the rate it runs at
+void ListFilter(const Filter& f, uint32_t rate) {
+    static constexpr const char* kTypes[] = {"low pass", "band pass", "high pass", "notch"};
+    double hz = rate / std::numbers::pi * std::asin(std::min(f.frequency / 2.0, 1.0));
+    sound::List(" %s %.0f Hz q %g", kTypes[std::min(f.type, 3u)], hz, 1 / f.one_over_q);
+}
+
+// where it goes and how loud
+void ListSends(Voice& v) {
+    for (Send& s : v.sends) {
+        const Voice* to = Destination(v, s);
+        if (!to) continue;
+        sound::List("\n     to %08X", to->object);
+        if (s.use_filter) ListFilter(s.filter, to->rate);
+        const std::vector<float>& matrix = MatrixOf(s, v.out_channels, to->channels);
+        for (uint32_t k = 0; k < matrix.size(); k++)
+            if (matrix[k] != 0) sound::List(" %u>%u %.1f", k % v.out_channels, k / v.out_channels, sound::Db(matrix[k]));
+    }
+}
+
+void ListVoice(Voice& v) {
+    if (v.kind == Kind::Source) ListSource(v);
+    else sound::List(", stage %u channels %u rate %u", v.stage, v.channels, v.rate);
+    sound::List("\n     volume %.1f channels", sound::Db(v.volume));
+    for (float volume : v.channel_volumes) sound::List(" %.1f", sound::Db(volume));
+    if (v.kind != Kind::Master && (v.flags & kUseFilter)) ListFilter(v.filter, OutputRate(v));
+    for (size_t i = 0; v.chain && i < v.chain->effects.size(); i++) {
+        bool on = i >= v.effects.size() || v.effects[i];
+        sound::List(" effect %08X%s", kernel::R32(v.chain->effects[i].xapo), on ? "" : " off");
+    }
+    ListSends(v);
+}
+
+void ListVoices() {
+    for (auto& [object, e] : g_engines) {
+        for (Voice* v : e->order) {
+            uint32_t buffer = v->buffers.empty() ? 0 : v->buffers.front().audio;
+            if (sound::HasNews(v->object, StateOf(*v), buffer)) ListVoice(*v);
+        }
+    }
+}
+
 std::string_view NameOf(uint32_t slot) {
     if (slot == kOnStreamEnd) return "OnStreamEnd";
     if (slot == kOnBufferStart) return "OnBufferStart";
@@ -2012,7 +2092,7 @@ void MixVoices(PPCContext& ctx, float* out) {
             ProcessEngine(ctx, lock, engine, events);
             MixMaster(ctx, lock, engine, out);
         }
-        sound::AddFrame(out);
+        if (sound::AddFrame(out)) ListVoices();
     }
     Run(ctx, events);
     Notify(ctx, calls.voice_end, kOnVoicePassEnd);

@@ -7,6 +7,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <ctime>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "audio/xaudio2.h"
 #include "core/log.h"
@@ -63,6 +65,7 @@ struct WavHead {
 };
 static_assert(sizeof(WavHead) == 68);
 
+constexpr size_t kBuffer = 1 << 20;  // the mixer writes too, a large one keeps it off the disk
 struct CloseFile {
     void operator()(std::FILE* f) const { std::fclose(f); }
 };
@@ -124,7 +127,6 @@ std::string Text(uint32_t value) {
 struct Capture {
     File file;
     File calls;
-    WavFile wav;
     std::filesystem::path dir;
     std::chrono::steady_clock::time_point start;
     // guest memory as it was last kept
@@ -141,8 +143,34 @@ struct Capture {
         std::fwrite(more.data(), 1, more.size(), file.get());
     }
 };
+// what a capture and a mix again write as they play
+struct Output {
+    // what voices.txt last said of a voice
+    struct Shown {
+        std::string_view state;
+        uint32_t packet = 0;
+    };
+    WavFile wav;
+    File voices;
+    uint64_t frames = 0;  // of the WAV
+    std::unordered_map<uint32_t, Shown> shown;
+    std::unordered_set<uint32_t> called;  // by the title since their last line
+
+    bool Open(const std::filesystem::path& mix, const std::filesystem::path& list) {
+        voices.reset(_wfopen(list.c_str(), L"w"));
+        if (!voices || !wav.Open(mix)) return false;
+        std::setvbuf(voices.get(), nullptr, _IOFBF, kBuffer);
+        std::fputs("seconds into the WAV, voice, how it plays, again when that changes. Levels are in dB, to a voice "
+                   "as channel>its channel. An effect is named by its vtable",
+                   voices.get());
+        return true;
+    }
+    // of the frame last mixed
+    double Seconds() const { return double(frames - kFrame) / audio::kOutputRate; }
+};
 std::mutex g_lock;
 Capture g_capture;
+std::unique_ptr<Output> g_out;
 bool g_in_frame = false;  // the mixer's frame is the capture's from its start
 
 // a call on its way
@@ -185,7 +213,7 @@ void Stop() {
     g_in_frame = false;
     g_capture.file.reset();
     g_capture.calls.reset();
-    g_capture.wav.Close();
+    g_out.reset();
     g_capture.blocks.clear();
     LOGR("sound capture: saved in %s", g_capture.dir.string().c_str());
 }
@@ -206,6 +234,11 @@ bool Next(std::FILE* in, Record& r) {
 uint32_t g_made = 0;
 std::unordered_map<uint32_t, std::vector<float>> g_effects;
 
+void Called(uint32_t voice) {
+    std::lock_guard lock(g_lock);
+    if (g_out) g_out->called.insert(voice);
+}
+
 void Repeat(PPCContext& ctx, const Record& r) {
     CallRecord c;
     if (r.bytes.size() < sizeof(c)) return;
@@ -222,6 +255,7 @@ void Repeat(PPCContext& ctx, const Record& r) {
     ctx.f[1] = c.real;
     g_made = r.head.at;
     call->run(ctx, kernel::Args{ctx});
+    Called(g_made ? g_made : c.args[0]);
 }
 
 }  // namespace
@@ -241,13 +275,13 @@ bool Start() {
     std::filesystem::create_directories(g_capture.dir, ec);
     g_capture.file.reset(_wfopen((g_capture.dir / L"sound.capture").c_str(), L"wb"));
     g_capture.calls.reset(_wfopen((g_capture.dir / L"calls.txt").c_str(), L"w"));
-    if (!g_capture.file || !g_capture.calls || !g_capture.wav.Open(g_capture.dir / L"mix.wav")) {
+    g_out = std::make_unique<Output>();
+    if (!g_capture.file || !g_capture.calls || !g_out->Open(g_capture.dir / "mix.wav", g_capture.dir / "voices.txt")) {
         LOGE("sound capture: %s cannot be written", g_capture.dir.string().c_str());
         g_capture.file.reset();
+        g_out.reset();
         return false;
     }
-    // the mixer writes too, a large buffer keeps it off the disk
-    constexpr size_t kBuffer = 1 << 20;
     std::setvbuf(g_capture.file.get(), nullptr, _IOFBF, kBuffer);
     std::setvbuf(g_capture.calls.get(), nullptr, _IOFBF, kBuffer);
     std::fwrite(&kHead, sizeof(kHead), 1, g_capture.file.get());
@@ -272,6 +306,7 @@ uint64_t Run(const Call& call, PPCContext& ctx) {
     t_call = outer;
     open.Write();
     open.Print(uint32_t(result));
+    if (!call.query) Called(open.made ? open.made : open.record.args[0]);
     return result;
 }
 
@@ -346,12 +381,36 @@ bool LoadEffects(uint32_t voice, std::vector<float>& samples) {
     return true;
 }
 
-void AddFrame(const float* mix) {
-    if (!g_on.load(std::memory_order_relaxed)) return;
+bool AddFrame(const float* mix) {
+    if (!g_on.load(std::memory_order_relaxed) && !g_remixing) return false;
     std::lock_guard lock(g_lock);
-    if (!g_in_frame) return;
-    g_capture.Write(Kind::Frame, 0, nullptr, 0);
-    g_capture.wav.Add(mix);
+    if (g_in_frame) g_capture.Write(Kind::Frame, 0, nullptr, 0);
+    else if (!g_remixing) return false;
+    g_out->wav.Add(mix);
+    g_out->frames += kFrame;
+    return true;
+}
+
+bool HasNews(uint32_t voice, std::string_view state, uint32_t packet) {
+    std::lock_guard lock(g_lock);
+    if (!g_out) return false;
+    Output::Shown last = std::exchange(g_out->shown[voice], {state, packet});
+    bool news = state != last.state;
+    // what the title sets on a stopped one waits for its start
+    if (state != kStopped) news |= packet != last.packet || g_out->called.contains(voice);
+    if (!news) return false;
+    g_out->called.erase(voice);
+    std::fprintf(g_out->voices.get(), "\n%10.4f %08X %s", g_out->Seconds(), voice, state.data());
+    return true;
+}
+
+void List(const char* fmt, ...) {
+    std::lock_guard lock(g_lock);
+    if (!g_out) return;
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(g_out->voices.get(), fmt, args);
+    va_end(args);
 }
 
 std::filesystem::path Remix(const std::filesystem::path& capture) {
@@ -370,8 +429,8 @@ std::filesystem::path Remix(const std::filesystem::path& capture) {
     std::filesystem::path file;
     for (int n = 2; file.empty() || std::filesystem::exists(file); n++)
         file = capture.parent_path() / ("mix " + std::to_string(n) + ".wav");
-    WavFile wav;
-    if (!wav.Open(file)) return {};
+    g_out = std::make_unique<Output>();
+    if (!g_out->Open(file, std::filesystem::path(file).replace_extension(".txt"))) return {};
     auto ctx = std::make_unique<PPCContext>();
     std::vector<float> mix(size_t(kFrame) * audio::kChannels);
     for (Record r; Next(in.get(), r);) {
@@ -396,11 +455,11 @@ std::filesystem::path Remix(const std::filesystem::path& capture) {
         }
         case Kind::Frame:
             g_engine->mix(*ctx, mix.data());
-            wav.Add(mix.data());
             g_effects.clear();
             break;
         }
     }
+    g_out.reset();
     LOGR("sound capture: mixed again to %s", file.string().c_str());
     return file;
 }

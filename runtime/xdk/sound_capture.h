@@ -1,9 +1,10 @@
 #pragma once
 // F4's sound capture, a folder in captures: calls.txt lists every call the title makes to its audio library with its
-// values, its answer and the guest code that made it, mix.wav is the engine's 5.1 mix, and sound.capture dropped on the
-// executable is mixed again by that build. Effects are guest code and do not run then: a mix again plays what they gave
-// when it was recorded
+// values, its answer and the guest code that made it, voices.txt how each voice played, mix.wav is the engine's 5.1
+// mix, and sound.capture dropped on the executable is mixed again by that build. Effects are guest code and do not run
+// then: a mix again plays what they gave when it was recorded
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -101,7 +102,13 @@ void BeginFrame();                       // under the engine's lock, as a frame 
 void SaveEffects(uint32_t voice, const std::vector<float>& samples);
 bool HasEffects(uint32_t voice);  // a mix again's, this frame
 bool LoadEffects(uint32_t voice, std::vector<float>& samples);
-void AddFrame(const float* mix);
+bool AddFrame(const float* mix);  // true when the engine lists its voices next
+
+// voices.txt: true begins a voice's line, as it plays another way than its last one said. List goes on with it
+constexpr std::string_view kStopped = "stopped";
+bool HasNews(uint32_t voice, std::string_view state, uint32_t packet);
+void List(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+inline float Db(float level) { return 20 * std::log10(std::fabs(level)); }
 
 // guest memory a call reads, kept with it
 void Read(uint32_t va, uint32_t bytes);

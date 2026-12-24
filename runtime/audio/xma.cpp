@@ -75,17 +75,24 @@ struct Context {
     size_t pcm_at = 0;
 };
 
-std::mutex g_lock;
-std::unordered_map<uint32_t, std::unique_ptr<Context>> g_contexts;  // by the handle the title holds
+// the console decodes them side by side: under one lock for all, a slow thread's sound held up the title's mixer
+struct Held {
+    std::mutex lock;
+    Context context;
+};
+
+std::mutex g_lock;  // of the list
+std::unordered_map<uint32_t, std::shared_ptr<Held>> g_contexts;  // by the handle the title holds
 
 // a physical address as the title may pass one, else its own pointer
 uint32_t Virtual(uint32_t address) {
     return address && address < mem::kPhysicalSize ? mem::VirtualFromPhysical(address) : address;
 }
 
-Context* Find(uint32_t handle) {
+std::shared_ptr<Held> Find(uint32_t handle) {
+    std::lock_guard lock(g_lock);
     auto it = g_contexts.find(handle);
-    return it != g_contexts.end() ? it->second.get() : nullptr;
+    return it != g_contexts.end() ? it->second : nullptr;
 }
 
 // the loop's samples in the input buffer being read, once its data is there
@@ -211,11 +218,11 @@ void Run(Context& c) {
 
 template <typename F>
 uint32_t WithContext(uint32_t handle, uint32_t fail, F f) {
-    std::lock_guard lock(g_lock);
-    Context* c = Find(handle);
-    if (!c) return fail;
-    Run(*c);
-    return f(*c);
+    std::shared_ptr<Held> held = Find(handle);
+    if (!held) return fail;
+    std::lock_guard lock(held->lock);
+    Run(held->context);
+    return f(held->context);
 }
 
 }  // namespace
@@ -225,16 +232,17 @@ KERNEL_EXPORT(0x224, XMACreateContext) {
     uint32_t handle = mem::AllocSystem(16);
     if (!handle) return kFail;
     std::lock_guard lock(g_lock);
-    g_contexts[handle] = std::make_unique<Context>();
+    g_contexts[handle] = std::make_shared<Held>();
     W32(a[0], handle);
     return kOk;
 }
 
 // (context, init)
 KERNEL_EXPORT(0x225, XMAInitializeContext) {
-    std::lock_guard lock(g_lock);
-    Context* c = Find(a[0]);
-    if (!c) return kFail;
+    std::shared_ptr<Held> held = Find(a[0]);
+    if (!held) return kFail;
+    std::lock_guard lock(held->lock);
+    Context* c = &held->context;
     uint32_t init = a[1];
     Context before = std::move(*c);
     *c = Context{};
@@ -354,7 +362,8 @@ namespace xma {
 uint32_t Open(const Output& output) {
     uint32_t handle = mem::AllocSystem(16);
     if (!handle) return 0;
-    auto c = std::make_unique<Context>();
+    auto held = std::make_shared<Held>();
+    Context* c = &held->context;
     c->output = output.buffer;
     c->blocks = output.blocks;
     c->channels = output.channels;
@@ -363,7 +372,7 @@ uint32_t Open(const Output& output) {
     c->interleaved = true;
     c->decoder = std::make_unique<Xma>(c->rate, c->channels);
     std::lock_guard lock(g_lock);
-    g_contexts[handle] = std::move(c);
+    g_contexts[handle] = std::move(held);
     return handle;
 }
 
@@ -373,11 +382,11 @@ void Close(uint32_t context) {
 }
 
 void Enable(uint32_t context, bool on) {
-    std::lock_guard lock(g_lock);
-    Context* c = Find(context);
-    if (!c) return;
-    c->enabled = on;
-    Run(*c);
+    std::shared_ptr<Held> held = Find(context);
+    if (!held) return;
+    std::lock_guard lock(held->lock);
+    held->context.enabled = on;
+    Run(held->context);
 }
 
 bool TakesInput(uint32_t context) {

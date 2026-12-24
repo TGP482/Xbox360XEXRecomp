@@ -40,6 +40,7 @@ constexpr uint32_t kMaxFrames = 1024;
 constexpr uint32_t kQueueMin = 3;  // buffers of the mix kept queued, XAudio2 takes two at a time
 constexpr uint32_t kQueueMax = 10;
 constexpr auto kSettle = std::chrono::minutes(2);
+constexpr auto kApart = std::chrono::milliseconds(2);     // least between two frames of the mix
 constexpr auto kRetry = std::chrono::seconds(1);          // between tries to open a device
 constexpr auto kCatchUp = std::chrono::milliseconds(50);  // most an unheard mix makes up after a stall
 
@@ -226,6 +227,9 @@ bool OpenOutput() {
 }
 
 void WaitForRoom() {
+    // the console mixes a frame every 5.3 ms: a burst would run past a buffer the title refills as it plays
+    static Clock::time_point next;
+    std::this_thread::sleep_until(next);
     for (;; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
         std::lock_guard lock(g_lock);
         Reopen();
@@ -233,7 +237,7 @@ void WaitForRoom() {
             // with no device the mix still runs at its rate, so the title's sounds play out and end
             g_due = std::max(g_due, Clock::now() - kCatchUp);
             if (g_paused || Clock::now() < g_due) continue;
-            return;
+            break;
         }
         XAUDIO2_VOICE_STATE st{};
         g_device->voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
@@ -241,8 +245,9 @@ void WaitForRoom() {
         if (st.BuffersQueued >= g_device->target) continue;
         g_queued = st.BuffersQueued;
         if (g_device->fed && !st.BuffersQueued) g_starved++;
-        return;
+        break;
     }
+    next = Clock::now() + kApart;
 }
 
 void Submit(const float* samples, uint32_t frames) {

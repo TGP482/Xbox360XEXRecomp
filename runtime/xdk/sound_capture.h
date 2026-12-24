@@ -1,9 +1,9 @@
 #pragma once
 // F4's sound capture, a folder in captures: calls.txt lists every call the title makes to its audio library with its
 // values, its answer and the guest code that made it, voices.txt how each voice played, sounds holds their samples,
-// submixes what reached each submix before its effects, mix.wav is the engine's 5.1 mix, and sound.capture dropped on
-// the executable is mixed again by that build. Effects are guest code and do not run then: a mix again plays what they
-// gave when it was recorded
+// submixes what reached each submix before its effects and their levels, mix.wav is the engine's 5.1 mix, threads.txt
+// and memory.bin are the guest at the start, and sound.capture dropped on the executable is mixed again by that build.
+// Effects are guest code and do not run then: a mix again plays what they gave when it was recorded
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -89,6 +89,7 @@ inline std::atomic<bool> g_on{false};
 inline bool g_remixing = false;  // a capture plays instead of a title: no guest code, no callbacks
 
 void Toggle();  // any thread
+std::filesystem::path Folder();  // the last capture's
 // the new WAV beside the capture, empty when it cannot be mixed
 std::filesystem::path Remix(const std::filesystem::path& capture);
 

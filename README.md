@@ -122,7 +122,7 @@ Signatures only store the length and hashes of each function, never any library 
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
 - **Crash Dumps** - Writes crash dumps to a `CrashDumps` folder beside the exe.
 - **Frame Capture** - Press F3 to save everything the game drew in a frame, along with its textures, Direct3D calls, threads and memory. Files go in the `captures` folder, or wherever `XEX_CAPTURE_DIR` points.
-- **Sound Capture** - Press F4 to start saving every call the game makes to its audio library and the mix as a `.wav`, and again to stop. Drop the `sound.capture` it saves on the exe to mix it again with a newer build.
+- **Sound Capture** - Press F4 to start saving every call the game makes to its audio library, how each sound was played, its samples, each submix and the mix as `.wav` files, along with levels, threads and memory, and again to stop. Files go in the same folder. Drop the `sound.capture` it makes onto the game's exe to mix the same sound again with a newer build.
 - **Debug Options** - In a debug build, set `XEX_PERF` to log frame timing, `XEX_D3D12_DEBUG` to turn on the Direct3D 12 debug layer, or `XEX_VULKAN_DEBUG` to turn on Vulkan's validation layer.
 - **Headless Harness** - Runs a game on Linux without a window, GPU, audio or controller for testing, with `harness/build.sh`.
 - **SDK Sync** - Compares the `sdk` folders in your game repositories with this one and copies changes either way, with `tools/sdk_sync`.

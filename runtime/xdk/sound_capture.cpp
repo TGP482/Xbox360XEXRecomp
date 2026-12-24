@@ -175,6 +175,35 @@ struct SavedSound {
 };
 using SavedSounds = std::map<std::string, SavedSound>;  // by file
 
+struct Meter {
+    float peak = 0;
+    uint32_t past = 0;  // samples at full scale or over it
+
+    void Add(float x) {
+        peak = std::max(peak, std::fabs(x));
+        past += std::fabs(x) >= 1;
+    }
+};
+// a line of levels.txt
+struct Second {
+    std::map<uint32_t, Meter> submixes;
+    std::map<uint32_t, Meter> speakers;
+    uint32_t frames = 0;
+    uint32_t least_queued = UINT32_MAX;
+    uint32_t starved = audio::g_starved;  // before it
+    double longest_mix = 0;               // ms
+};
+
+void PrintMeters(std::FILE* out, const char* name, const char* format, const std::map<uint32_t, Meter>& meters) {
+    std::fputs(name, out);
+    for (const auto& [at, meter] : meters) {
+        if (meter.peak == 0) continue;
+        std::fprintf(out, format, at);
+        std::fprintf(out, " at %.1f", Db(meter.peak));
+        if (meter.past) std::fprintf(out, " past %u", meter.past);
+    }
+}
+
 // what a capture and a mix again write as they play
 struct Output {
     // what voices.txt last said of a voice
@@ -197,16 +226,39 @@ struct Output {
     std::unordered_map<size_t, std::string> files;  // by the hash of their first packet
     std::filesystem::path folder;
     std::map<uint32_t, WavFile> submixes;  // each once it has sound
+    File levels;
+    Second second;
 
     bool Open(const std::filesystem::path& mix, const std::filesystem::path& list, const std::filesystem::path& subs) {
         folder = subs;
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        levels.reset(_wfopen((folder / "levels.txt").c_str(), L"w"));
         voices.reset(_wfopen(list.c_str(), L"w"));
-        if (!voices || !wav.Open(mix, audio::kChannels, audio::kOutputRate)) return false;
+        if (!voices || !levels || !wav.Open(mix, audio::kChannels, audio::kOutputRate)) return false;
         std::setvbuf(voices.get(), nullptr, _IOFBF, kBuffer);
         std::fputs("seconds into the WAV, voice, how it plays, again when that changes. Levels are in dB, to a voice "
                    "as channel>its channel. An effect is named by its vtable",
                    voices.get());
+        std::fputs("seconds into the WAV, the peak of what reached each submix, then of each speaker, in dB\n"
+                   "past: samples at full scale or over it. queue: the fewest buffers of 5.3 ms the output had left\n",
+                   levels.get());
         return true;
+    }
+    void EndSecond() {
+        std::FILE* out = levels.get();
+        std::fprintf(out, "%8.1f", double(frames - second.frames) / audio::kOutputRate);
+        PrintMeters(out, " submixes", " %08X", second.submixes);
+        PrintMeters(out, " | speakers", " %u", second.speakers);
+        if (!g_remixing) {
+            std::fprintf(out, " | queue %u starved %u longest mix %.2f ms", second.least_queued,
+                         audio::g_starved - second.starved, second.longest_mix);
+        }
+        std::fputc('\n', out);
+        second = {};
+    }
+    ~Output() {
+        if (levels && second.frames) EndSecond();
     }
     // of the frame last mixed
     double Seconds() const { return double(frames - kFrame) / audio::kOutputRate; }
@@ -215,6 +267,7 @@ std::mutex g_lock;
 Capture g_capture;
 std::unique_ptr<Output> g_out;
 bool g_in_frame = false;  // the mixer's frame is the capture's from its start
+std::chrono::steady_clock::time_point g_frame_start;
 
 // a call on its way
 struct OpenCall {
@@ -384,6 +437,11 @@ void Repeat(PPCContext& ctx, const Record& r) {
 
 }  // namespace
 
+std::filesystem::path Folder() {
+    std::lock_guard lock(g_lock);
+    return g_capture.dir;
+}
+
 void Toggle() {
     if (g_on) Stop();
     else if (g_engine) g_engine->start();
@@ -489,6 +547,7 @@ void SaveVoice(uint32_t voice, const State& state) {
 void BeginFrame() {
     std::lock_guard lock(g_lock);
     g_in_frame = g_capture.file != nullptr;
+    g_frame_start = std::chrono::steady_clock::now();
 }
 
 void SaveEffects(uint32_t voice, const std::vector<float>& samples) {
@@ -518,13 +577,12 @@ void SaveSubmix(uint32_t submix, uint32_t channels, uint32_t rate, const std::ve
     if (added) {
         char name[24];
         std::snprintf(name, sizeof(name), "submix_%08X.wav", submix);
-        std::error_code ec;
-        std::filesystem::create_directories(g_out->folder, ec);
         file.Open(g_out->folder / name, channels, rate);
     }
     if (file.Channels() != channels) return;  // another voice at its address
     file.AddSilence(g_out->frames * rate / audio::kOutputRate);
     file.Add(samples.data(), samples.size() / channels);
+    for (float x : samples) g_out->second.submixes[submix].Add(x);
 }
 
 bool AddFrame(const float* mix) {
@@ -534,6 +592,13 @@ bool AddFrame(const float* mix) {
     else if (!g_remixing) return false;
     g_out->wav.Add(mix, kFrame);
     g_out->frames += kFrame;
+    Second& s = g_out->second;
+    for (uint32_t i = 0; i < kFrame * audio::kChannels; i++) s.speakers[i % audio::kChannels].Add(mix[i]);
+    std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - g_frame_start;
+    s.longest_mix = std::max(s.longest_mix, took.count());
+    s.least_queued = std::min<uint32_t>(s.least_queued, audio::g_queued);
+    s.frames += kFrame;
+    if (s.frames >= audio::kOutputRate) g_out->EndSecond();
     return true;
 }
 

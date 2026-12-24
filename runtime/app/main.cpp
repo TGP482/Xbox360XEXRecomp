@@ -168,7 +168,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 DumpThreads();
                 if (diag::kDebug) WriteCrashDump(nullptr);  // host stacks too, for hangs
             }
-            if (wp == VK_F4 && !(HIWORD(lp) & KF_REPEAT)) sound::Toggle();
+            if (wp == VK_F4 && !(HIWORD(lp) & KF_REPEAT)) {
+                sound::Toggle();
+                if (sound::g_on) kernel::WriteState(sound::Folder());
+            }
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {

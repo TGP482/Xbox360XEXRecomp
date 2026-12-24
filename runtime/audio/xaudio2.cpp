@@ -208,7 +208,10 @@ void WaitForRoom() {
         XAUDIO2_VOICE_STATE st{};
         g_device->voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
         SetTarget(*g_device, st.BuffersQueued);
-        if (st.BuffersQueued < g_device->target) return;
+        if (st.BuffersQueued >= g_device->target) continue;
+        g_queued = st.BuffersQueued;
+        if (g_device->fed && !st.BuffersQueued) g_starved++;
+        return;
     }
 }
 

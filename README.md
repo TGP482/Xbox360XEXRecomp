@@ -43,7 +43,7 @@ Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and 
 
 ### 4. Build the Project
 - Run `build.bat`. The first build recompiles the entire game and can take 30 to 90 minutes on weaker systems.
-- The first build also runs `xex_symbols`, which finds the Xbox 360 library functions in your game and writes them to `config\game.toml`. Any it couldn't find are listed and set to 0, and the game stops with an error if it calls one. You can fill these in by hand.
+- The first build also runs `xex_symbols`, which finds the Xbox 360 library functions in your game and writes them to `config\game.toml`. Any it couldn't find are listed and set to 0, and the game stops with an error if it calls one. For one it is unsure about, it prints a `maybe` line with an address to check. You can fill these in by hand.
 - When it finishes, run the exe in `out\build\release`.
 - If the game reaches code the recompiler missed, it closes and leaves the address in `missed.txt` beside the exe. Run `build.bat` again to add it, which happens by itself if you started the game from there. The addresses are kept in `config\missed.txt`, so include it in your repository.
 

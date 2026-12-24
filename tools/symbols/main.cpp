@@ -150,6 +150,7 @@ struct Image {
 // half an address starts with (addis) and the low half that completes it (a D form whose base register still holds
 // that high half)
 
+constexpr uint32_t kAddi = 14;
 constexpr uint32_t kAddis = 15;
 
 bool IsDForm(uint32_t op) { return op == 14 || op == 24 || (op >= 32 && op <= 55) || op == 58 || op == 62; }
@@ -207,52 +208,67 @@ std::vector<uint32_t> Callees(const Image& img, const Function& f) {
     return out;
 }
 
-// Likeness between builds: instructions in a row, two at a time, without what a new compile moves
+// Likeness between builds: runs of instructions, without what a new compile or a changed structure moves
 
-constexpr size_t kMinPairs = 24;  // fewer in common says nothing
-constexpr double kAlike = 0.7;    // share of the pairs in common from which two functions pass for the same
+constexpr size_t kRun = 4;
+constexpr size_t kMinRuns = 24;  // fewer in common says nothing
+constexpr double kAlike = 0.6;   // share of the runs in common from which two functions pass for the same
 
-// a masked instruction without registers, branch targets and stack offsets
-uint32_t Shape(uint32_t w) {
-    constexpr uint32_t kStack = 1;
+// lwz of a vtable slot, the one thing that tells XAudio's wrappers apart
+bool LoadsSlot(uint32_t w, uint32_t next) {
+    constexpr uint32_t kLwz = 32;
+    constexpr uint32_t kMtctr = 0x7C0903A6;
+    return w >> 26 == kLwz && (next & 0xFC1FFFFF) == kMtctr;
+}
+
+// a masked instruction without registers, branch targets and the offsets of loads, stores and sums
+uint32_t Shape(uint32_t w, uint32_t next) {
     uint32_t op = w >> 26;
     bool extended = op == 4 || op == 19 || op == 31 || op == 59 || op == 63;
     if (extended) return w & 0xFC0007FE;
     bool branch = op == kBranch || op == kBranchCond;
-    return w & (branch || Ra(w) == kStack ? 0xFC000000 : 0xFC00FFFF);
+    bool offset = (op == kAddi && Ra(w)) || (op >= 32 && !LoadsSlot(w, next));
+    return w & (branch || offset ? 0xFC000000 : 0xFC00FFFF);
 }
 
-// hashes of f's pairs, sorted, each once
-std::vector<uint16_t> Pairs(const Image& img, const Function& f) {
+// hashes of f's runs, sorted, each once
+std::vector<uint16_t> Runs(const Image& img, const Function& f) {
     constexpr uint32_t kMix = 0x9E3779B1;  // 2^32 by the golden ratio
     std::vector<uint32_t> words = Masked(img, f);
+    words.push_back(0);
     std::vector<uint16_t> out;
-    for (size_t i = 1; i < words.size(); i++)
-        out.push_back(uint16_t((Shape(words[i - 1]) * kMix + Shape(words[i])) * kMix >> 16));
+    for (size_t i = 0; i + kRun < words.size(); i++) {
+        uint32_t hash = 0;
+        for (size_t k = i; k < i + kRun; k++) {
+            hash = (hash + Shape(words[k], words[k + 1])) * kMix;
+            hash ^= hash >> 15;
+        }
+        out.push_back(uint16_t(hash >> 16));
+    }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
-struct PairIndex {
-    std::vector<std::vector<uint32_t>> holders{0x10000};  // functions with each pair
-    std::vector<size_t> sizes;                            // pairs of each function
-    explicit PairIndex(const Image& img) {
+struct RunIndex {
+    std::vector<std::vector<uint32_t>> holders{0x10000};  // functions with each run
+    std::vector<size_t> sizes;                            // runs of each function
+    explicit RunIndex(const Image& img) {
         for (const Function& f : img.functions) {
-            std::vector<uint16_t> pairs = Pairs(img, f);
-            for (uint16_t p : pairs) holders[p].push_back(uint32_t(sizes.size()));
-            sizes.push_back(pairs.size());
+            std::vector<uint16_t> runs = Runs(img, f);
+            for (uint16_t p : runs) holders[p].push_back(uint32_t(sizes.size()));
+            sizes.push_back(runs.size());
         }
     }
 
-    // raises each function's score to the share of pairs it has in common with these
-    void Score(const std::vector<uint16_t>& pairs, std::vector<double>& scores) const {
+    // raises each function's score to the share of runs it has in common with these
+    void Score(const std::vector<uint16_t>& runs, std::vector<double>& scores) const {
         std::vector<uint32_t> both(sizes.size());
-        for (uint16_t p : pairs)
+        for (uint16_t p : runs)
             for (uint32_t i : holders[p]) both[i]++;
         for (size_t i = 0; i < both.size(); i++) {
-            if (both[i] < kMinPairs) continue;
-            scores[i] = std::max(scores[i], double(both[i]) / double(pairs.size() + sizes[i] - both[i]));
+            if (both[i] < kMinRuns) continue;
+            scores[i] = std::max(scores[i], double(both[i]) / double(runs.size() + sizes[i] - both[i]));
         }
     }
 };
@@ -266,7 +282,7 @@ struct Sig {
     bool leaf = true;        // callees not recorded
     uint32_t count = 1;      // identical functions in the signing title, this the nth in address order
     uint32_t nth = 0;
-    std::vector<uint16_t> pairs;  // empty when fewer than kMinPairs
+    std::vector<uint16_t> runs;   // empty when fewer than kMinRuns
     bool twin = false;            // a function without a name in the signing title is as good a match for them
 };
 
@@ -325,9 +341,9 @@ Sig ReadSig(const toml::table& t) {
     s.count = uint32_t(t["count"].value_or(int64_t(1)));
     s.nth = uint32_t(t["nth"].value_or(int64_t(0)));
     if (auto a = t["calls"].as_array()) ReadCalls(*a, s);
-    std::string pairs = t["pairs"].value_or(std::string());
-    for (size_t i = 0; i + 4 <= pairs.size(); i += 4)
-        s.pairs.push_back(uint16_t(std::stoul(pairs.substr(i, 4), nullptr, 16)));
+    std::string runs = t["runs"].value_or(std::string());
+    for (size_t i = 0; i + 4 <= runs.size(); i += 4)
+        s.runs.push_back(uint16_t(std::stoul(runs.substr(i, 4), nullptr, 16)));
     s.twin = t["twin"].value_or(false);
     return s;
 }
@@ -349,10 +365,10 @@ std::string WriteCalls(const Sig& s) {
 }
 
 // four hex digits each
-std::string WritePairs(const std::vector<uint16_t>& pairs) {
+std::string WriteRuns(const std::vector<uint16_t>& runs) {
     std::string r;
     char b[8];
-    for (uint16_t p : pairs) {
+    for (uint16_t p : runs) {
         std::snprintf(b, sizeof b, "%04X", unsigned(p));
         r += b;
     }
@@ -363,7 +379,7 @@ std::string WriteSig(const Sig& s) {
     std::string r = "{len = " + Hex(s.len) + ", hash = \"" + Hex(s.hash) + "\"";
     if (s.count > 1) r += ", count = " + std::to_string(s.count) + ", nth = " + std::to_string(s.nth);
     if (!s.calls.empty()) r += ", calls = " + WriteCalls(s);
-    if (!s.pairs.empty()) r += ", pairs = \"" + WritePairs(s.pairs) + "\"";
+    if (!s.runs.empty()) r += ", runs = \"" + WriteRuns(s.runs) + "\"";
     if (s.twin) r += ", twin = true";
     return r + "}";
 }
@@ -448,9 +464,9 @@ void Rank(const Image& img, Sig& s, uint32_t va) {
     }
 }
 
-bool HasTwin(const Image& img, const PairIndex& index, const Sig& s, const std::set<uint32_t>& named) {
+bool HasTwin(const Image& img, const RunIndex& index, const Sig& s, const std::set<uint32_t>& named) {
     std::vector<double> scores(img.functions.size());
-    index.Score(s.pairs, scores);
+    index.Score(s.runs, scores);
     for (size_t i = 0; i < scores.size(); i++)
         if (scores[i] >= kAlike && !named.count(img.functions[i].va)) return true;
     return false;
@@ -459,7 +475,7 @@ bool HasTwin(const Image& img, const PairIndex& index, const Sig& s, const std::
 constexpr int kCallDepth = 2;
 
 void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<std::string, uint32_t>& at) {
-    PairIndex index(img);
+    RunIndex index(img);
     std::set<uint32_t> named;
     for (auto& [name, va] : cfg.symbols) named.insert(va);
     for (auto& [name, va] : cfg.symbols) {
@@ -472,8 +488,8 @@ void SignFunctions(const Image& img, const Config& cfg, SigFile& sf, std::map<st
         }
         Sig s = MakeSig(img, *f, kCallDepth);
         Rank(img, s, va);
-        s.pairs = Pairs(img, *f);
-        if (s.pairs.size() < kMinPairs) s.pairs.clear();
+        s.runs = Runs(img, *f);
+        if (s.runs.size() < kMinRuns) s.runs.clear();
         s.twin = HasTwin(img, index, s, named);
         at[name] = va;
         std::vector<Sig>& sigs = sf.symbols[name];
@@ -679,41 +695,57 @@ std::map<std::string, std::vector<const Sig*>> SigsByName(const std::vector<SigF
     return known;
 }
 
-// names no signature found: the free function most like the name's in any build, when no other function and no other
-// name comes close
-void FindByPairs(const Image& img, const std::vector<SigFile>& sets, std::map<std::string, uint32_t>& found,
-                 std::vector<std::string>& report) {
-    constexpr double kLead = 0.15;
-    std::set<uint32_t> taken;
-    for (auto& [name, va] : found) taken.insert(va);
+struct Guess {
+    std::string name;
+    Best best;
+    bool sure;
+};
 
-    PairIndex index(img);
-    std::vector<std::pair<std::string, Best>> by_name;
-    std::vector<Best> by_function(img.functions.size());
+// each known name's most alike free function, and in by_function each function's most alike name
+std::vector<Guess> GuessByRuns(const Image& img, const std::vector<SigFile>& sets, const std::set<uint32_t>& taken,
+                               std::vector<Best>& by_function) {
+    RunIndex index(img);
+    std::vector<Guess> guesses;
     for (auto& [name, sigs] : SigsByName(sets)) {
         // a build with the name as a short wrapper: what looks like it here may be only the wrapper's body
-        auto unsure = [](const Sig* s) { return s->pairs.empty() || s->twin; };
-        bool sure = std::none_of(sigs.begin(), sigs.end(), unsure);
+        auto unsure = [](const Sig* s) { return s->runs.empty() || s->twin; };
         std::vector<double> scores(img.functions.size());
-        for (const Sig* s : sigs) index.Score(s->pairs, scores);
+        for (const Sig* s : sigs) index.Score(s->runs, scores);
         Best best;
         for (size_t i = 0; i < scores.size(); i++) {
             if (taken.count(img.functions[i].va)) continue;
             best.Add(scores[i], i);
-            by_function[i].Add(scores[i], by_name.size());
+            by_function[i].Add(scores[i], guesses.size());
         }
-        by_name.push_back({name, sure ? best : Best{}});  // still a rival when not
+        guesses.push_back({name, best, std::none_of(sigs.begin(), sigs.end(), unsure)});
     }
-    for (size_t i = 0; i < by_name.size(); i++) {
-        auto& [name, best] = by_name[i];
-        if (found.count(name) || best.score < kAlike || best.Lead() < kLead) continue;
+    return guesses;
+}
+
+// names no signature found: the free function most like the name's in any build, when no other function and no other
+// name comes close; one that isn't certain is only reported
+void FindByRuns(const Image& img, const std::vector<SigFile>& sets, std::map<std::string, uint32_t>& found,
+                std::vector<std::string>& report) {
+    constexpr double kLead = 0.15;
+    constexpr double kMaybe = 0.4;
+    std::set<uint32_t> taken;
+    for (auto& [name, va] : found) taken.insert(va);
+    std::vector<Best> by_function(img.functions.size());
+    std::vector<Guess> guesses = GuessByRuns(img, sets, taken, by_function);
+    for (size_t i = 0; i < guesses.size(); i++) {
+        auto& [name, best, sure] = guesses[i];
+        if (found.count(name) || best.score < kMaybe || best.Lead() < kLead) continue;
         const Best& rival = by_function[best.who];
         if (rival.who != i || rival.Lead() < kLead) continue;
         uint32_t va = img.functions[best.who].va;
-        found[name] = va;
         char score[16];
         std::snprintf(score, sizeof score, "%.2f", best.score);
-        report.push_back("  " + name + " found by likeness (" + score + ") at " + Hex(va));
+        if (sure && best.score >= kAlike) {
+            found[name] = va;
+            report.push_back("  " + name + " found by likeness (" + score + ") at " + Hex(va));
+        } else {
+            report.push_back("  maybe " + name + " (" + score + ") at " + Hex(va) + ", check it by hand");
+        }
     }
 }
 
@@ -892,7 +924,7 @@ int Scan(ScanArgs args) {
     FindByOtherBuilds(img, sets, found, report);
     std::map<std::string, uint32_t> data = FindData(img, sf, found);
     sets.push_back(sf);
-    FindByPairs(img, sets, found, report);
+    FindByRuns(img, sets, found, report);
     std::map<std::string, uint32_t> symbols = found;
     for (auto& [k, s] : sf.symbols) symbols.try_emplace(k, 0);
     PrintScan(symbols, data, report);

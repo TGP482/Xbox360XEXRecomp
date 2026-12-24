@@ -315,6 +315,7 @@ void XmaDecoder::Restart() {
     for (Stream& s : d.streams) {
         s.next = d.packets + uint32_t(&s - d.streams.data());
         s.open_bits = 0;
+        s.first.clear();
         if (d.av) d.av->avcodec_flush_buffers(s.ctx);
     }
 }

@@ -1,8 +1,8 @@
 #pragma once
 // F4's sound capture, a folder in captures: calls.txt lists every call the title makes to its audio library with its
-// values, its answer and the guest code that made it, voices.txt how each voice played, mix.wav is the engine's 5.1
-// mix, and sound.capture dropped on the executable is mixed again by that build. Effects are guest code and do not run
-// then: a mix again plays what they gave when it was recorded
+// values, its answer and the guest code that made it, voices.txt how each voice played, sounds holds their samples,
+// mix.wav is the engine's 5.1 mix, and sound.capture dropped on the executable is mixed again by that build. Effects
+// are guest code and do not run then: a mix again plays what they gave when it was recorded
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "audio/wma_decoder.h"
 #include "kernel/kernel.h"
 
 namespace sound {
@@ -103,6 +104,17 @@ void SaveEffects(uint32_t voice, const std::vector<float>& samples);
 bool HasEffects(uint32_t voice);  // a mix again's, this frame
 bool LoadEffects(uint32_t voice, std::vector<float>& samples);
 bool AddFrame(const float* mix);  // true when the engine lists its voices next
+
+// a sound's samples as the title has them, PCM big endian
+struct SoundFormat {
+    enum class Kind : uint32_t { Pcm, Float, Xma, Wma } kind;
+    uint32_t channels;
+    uint32_t rate;
+    uint32_t bits;
+    audio::WmaDecoder::Format wma = {};
+};
+// a voice's packet as it begins to play. fresh: it does not follow another
+void SavePacket(uint32_t voice, const SoundFormat& format, uint32_t at, uint32_t bytes, bool fresh);
 
 // voices.txt: true begins a voice's line, as it plays another way than its last one said. List goes on with it
 constexpr std::string_view kStopped = "stopped";

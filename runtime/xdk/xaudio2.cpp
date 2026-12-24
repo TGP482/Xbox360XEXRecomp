@@ -289,6 +289,7 @@ struct Voice {
     float ratio = 1.0f;
     float max_ratio = 1.0f;
     bool started = false;
+    bool fresh = true;  // its next buffer does not follow another
     std::deque<Buffer> buffers;
     uint32_t position = 0;  // in the current buffer, frames
     uint64_t played = 0;    // since the last end of stream
@@ -1152,6 +1153,7 @@ uint64_t FlushSourceBuffers(PPCContext&, const Args& a) {
         for (size_t i = keep; i < v.buffers.size() && v.callback; i++)
             v.flushed.push_back({v.callback, kOnBufferEnd, v.buffers[i].context});
         v.buffers.resize(keep);
+        v.fresh |= !keep;
         if (!keep) ResetDecoder(v);
         return kOk;
     });
@@ -1763,9 +1765,24 @@ void NextBuffer(Voice& v, std::vector<Event>& events) {
     if (!v.buffers.empty()) v.position = v.buffers.front().play_begin;
 }
 
+void Save(Voice& v) {
+    using Kind = sound::SoundFormat::Kind;
+    Kind kind = v.sample == Sample::Float32 ? Kind::Float : Kind::Pcm;
+    const Buffer& b = v.buffers.front();
+    uint32_t bytes = std::max(b.play_end, b.loop_end) * v.block_align;
+    if (Coded(v)) {
+        kind = v.xma ? Kind::Xma : Kind::Wma;
+        bytes = b.packets * (v.xma ? kXmaPacketBytes : v.packet_bytes);
+    }
+    sound::SoundFormat format = {kind, v.channels, v.rate, v.sample_bytes * 8, v.wma_format};
+    sound::SavePacket(v.object, format, b.audio, bytes, std::exchange(v.fresh, false));
+}
+
 void BeginBuffer(Voice& v, std::vector<Event>& events) {
     Buffer& b = v.buffers.front();
-    if (!std::exchange(b.started, true) && v.callback) events.push_back({v.callback, kOnBufferStart, b.context});
+    if (std::exchange(b.started, true)) return;
+    Save(v);
+    if (v.callback) events.push_back({v.callback, kOnBufferStart, b.context});
 }
 
 // the source's next input frame, silence once it has no buffers
@@ -1873,6 +1890,7 @@ std::vector<uint32_t> SubmixOrder(const Engine& e) {
 // a voice without input: its filters and line start afresh, and only its effects run on
 bool Rests(Voice& v) {
     bool effects = v.chain || sound::HasEffects(v.object);
+    v.fresh = true;
     v.line = {};
     v.filter_state = {};
     for (Send& s : v.sends) {
@@ -2244,6 +2262,7 @@ void StartCapture() {
             state(e->object, coding);
             Fields(state, *v);
             sound::SaveVoice(v->object, state);
+            if (!v->buffers.empty() && v->buffers.front().started) Save(*v);
         }
     }
 }
@@ -2262,6 +2281,7 @@ void Load(uint32_t object, sound::State& state) {
     if (v.kind != Kind::Source) v.mix.assign(size_t(FramesAt(v.rate)) * v.channels, 0.0f);
     if (coding == Coding::Xma) v.xma = std::make_unique<audio::XmaDecoder>(v.rate, v.channels);
     if (coding == Coding::Wma) v.wma = std::make_unique<audio::WmaDecoder>(v.wma_format);
+    if (!v.buffers.empty() && v.buffers.front().started) Save(v);
     if (Coded(v) && !v.buffers.empty()) Decode(v, v.buffers.front(), v.position);
 }
 

@@ -171,6 +171,7 @@ struct Packet {
     uint32_t play_begin = 0;  // frames
     uint32_t play_end = 0;
     uint32_t context = 0;
+    bool begun = false;
 };
 
 void FreeAllocator(uint32_t object);
@@ -222,6 +223,7 @@ struct Voice {
     uint32_t frame = 0;   // the next one in the current packet, or in the XMA samples decoded
     uint32_t played = 0;  // source frames since the voice was made or flushed
     Line line;
+    bool fresh = true;  // its next packet does not follow another
     bool started = false;
     bool starting = false;  // no frame since its Start
     bool pending = false;   // a deferred Start
@@ -545,11 +547,22 @@ void KeepAhead(Voice& v, uint32_t samples) {
     if (v.frame < end) sound::Keep(v.packets.front().buffer + v.frame * BlockAlign(v), (end - v.frame) * BlockAlign(v));
 }
 
+void Save(Voice& v) {
+    using Kind = sound::SoundFormat::Kind;
+    Kind kind = Kind::Pcm;
+    if (v.type == kTypeXma) kind = Kind::Xma;
+    if (v.type == kTypeFloat) kind = Kind::Float;
+    uint32_t bits = BlockAlign(v) / v.channels * 8;
+    const Packet& p = v.packets.front();
+    sound::SavePacket(v.handle, {kind, v.channels, v.rate, bits}, p.buffer, p.bytes, std::exchange(v.fresh, false));
+}
+
 // the source's next sample into its line; false when it has none now
 bool TakeSample(Voice& v, uint32_t samples_a_frame) {
     constexpr uint32_t kMaxTurns = 64;  // packets or loops that play nothing
     for (uint32_t turns = 0; !v.packets.empty(); turns++) {
         if (FrameReady(v, v.frame)) {
+            if (!std::exchange(v.packets.front().begun, true)) Save(v);
             std::swap(v.line.from, v.line.to);
             v.line.to.resize(v.channels);
             for (uint32_t c = 0; c < v.channels; c++) v.line.to[c] = SourceSample(v, v.frame, c);
@@ -657,6 +670,7 @@ void NextFrame(Voice& v) {
 
 // a voice without packets waits for more, or stops when none follow
 void RunDry(Voice& v) {
+    v.fresh = true;
     v.dry = !v.stopping && !v.ending;
     v.drained = !v.dry;
     if (v.ending && !v.stopping) v.stopping = 1;
@@ -1340,6 +1354,7 @@ uint64_t FlushPackets(PPCContext& ctx, const Args& a) {
         DropPackets(v, kAborted, done);
         Halt(v);
         v.ending = false;
+        v.fresh = true;
         v.frame = v.played = 0;
         v.line = {};
         v.xma_packet = 0;
@@ -1560,6 +1575,7 @@ void StartCapture() {
         state(master);
         Fields(state, *v);
         sound::SaveVoice(v->handle, state);
+        if (!v->packets.empty() && v->packets.front().begun) Save(*v);
     }
 }
 
@@ -1571,6 +1587,7 @@ void LoadVoice(uint32_t handle, sound::State& state) {
     g_engine_refs = 1;
     if (master) g_master = &v;
     else g_order.push_back(&v);
+    if (!v.packets.empty() && v.packets.front().begun) Save(v);
     if (!v.source || v.type != kTypeXma) return;
     v.xma = std::make_unique<audio::XmaDecoder>(v.rate, v.channels);
     v.xma_budget = ~0u;

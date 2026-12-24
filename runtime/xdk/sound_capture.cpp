@@ -10,6 +10,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -18,6 +20,7 @@
 #include <unordered_set>
 
 #include "audio/xaudio2.h"
+#include "audio/xma_decoder.h"
 #include "core/log.h"
 #include "gpu/capture.h"
 #include "kernel/memory.h"
@@ -31,7 +34,7 @@ struct FileHead {
     char magic[8];
     uint32_t version;
 };
-constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 6};
+constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 7};
 enum class Kind : uint32_t { Memory, Voice, Call, Effects, Frame };
 struct RecordHead {
     Kind kind;
@@ -71,6 +74,19 @@ struct CloseFile {
 };
 using File = std::unique_ptr<std::FILE, CloseFile>;
 
+WavHead HeadOf(uint32_t channels, uint32_t rate, uint32_t bits, bool real, uint32_t speakers, uint32_t data_bytes) {
+    constexpr uint8_t kPcm = 1;
+    constexpr uint8_t kFloat = 3;
+    uint16_t align = uint16_t(channels * bits / 8);
+    WavHead h = {{'R', 'I', 'F', 'F'}, uint32_t(sizeof(h)) - 8 + data_bytes, {'W', 'A', 'V', 'E'}, {'f', 'm', 't', ' '},
+                 40, 0xFFFE, uint16_t(channels), rate, rate * align, align, uint16_t(bits), 22, uint16_t(bits),
+                 speakers,
+                 {kPcm, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71},
+                 {'d', 'a', 't', 'a'}, data_bytes};
+    if (real) h.sub_format[0] = kFloat;
+    return h;
+}
+
 // 48 kHz 5.1 float
 class WavFile {
 public:
@@ -94,13 +110,8 @@ public:
 private:
     void WriteHeader() {
         constexpr uint32_t kSpeakers = 0x3F;
-        constexpr uint16_t kAlign = uint16_t(audio::kChannels * sizeof(float));
-        uint32_t bytes = frames_ * kAlign;
-        WavHead h = {{'R', 'I', 'F', 'F'}, uint32_t(sizeof(h)) - 8 + bytes, {'W', 'A', 'V', 'E'}, {'f', 'm', 't', ' '},
-                     40, 0xFFFE, audio::kChannels, audio::kOutputRate, audio::kOutputRate * kAlign, kAlign, 32, 22, 32,
-                     kSpeakers,
-                     {0x03, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71},  // IEEE float
-                     {'d', 'a', 't', 'a'}, bytes};
+        uint32_t bytes = frames_ * audio::kChannels * uint32_t(sizeof(float));
+        WavHead h = HeadOf(audio::kChannels, audio::kOutputRate, 32, true, kSpeakers, bytes);
         std::fwrite(&h, sizeof(h), 1, out_.get());
     }
     File out_;
@@ -143,6 +154,15 @@ struct Capture {
         std::fwrite(more.data(), 1, more.size(), file.get());
     }
 };
+// packets a voice played one after the other
+struct SavedSound {
+    SoundFormat format;
+    std::vector<size_t> packets;  // their hashes
+    std::vector<uint8_t> bytes;
+    uint32_t plays = 0;
+};
+using SavedSounds = std::map<std::string, SavedSound>;  // by file
+
 // what a capture and a mix again write as they play
 struct Output {
     // what voices.txt last said of a voice
@@ -155,6 +175,14 @@ struct Output {
     uint64_t frames = 0;  // of the WAV
     std::unordered_map<uint32_t, Shown> shown;
     std::unordered_set<uint32_t> called;  // by the title since their last line
+    // a voice's sound and how many of its packets it began
+    struct Track {
+        std::string file;
+        size_t packets = 0;
+    };
+    std::unordered_map<uint32_t, Track> tracks;
+    SavedSounds sounds;
+    std::unordered_map<size_t, std::string> files;  // by the hash of their first packet
 
     bool Open(const std::filesystem::path& mix, const std::filesystem::path& list) {
         voices.reset(_wfopen(list.c_str(), L"w"));
@@ -207,14 +235,95 @@ struct OpenCall {
 };
 thread_local OpenCall* t_call = nullptr;
 
+// guest memory, zeros where pages are gone
+std::vector<uint8_t> ReadGuest(uint32_t va, uint32_t bytes) {
+    std::vector<uint8_t> out(bytes);
+    for (uint32_t done = 0; done < bytes;) {
+        uint32_t part = std::min(uint32_t(mem::kPage - (va + done) % mem::kPage), bytes - done);
+        if (mem::IsCommitted(va + done)) std::memcpy(&out[done], kernel::HostPtr(va + done), part);
+        done += part;
+    }
+    return out;
+}
+
+// whether a packet is the next one of the sound the voice plays
+bool GoesOn(Output::Track& track, const SoundFormat& f, size_t hash, const std::vector<uint8_t>& bytes) {
+    if (track.file.empty()) return false;
+    SavedSound& s = g_out->sounds[track.file];
+    if (s.format.kind != f.kind || s.format.channels != f.channels || s.format.rate != f.rate) return false;
+    if (track.packets < s.packets.size()) {
+        if (s.packets[track.packets] != hash) return false;
+    } else {
+        // longer than when another voice played it: that one keeps its file as it is
+        if (s.plays > 1) return false;
+        s.packets.push_back(hash);
+        s.bytes.insert(s.bytes.end(), bytes.begin(), bytes.end());
+    }
+    track.packets++;
+    return true;
+}
+
+std::string NewFile(uint32_t at) {
+    char base[24];
+    std::snprintf(base, sizeof(base), "sound_%08X", at);
+    std::string file = std::string(base) + ".wav";
+    for (int n = 2; g_out->sounds.contains(file); n++) file = std::string(base) + "_" + std::to_string(n) + ".wav";
+    return file;
+}
+
+std::vector<int16_t> Decode(const SavedSound& s) {
+    std::vector<int16_t> pcm;
+    if (s.format.kind == SoundFormat::Kind::Xma) {
+        constexpr size_t kBytes = audio::XmaDecoder::kPacketBytes;
+        audio::XmaDecoder xma(s.format.rate, s.format.channels);
+        for (size_t at = 0; at + kBytes <= s.bytes.size(); at += kBytes) xma.Packet(&s.bytes[at], pcm);
+        return pcm;
+    }
+    size_t packet = s.format.wma.packet_bytes;
+    audio::WmaDecoder wma(s.format.wma);
+    for (size_t at = 0; at + packet <= s.bytes.size(); at += packet) wma.Packet(&s.bytes[at], pcm);
+    return pcm;
+}
+
+void WriteSound(const std::filesystem::path& file, const SavedSound& s) {
+    File out(_wfopen(file.c_str(), L"wb"));
+    if (!out) return;
+    const SoundFormat& f = s.format;
+    bool real = f.kind == SoundFormat::Kind::Float;
+    if (!real && f.kind != SoundFormat::Kind::Pcm) {
+        std::vector<int16_t> pcm = Decode(s);
+        WavHead h = HeadOf(f.channels, f.rate, 16, false, 0, uint32_t(pcm.size() * sizeof(int16_t)));
+        std::fwrite(&h, sizeof(h), 1, out.get());
+        std::fwrite(pcm.data(), sizeof(int16_t), pcm.size(), out.get());
+        return;
+    }
+    std::vector<uint8_t> pcm = s.bytes;
+    size_t width = f.bits / 8;
+    for (size_t at = 0; at + width <= pcm.size(); at += width) std::reverse(&pcm[at], &pcm[at] + width);
+    WavHead h = HeadOf(f.channels, f.rate, f.bits, real, 0, uint32_t(pcm.size()));
+    std::fwrite(&h, sizeof(h), 1, out.get());
+    std::fwrite(pcm.data(), 1, pcm.size(), out.get());
+}
+
+void WriteSounds(const SavedSounds& sounds, const std::filesystem::path& folder) {
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    for (const auto& [file, s] : sounds) WriteSound(folder / file, s);
+}
+
 void Stop() {
-    std::lock_guard lock(g_lock);
-    g_on = false;
-    g_in_frame = false;
-    g_capture.file.reset();
-    g_capture.calls.reset();
-    g_out.reset();
-    g_capture.blocks.clear();
+    std::unique_ptr<Output> out;
+    {
+        std::lock_guard lock(g_lock);
+        g_on = false;
+        g_in_frame = false;
+        g_capture.file.reset();
+        g_capture.calls.reset();
+        g_capture.blocks.clear();
+        out = std::move(g_out);
+    }
+    // the mix goes on while they are written
+    if (out) WriteSounds(out->sounds, g_capture.dir / "sounds");
     LOGR("sound capture: saved in %s", g_capture.dir.string().c_str());
 }
 
@@ -391,6 +500,27 @@ bool AddFrame(const float* mix) {
     return true;
 }
 
+void SavePacket(uint32_t voice, const SoundFormat& format, uint32_t at, uint32_t bytes, bool fresh) {
+    if (!g_on.load(std::memory_order_relaxed) && !g_remixing) return;
+    std::lock_guard lock(g_lock);
+    if (!g_out) return;
+    std::vector<uint8_t> samples = ReadGuest(at, bytes);
+    size_t hash = std::hash<std::string_view>{}({reinterpret_cast<const char*>(samples.data()), samples.size()});
+    Output::Track& track = g_out->tracks[voice];
+    if (fresh) track = {};
+    if (GoesOn(track, format, hash, samples)) return;
+    std::string& file = g_out->files[hash ^ format.rate];
+    if (file.empty()) {
+        file = NewFile(at);
+        g_out->sounds[file] = {format, {hash}, std::move(samples)};
+    }
+    g_out->sounds[file].plays++;
+    track = {file, 1};
+    double seconds = double(g_out->frames) / audio::kOutputRate;
+    const char* how = fresh ? "starts" : "goes on with";
+    std::fprintf(g_out->voices.get(), "\n%10.4f %08X %s %s", seconds, voice, how, file.c_str());
+}
+
 bool HasNews(uint32_t voice, std::string_view state, uint32_t packet) {
     std::lock_guard lock(g_lock);
     if (!g_out) return false;
@@ -459,6 +589,8 @@ std::filesystem::path Remix(const std::filesystem::path& capture) {
             break;
         }
     }
+    std::filesystem::path sounds = capture.parent_path() / "sounds";
+    if (!std::filesystem::exists(sounds)) WriteSounds(g_out->sounds, sounds);
     g_out.reset();
     LOGR("sound capture: mixed again to %s", file.string().c_str());
     return file;

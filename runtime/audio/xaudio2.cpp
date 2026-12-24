@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "audio/resampler.h"
+#include "audio/sub_filter.h"
 #include "core/log.h"
 
 using Microsoft::WRL::ComPtr;
@@ -31,6 +32,7 @@ namespace audio {
 
 namespace {
 
+constexpr uint32_t kSub = 3;  // its channel in the mix
 constexpr uint32_t kRing = 16;
 constexpr uint32_t kMaxPlaces = 4096;  // a device rate further from 48000 Hz than this in shape is left to XAudio2
 constexpr uint32_t kMaxFrames = 1024;
@@ -47,6 +49,7 @@ struct Device {
     IXAudio2MasteringVoice* master = nullptr;
     IXAudio2SourceVoice* voice = nullptr;
     std::unique_ptr<Resampler> resampler;  // where the device does not run at the mix's rate
+    SubFilter sub{kOutputRate};
     std::vector<Slot> ring = std::vector<Slot>(kRing);
     uint32_t next = 0;
     bool fed = false;
@@ -143,6 +146,8 @@ void Queue(Device& d, const float* samples, uint32_t frames) {
     }
     // the console clips each channel here, Windows would turn a loud mix down instead
     for (float& s : slot) s = std::clamp(s, -1.0f, 1.0f);
+    // its 5.1 leaves as Dolby Digital, which takes all but the bass out of the sub
+    for (size_t i = kSub; i < slot.size(); i += kChannels) slot[i] = std::clamp(d.sub.Run(slot[i]), -1.0f, 1.0f);
     XAUDIO2_BUFFER b{};
     b.AudioBytes = UINT32(slot.size() * sizeof(float));
     b.pAudioData = reinterpret_cast<const BYTE*>(slot.data());
@@ -182,6 +187,7 @@ bool OpenOutput() {
     uint32_t rate = details.InputSampleRate;
     if (rate / std::gcd(rate, kOutputRate) > kMaxPlaces) rate = kOutputRate;
     if (rate != kOutputRate) d->resampler = std::make_unique<Resampler>(kOutputRate, rate, kChannels);
+    d->sub = SubFilter(rate);
     // a slot must not move while it plays
     uint32_t most = d->resampler ? d->resampler->Most(kMaxFrames) : kMaxFrames;
     for (Slot& slot : d->ring) slot.reserve(size_t(most) * kChannels);

@@ -49,8 +49,6 @@ constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front rig
 constexpr uint32_t kMasterChannelMask = 0x3F;
 constexpr uint32_t kRampFrames = 48;  // at 48 kHz, a level reaches a new value over a pass's first frames
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
-constexpr uint32_t kQueueMin = 3;      // host buffers of a pass kept queued, grown on a starve
-constexpr uint32_t kQueueMax = 10;
 constexpr int kEnginePriority = 15;  // as XAudio's own thread
 constexpr uint32_t kObjectBytes = 0x40;
 
@@ -2021,16 +2019,10 @@ void StartMixer() {
         SetPriority(*Current(), kEnginePriority);
         bool host = audio::OpenOutput();
         std::vector<float> pass(size_t(kPassFrames) * kMasterChannels);
-        uint32_t target = kQueueMin;
         auto deadline = std::chrono::steady_clock::now();
         for (;;) {
             if (host) {
-                uint32_t queued = audio::QueuedBuffers();
-                if (queued == 0 && target < kQueueMax) target++;
-                if (queued >= target) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    continue;
-                }
+                audio::WaitForRoom();
             } else {
                 deadline += std::chrono::microseconds(1000000ull * kPassFrames / kRate);
                 std::this_thread::sleep_until(deadline);

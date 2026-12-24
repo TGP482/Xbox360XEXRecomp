@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <iterator>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,11 @@ namespace {
 
 constexpr uint32_t kRing = 16;
 constexpr uint32_t kMaxFrames = 1024;
+constexpr uint32_t kQueueMin = 3;  // buffers of the mix kept queued, XAudio2 takes two at a time
+constexpr uint32_t kQueueMax = 10;
+constexpr auto kSettle = std::chrono::minutes(2);
+
+using Clock = std::chrono::steady_clock;
 
 using Slot = std::array<float, kMaxFrames * kChannels>;
 
@@ -37,6 +44,10 @@ struct Device {
     IXAudio2SourceVoice* voice = nullptr;
     std::vector<Slot> ring = std::vector<Slot>(kRing);
     uint32_t next = 0;
+    bool fed = false;
+    uint32_t target = kQueueMin;  // buffers kept queued
+    uint32_t least = kQueueMin;   // fewest that were left since the target last changed
+    Clock::time_point changed = Clock::now();
 };
 
 std::mutex g_lock;
@@ -154,6 +165,22 @@ void Queue(Device& d, const float* slot, uint32_t frames) {
     b.AudioBytes = frames * kChannels * sizeof(float);
     b.pAudioData = reinterpret_cast<const BYTE*>(slot);
     d.voice->SubmitSourceBuffer(&b);
+    d.fed = true;
+}
+
+// a starved voice crackles: one more buffer is queued each time, and what went unused for a while is dropped
+void SetTarget(Device& d, uint32_t queued) {
+    d.least = std::min(d.least, queued);
+    bool starved = d.fed && !queued && d.target < kQueueMax;
+    if (!starved && Clock::now() - d.changed < kSettle) return;
+    if (starved) {
+        d.target++;
+        LOGR("audio: output starved, %u buffers stay queued", d.target);
+    } else if (d.least) {
+        d.target = std::max(kQueueMin, d.target - (d.least - 1));
+    }
+    d.least = d.target;
+    d.changed = Clock::now();
 }
 
 }  // namespace
@@ -174,12 +201,15 @@ bool OpenOutput() {
     return true;
 }
 
-uint32_t QueuedBuffers() {
-    std::lock_guard lock(g_lock);
-    if (!g_device) return 0;
-    XAUDIO2_VOICE_STATE st{};
-    g_device->voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-    return st.BuffersQueued;
+void WaitForRoom() {
+    for (;; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+        std::lock_guard lock(g_lock);
+        if (!g_device) return;
+        XAUDIO2_VOICE_STATE st{};
+        g_device->voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        SetTarget(*g_device, st.BuffersQueued);
+        if (st.BuffersQueued < g_device->target) return;
+    }
 }
 
 void Submit(const float* samples, uint32_t frames) {

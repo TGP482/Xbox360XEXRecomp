@@ -10,7 +10,8 @@ constexpr uint32_t kChannels = 6;
 
 // false and silent when no device opens
 bool OpenOutput();
-uint32_t QueuedBuffers();
+// returns once the queue has room for the next frame of the mix
+void WaitForRoom();
 // interleaved float frames of kChannels, played as the audio output setting says
 void Submit(const float* samples, uint32_t frames);
 // stereo float frames on the front pair, for game copies of the XAudio HLE that fold to stereo themselves

@@ -50,8 +50,6 @@ constexpr uint32_t kVtableBytes = 0x80;
 constexpr uint32_t kOk = 0;
 constexpr uint32_t kFail = 0x80004005;        // E_FAIL
 constexpr uint32_t kInvalidArg = 0x80070057;  // E_INVALIDARG
-constexpr uint32_t kQueueMin = 3;              // host buffers of a frame kept queued, grown on a starve
-constexpr uint32_t kQueueMax = 10;
 constexpr int kEnginePriority = 15;  // the library's own thread sets it
 constexpr uint32_t kXmaPacketBytes = audio::XmaDecoder::kPacketBytes;
 constexpr uint32_t kXmaPacketsPerFrame = 16;  // a working stream needs one or two
@@ -764,16 +762,10 @@ void StartMixer() {
         bool host = audio::OpenOutput();
         static_assert(kMasterChannels == audio::kChannels);
         std::vector<float> frame(size_t(kFrame) * kMasterChannels);
-        uint32_t target = kQueueMin;
         auto deadline = std::chrono::steady_clock::now();
         for (;;) {
             if (host) {
-                uint32_t queued = audio::QueuedBuffers();
-                if (queued == 0 && target < kQueueMax) target++;
-                if (queued >= target) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    continue;
-                }
+                audio::WaitForRoom();
             } else {
                 deadline += std::chrono::microseconds(1000000ull * kFrame / kRate);
                 std::this_thread::sleep_until(deadline);

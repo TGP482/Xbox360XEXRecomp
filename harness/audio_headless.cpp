@@ -4,7 +4,7 @@
 namespace audio {
 
 bool OpenOutput() { return false; }
-uint32_t QueuedBuffers() { return 0; }
+void WaitForRoom() {}
 void Submit(const float*, uint32_t) {}
 void SubmitStereo(const float*, uint32_t) {}
 

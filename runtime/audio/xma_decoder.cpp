@@ -60,7 +60,8 @@ struct Stream {
     uint32_t sequence = 0;  // of its WMA Pro packets
     std::vector<uint8_t> open = std::vector<uint8_t>(kMaxFrameBits / 8);  // the frame running into the next packet
     uint32_t open_bits = 0;
-    std::vector<int16_t> pcm;  // decoded, its channels interleaved
+    std::vector<uint8_t> first, last;  // WMA Pro packets of the first frame ever and the last one
+    std::vector<int16_t> pcm;          // decoded, its channels interleaved
 };
 
 // libavcodec keeps back a sound's first frame and the end of its last one, so the buffer it decodes into is held here
@@ -90,6 +91,8 @@ struct XmaDecoder::Impl {
     AVPacket* packet = nullptr;
     AVFrame* frame = nullptr;
     std::vector<Stream> streams;
+    bool peeking = false;  // only one frame is decoded
+    bool peeked = false;   // it is
     uint32_t packets = 0;  // seen
 
     Impl(uint32_t rate, uint32_t channels);
@@ -99,8 +102,10 @@ struct XmaDecoder::Impl {
     void Close();
     Stream& Owner(uint32_t skip);
     void Walk(Stream& s, const uint8_t* data);
+    bool Peek(Stream& s, const uint8_t* packets, uint32_t first, uint32_t count);
     void Keep(Stream& s, const uint8_t* data, uint32_t from, uint32_t count);
     void Decode(Stream& s, const uint8_t* bits, uint32_t at, uint32_t length);
+    void Feed(Stream& s, const std::vector<uint8_t>& frame_packet);
     void Append(Stream& s) const;
     void Interleave(std::vector<int16_t>& pcm);
 };
@@ -187,6 +192,25 @@ void XmaDecoder::Impl::Walk(Stream& s, const uint8_t* data) {
     if (more) Keep(s, data, at, kPacketBits - at);
 }
 
+// the next frame of the stream decoded ahead of its turn; false where the packets hold none
+bool XmaDecoder::Impl::Peek(Stream& s, const uint8_t* packets, uint32_t first, uint32_t count) {
+    auto open = s.open;
+    auto last = s.last;
+    uint32_t open_bits = s.open_bits;
+    peeking = true;
+    peeked = false;
+    for (uint32_t i = first; packets && !peeked && i < count;) {
+        const uint8_t* packet = packets + i * kPacketBytes;
+        Walk(s, packet);
+        i += 1 + ReadBits(packet, kSkipAt, kSkipBits);
+    }
+    s.open.swap(open);
+    s.last.swap(last);
+    s.open_bits = open_bits;
+    peeking = false;
+    return peeked;
+}
+
 void XmaDecoder::Impl::Keep(Stream& s, const uint8_t* data, uint32_t from, uint32_t count) {
     if (s.open_bits + count > kMaxFrameBits) {
         s.open_bits = 0;
@@ -196,15 +220,23 @@ void XmaDecoder::Impl::Keep(Stream& s, const uint8_t* data, uint32_t from, uint3
     s.open_bits += count;
 }
 
-// one whole frame, always 512 samples a channel, silence where libavcodec fails
+// one whole frame in a WMA Pro packet of its own
 void XmaDecoder::Impl::Decode(Stream& s, const uint8_t* bits, uint32_t at, uint32_t length) {
+    if (peeking && std::exchange(peeked, true)) return;
+    s.last.assign(size_t(kWmaPacketBytes), 0);
+    // the frame's last bit stays 0: no more frames in this packet
+    if (kWmaHeaderBits + length <= uint32_t(kWmaPacketBytes) * 8)
+        CopyBits(s.last.data(), kWmaHeaderBits, bits, at, length - 1);
+    if (s.first.empty()) s.first = s.last;
+    Feed(s, s.last);
+}
+
+// always 512 samples a channel, silence where libavcodec fails
+void XmaDecoder::Impl::Feed(Stream& s, const std::vector<uint8_t>& frame_packet) {
     size_t before = s.pcm.size();
-    bool fits = kWmaHeaderBits + length <= uint32_t(kWmaPacketBytes) * 8;
-    if (av && fits && av->av_new_packet(packet, kWmaPacketBytes) == 0) {
-        std::memset(packet->data, 0, kWmaPacketBytes);
+    if (av && !frame_packet.empty() && av->av_new_packet(packet, kWmaPacketBytes) == 0) {
+        std::copy(frame_packet.begin(), frame_packet.end(), packet->data);
         WriteBits(packet->data, 0, s.sequence++, kSequenceBits);
-        // the frame's last bit stays 0: no more frames in this packet
-        CopyBits(packet->data, kWmaHeaderBits, bits, at, length - 1);
         if (av->avcodec_send_packet(s.ctx, packet) == 0) {
             while (av->avcodec_receive_frame(s.ctx, frame) == 0) continue;
         }
@@ -254,6 +286,28 @@ void XmaDecoder::Packet(const uint8_t* data, std::vector<int16_t>& pcm) {
     Impl& d = *impl_;
     d.Walk(d.Owner(ReadBits(data, kSkipAt, kSkipBits)), data);
     d.Interleave(pcm);
+}
+
+// without a next frame a sound's first one does, as it starts silent; the last one then goes in again for the frame
+// that really follows
+void XmaDecoder::Finish(const uint8_t* next, uint32_t bytes, std::vector<int16_t>& pcm) {
+    Impl& d = *impl_;
+    for (uint32_t i = 0; i < d.streams.size(); i++) {
+        Stream& s = d.streams[i];
+        size_t whole = s.pcm.size() + size_t(kLate + kTail) * s.channels;
+        if (!d.Peek(s, next, i, bytes / kPacketBytes)) d.Feed(s, s.first);
+        d.Feed(s, s.last);
+        s.pcm.resize(whole);
+    }
+    d.Interleave(pcm);
+}
+
+std::vector<int16_t> XmaDecoder::TailAt(const std::vector<int16_t>& pcm, uint32_t end, uint32_t start,
+                                        uint32_t channels) {
+    size_t from = size_t(end + kLate) * channels;
+    size_t count = size_t(kTail) * channels;
+    if (start >= kFrameSamples || pcm.size() < from + count) return {};
+    return {pcm.begin() + ptrdiff_t(from), pcm.begin() + ptrdiff_t(from + count)};
 }
 
 void XmaDecoder::Restart() {

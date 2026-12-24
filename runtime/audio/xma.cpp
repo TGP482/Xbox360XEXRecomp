@@ -35,10 +35,13 @@ constexpr uint32_t kInitOutput = 0x14;
 constexpr uint32_t kInitOutputBlocks = 0x18;
 constexpr uint32_t kInitStereo = 0x24;
 constexpr uint32_t kInitSampleRate = 0x28;
-// the loop region in bits from the start of the input buffer, and its count
+// the loop: the first and the last frame in it as bits into the input buffer, its count, the last subframe of the last
+// frame, the first of the first
 constexpr uint32_t kInitLoopStart = 0x2C;
 constexpr uint32_t kInitLoopEnd = 0x30;
 constexpr uint32_t kInitLoopCount = 0x34;
+constexpr uint32_t kInitLoopLastSubframe = 0x35;
+constexpr uint32_t kInitLoopFirstSubframe = 0x36;
 
 struct Context {
     uint32_t input[2] = {};
@@ -54,8 +57,11 @@ struct Context {
     bool enabled = false;
     uint32_t channels = 1;
     uint32_t loops = 0;
-    uint32_t loop_start = 0;  // packets
-    uint32_t loop_end = 0;    // the packet holding the region's last bit
+    uint32_t loop_bits[2] = {};
+    uint32_t loop_subframes[2] = {};
+    uint32_t loop_start = 0;  // samples into the input buffer
+    uint32_t loop_end = 0;    // 0 where it ends in another
+    uint32_t at = 0;          // samples of it written
     std::unique_ptr<audio::XmaDecoder> decoder;
     std::vector<int16_t> pcm;  // decoded and not yet written, from pcm_at
     size_t pcm_at = 0;
@@ -74,25 +80,59 @@ Context* Find(uint32_t handle) {
     return it != g_contexts.end() ? it->second.get() : nullptr;
 }
 
-// the read goes back to the region's start once its last packet is decoded, whole packets at a time
-bool LoopBack(Context& c) {
-    if (!c.loops || c.packet != c.loop_end) return false;
-    if (c.loops != kLoopForever) c.loops--;
-    c.packet = c.loop_start;
-    c.decoder->Jump();
+// the loop's samples in the input buffer being read, once its data is there
+void FindLoop(Context& c) {
+    c.at = c.loop_end = 0;
+    uint32_t bytes = c.packets[c.current] * kPacketBytes;
+    if (!c.loops || !c.loop_bits[1] || c.loop_bits[1] >= bytes * 8) return;
+    auto* buffer = static_cast<const uint8_t*>(HostPtr(c.input[c.current]));
+    auto sample = [&](uint32_t bit, uint32_t subframe) {
+        uint32_t frame = audio::XmaDecoder::FrameAt(buffer, bytes, bit);
+        return frame * audio::XmaDecoder::kFrameSamples + subframe * kSubframeSamples;
+    };
+    c.loop_start = sample(c.loop_bits[0], c.loop_subframes[0]);
+    c.loop_end = sample(c.loop_bits[1], c.loop_subframes[1] + 1);
+}
+
+// packets of the current input buffer decoded until count samples a channel wait; false where it has fewer
+bool DecodeBuffer(Context& c, size_t count) {
+    while (c.pcm.size() - c.pcm_at < count * c.channels) {
+        if (c.packet >= c.packets[c.current]) return false;
+        uint32_t packet = c.input[c.current] + c.packet++ * kPacketBytes;
+        c.decoder->Packet(static_cast<const uint8_t*>(HostPtr(packet)), c.pcm);
+    }
     return true;
+}
+
+// from the loop's end back to its start: the samples still to come of the end, the start's after as many
+void Turn(Context& c) {
+    using Xma = audio::XmaDecoder;
+    if (!DecodeBuffer(c, Xma::kLate + Xma::kTail)) c.decoder->Finish(nullptr, 0, c.pcm);
+    auto end = c.pcm.begin() + ptrdiff_t(c.pcm_at);
+    std::vector<int16_t> late(end, end + ptrdiff_t(Xma::kLate * c.channels));
+    std::vector<int16_t> tail = Xma::TailAt({end, c.pcm.end()}, 0, c.loop_start, c.channels);
+    if (c.loops != kLoopForever) c.loops--;
+    c.decoder->Restart();
+    c.pcm.clear();
+    c.pcm_at = 0;
+    c.packet = 0;
+    c.at = c.loop_start;
+    DecodeBuffer(c, c.loop_start + Xma::kLate + Xma::kTail);
+    c.pcm_at = size_t(c.loop_start) * c.channels;
+    c.pcm.resize(std::max(c.pcm.size(), c.pcm_at + late.size() + tail.size()));
+    audio::AddTail(tail, std::copy(late.begin(), late.end(), c.pcm.begin() + ptrdiff_t(c.pcm_at)));
 }
 
 // the next packet decoded; false once both input buffers are spent
 bool ReadPacket(Context& c) {
     if (!c.input_valid[c.current]) return false;
-    c.decoder->Packet(static_cast<const uint8_t*>(HostPtr(c.input[c.current] + c.packet * kPacketBytes)), c.pcm);
-    if (LoopBack(c)) return true;
-    if (++c.packet >= c.packets[c.current]) {
-        c.input_valid[c.current] = false;
-        c.current ^= 1;
-        c.packet = 0;
-    }
+    if (!c.packet) FindLoop(c);
+    bool more = DecodeBuffer(c, (c.pcm.size() - c.pcm_at) / c.channels + 1);
+    // a buffer that loops is kept until it is done with that
+    if (c.packet < c.packets[c.current] || (more && c.loops && c.loop_end)) return true;
+    c.input_valid[c.current] = false;
+    c.current ^= 1;
+    c.packet = 0;
     return true;
 }
 
@@ -129,6 +169,8 @@ void Run(Context& c) {
         }
         c.pcm_at += samples;
         c.write = (c.write + step) % c.blocks;
+        c.at += kSubframeSamples;
+        if (c.loops && c.loop_end && c.at == c.loop_end) Turn(c);
     }
     c.pcm.erase(c.pcm.begin(), c.pcm.begin() + ptrdiff_t(c.pcm_at));
     c.pcm_at = 0;
@@ -169,12 +211,11 @@ KERNEL_EXPORT(0x225, XMAInitializeContext) {
     c->output = Virtual(R32(init + kInitOutput));
     c->blocks = R32(init + kInitOutputBlocks);
     c->channels = R32(init + kInitStereo) ? 2 : 1;
-    uint32_t loop_end = R32(init + kInitLoopEnd);
-    if (loop_end) {
-        c->loops = R8(init + kInitLoopCount);
-        c->loop_start = R32(init + kInitLoopStart) / kPacketBits;
-        c->loop_end = (loop_end - 1) / kPacketBits;
-    }
+    c->loops = R8(init + kInitLoopCount);
+    c->loop_bits[0] = R32(init + kInitLoopStart);
+    c->loop_bits[1] = R32(init + kInitLoopEnd);
+    c->loop_subframes[0] = R8(init + kInitLoopFirstSubframe);
+    c->loop_subframes[1] = R8(init + kInitLoopLastSubframe);
     c->decoder = std::make_unique<audio::XmaDecoder>(kSampleRates[R32(init + kInitSampleRate) & 3], c->channels);
     return kOk;
 }

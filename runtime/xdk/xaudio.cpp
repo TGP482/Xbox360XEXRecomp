@@ -60,6 +60,8 @@ constexpr uint32_t kXmaPacketBytes = audio::XmaDecoder::kPacketBytes;
 // the XMA unit reads ahead of the voice: once less waits than the voice plays in a frame at its highest pitch it fills
 // its ring, blocks of 128 samples, from the two packets it holds
 constexpr uint32_t kUnitBlock = audio::XmaDecoder::kSubframeSamples;
+constexpr uint32_t kXmaLate = audio::XmaDecoder::kLate;
+constexpr uint32_t kXmaTail = audio::XmaDecoder::kTail;
 constexpr uint32_t kUnitBlocks = 31;
 constexpr uint32_t kUnitPackets = 2;
 constexpr uint32_t kUnitSpare = 16;
@@ -230,6 +232,8 @@ struct Unit {
     uint32_t loops = 0;
     uint32_t loop_start = 0;
     uint32_t loop_end = 0;
+    bool finished = false;  // the packet's late samples are in as well
+    std::vector<int16_t> tail;  // of a loop's end, over the next block
     bool sought = false;  // it reads on from a place the title set
     uint32_t place_bit = 0;
     uint32_t place_subframe = 0;
@@ -708,42 +712,53 @@ uint32_t XmaSample(const Packet& p, uint32_t bit, uint32_t subframe) {
     return frame * audio::XmaDecoder::kFrameSamples + subframe * audio::XmaDecoder::kSubframeSamples;
 }
 
-// the packet being read up to its sample f; false past its end
-bool Decode(Voice& v, const Packet& p, uint32_t f) {
+// the packet being read up to its sample f; false past its end. next is the packet after it, if any
+bool Decode(Voice& v, const Packet& p, const Packet* next, uint32_t f) {
     Unit& u = v.unit;
     uint32_t packets = p.bytes / kXmaPacketBytes;
     if (p.play_end && f >= p.play_end) return false;
-    while (u.buffer.size() / v.channels <= f) {
-        if (u.decoded >= packets) return false;
-        uint32_t packet = p.buffer + u.decoded++ * kXmaPacketBytes;
-        sound::Keep(packet, kXmaPacketBytes);
-        v.xma->Packet(static_cast<const uint8_t*>(HostPtr(packet)), u.buffer);
-        // room for all of it by its first packet, as growing copies a long sound inside a mix frame
-        if (u.decoded == 1) u.buffer.reserve(u.buffer.size() * packets * 2);
+    while (u.buffer.size() / v.channels <= f + kXmaLate + kXmaTail) {
+        if (u.decoded < packets) {
+            uint32_t packet = p.buffer + u.decoded++ * kXmaPacketBytes;
+            sound::Keep(packet, kXmaPacketBytes);
+            v.xma->Packet(static_cast<const uint8_t*>(HostPtr(packet)), u.buffer);
+            // room for all of it by its first packet, as growing copies a long sound inside a mix frame
+            if (u.decoded == 1) u.buffer.reserve(u.buffer.size() * packets * 2);
+            continue;
+        }
+        if (std::exchange(u.finished, true)) return false;
+        if (next) sound::Keep(next->buffer, kXmaPacketBytes);
+        auto* follows = next ? static_cast<const uint8_t*>(HostPtr(next->buffer)) : nullptr;
+        v.xma->Finish(follows, next ? next->bytes : 0, u.buffer);
     }
     return true;
 }
 
 // a block of the packet the unit reads into its ring, with the loop where it ends there
-void ReadBlock(Voice& v, Packet& p) {
+void ReadBlock(Voice& v, std::deque<Packet>::iterator at) {
     Unit& u = v.unit;
+    Packet& p = *at;
+    const Packet* next = std::next(at) == v.packets.end() ? nullptr : &*std::next(at);
     if (!u.decoded) u.at = p.play_begin;
     if (std::exchange(u.sought, false)) u.at = XmaSample(p, u.place_bit, u.place_subframe);
-    if (Decode(v, p, u.at)) {
-        Decode(v, p, u.at + kUnitBlock - 1);
-        u.buffer.resize(std::max(u.buffer.size(), size_t(u.at + kUnitBlock) * v.channels));
-        auto block = u.buffer.begin() + ptrdiff_t(u.at * v.channels);
+    if (Decode(v, p, next, u.at)) {
+        Decode(v, p, next, u.at + kUnitBlock - 1);
+        u.buffer.resize(std::max(u.buffer.size(), size_t(u.at + kXmaLate + kUnitBlock) * v.channels));
+        auto block = u.buffer.begin() + ptrdiff_t((u.at + kXmaLate) * v.channels);
         u.ring.insert(u.ring.end(), block, block + ptrdiff_t(kUnitBlock * v.channels));
+        audio::AddTail(std::exchange(u.tail, {}), u.ring.end() - ptrdiff_t(kUnitBlock * v.channels));
         u.at += kUnitBlock;
     }
-    bool over = !Decode(v, p, u.at);
+    bool over = !Decode(v, p, next, u.at);
     if (u.loops && (u.loop_end ? u.at == u.loop_end : over && u.at > u.loop_start)) {
         if (u.loops != kLoopForever) u.loops--;
+        u.tail = audio::XmaDecoder::TailAt(u.buffer, u.at, u.loop_start, v.channels);
         u.at = u.loop_start;
     } else if (over) {
         p.read = true;
         u.buffer.clear();
         u.decoded = u.at = 0;
+        u.finished = false;
     }
 }
 
@@ -759,7 +774,7 @@ void ReadAhead(Voice& v) {
     for (;;) {
         auto p = std::find_if(v.packets.begin(), v.packets.end(), [](const Packet& k) { return !k.read; });
         if (p == v.packets.end() || !p->begun || u.ring.size() / v.channels + kUnitBlock > played + most) break;
-        ReadBlock(v, *p);
+        ReadBlock(v, p);
     }
     // a voice that starts again goes back over the samples its line took ahead
     uint32_t spent = (v.frame - std::min(v.frame, 2u)) / kUnitBlock * kUnitBlock;
@@ -1792,7 +1807,7 @@ void Fields(sound::State& s, Output& o) {
 void Fields(sound::State& s, Line& l) { s(l.from, l.to, l.place, l.due); }
 
 void Fields(sound::State& s, Unit& u) {
-    s(u.ring, u.at, u.loops, u.loop_start, u.loop_end, u.sought, u.place_bit, u.place_subframe);
+    s(u.ring, u.at, u.loops, u.loop_start, u.loop_end, u.tail, u.sought, u.place_bit, u.place_subframe);
 }
 
 void Fields(sound::State& s, Voice& v) {
@@ -1830,7 +1845,7 @@ void LoadVoice(uint32_t handle, sound::State& state) {
     if (!v.source || v.type != kTypeXma) return;
     v.xma = std::make_unique<audio::XmaDecoder>(v.rate, v.channels);
     auto p = std::find_if(v.packets.begin(), v.packets.end(), [](const Packet& k) { return !k.read; });
-    if (p != v.packets.end() && p->begun) Decode(v, *p, v.unit.at);
+    if (p != v.packets.end() && p->begun) Decode(v, *p, nullptr, v.unit.at);
 }
 
 constexpr sound::Engine kCapture = {kCalls, StartCapture, LoadVoice, MixFrame};

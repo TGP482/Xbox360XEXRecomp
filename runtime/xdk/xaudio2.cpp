@@ -163,6 +163,8 @@ constexpr float kXmaRateLimit = 300000.0f;
 
 // the XMA unit's ring: a pass at the highest ratio and two rounds of the unit's, halved until it fits, and one block
 constexpr uint32_t kUnitBlock = audio::XmaDecoder::kSubframeSamples;
+constexpr uint32_t kXmaLate = audio::XmaDecoder::kLate;
+constexpr uint32_t kXmaTail = audio::XmaDecoder::kTail;
 constexpr uint32_t kUnitBlockBytes = kUnitBlock * 2;
 constexpr uint32_t kUnitMaxBlocks = 31;
 constexpr uint32_t kUnitRound = 4;
@@ -280,6 +282,8 @@ struct Unit {
     uint32_t at = 0;           // the next frame to read
     uint32_t loops = 0;
     uint32_t looped = 0;  // since the last pass
+    bool finished = false;  // the buffer's late samples are in as well
+    std::vector<int16_t> tail;  // of a loop's end, over the next block
 };
 
 struct Voice {
@@ -1227,6 +1231,7 @@ std::deque<Buffer>::iterator Unread(Voice& v) {
 void ResetDecoder(Voice& v) {
     v.pcm.clear();
     v.packet = 0;
+    v.unit.finished = false;
     if (v.xma) v.xma->Jump();
     if (v.wma) v.wma->Jump();
 }
@@ -1865,11 +1870,19 @@ void DecodePacket(Voice& v, const Buffer& b) {
     if (v.pcm.size() < samples) v.pcm.resize(samples);
 }
 
-// the current coded buffer decoded up to frame f; false past its last packet
+// the current coded buffer decoded up to frame f; false past its end
 bool Decode(Voice& v, const Buffer& b, uint32_t f) {
-    while (DecodedFrames(v) <= f) {
-        if (v.packet >= b.packets) return false;
-        DecodePacket(v, b);
+    while (DecodedFrames(v) <= f + (v.xma ? kXmaLate + kXmaTail : 0)) {
+        if (v.packet < b.packets) {
+            DecodePacket(v, b);
+            continue;
+        }
+        if (!v.xma || std::exchange(v.unit.finished, true)) return false;
+        auto here = std::find_if(v.buffers.begin(), v.buffers.end(), [&](const Buffer& k) { return &k == &b; });
+        const Buffer* next = std::next(here) == v.buffers.end() ? nullptr : &*std::next(here);
+        if (next) sound::Keep(next->audio, kXmaPacketBytes);
+        auto* follows = next ? static_cast<const uint8_t*>(HostPtr(next->audio)) : nullptr;
+        v.xma->Finish(follows, next ? next->packets * kXmaPacketBytes : 0, v.pcm);
     }
     return true;
 }
@@ -1937,9 +1950,10 @@ void ReadAhead(Voice& v) {
         if (u.at < end && Decode(v, *b, u.at)) {
             if (full()) return;
             Decode(v, *b, u.at + kUnitBlock - 1);
-            v.pcm.resize(std::max(v.pcm.size(), size_t(u.at + kUnitBlock) * v.channels));
-            auto block = v.pcm.begin() + ptrdiff_t(u.at * v.channels);
+            v.pcm.resize(std::max(v.pcm.size(), size_t(u.at + kXmaLate + kUnitBlock) * v.channels));
+            auto block = v.pcm.begin() + ptrdiff_t((u.at + kXmaLate) * v.channels);
             u.ring.insert(u.ring.end(), block, block + ptrdiff_t(kUnitBlock * v.channels));
+            audio::AddTail(std::exchange(u.tail, {}), u.ring.end() - ptrdiff_t(kUnitBlock * v.channels));
             u.at += kUnitBlock;
             b->left += kUnitBlock;
         }
@@ -1947,6 +1961,7 @@ void ReadAhead(Voice& v) {
         if (u.loops && over && u.at > b->loop_begin) {
             if (u.loops != kLoopInfinite) u.loops--;
             u.looped++;
+            u.tail = audio::XmaDecoder::TailAt(v.pcm, u.at, b->loop_begin, v.channels);
             u.at = b->loop_begin;
         } else if (over) {
             if (b->play_end != kToTheEnd && full()) return;  // the library waits until the unit is past a region
@@ -2095,6 +2110,7 @@ void EndFlushed(Pass& pass, Voice& v) {
         uint32_t context = b->context;
         if (!first && b->started) {
             v.unit.ring.resize(v.unit.ring.size() - size_t(b->left) * v.channels);
+            v.unit.tail.clear();
             ResetDecoder(v);
         }
         v.buffers.erase(b);
@@ -2405,7 +2421,7 @@ Voice& PlaceVoice(uint32_t object) {
 
 void Fields(sound::State& s, FilterState& f) { s(f.low, f.band); }
 void Fields(sound::State& s, Line& l) { s(l.from, l.to, l.at, l.primed); }
-void Fields(sound::State& s, Unit& u) { s(u.ring, u.blocks, u.at, u.loops, u.looped); }
+void Fields(sound::State& s, Unit& u) { s(u.ring, u.blocks, u.at, u.loops, u.looped, u.tail); }
 void Fields(sound::State& s, Send& o) {
     s(o.voice, o.use_filter, o.filter, o.filter_now, o.state, o.matrix, o.mixed, o.levels);
     if (s.Reading() && o.voice) PlaceVoice(o.voice);

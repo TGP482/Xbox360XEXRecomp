@@ -52,6 +52,7 @@ constexpr uint32_t kSourcePartAt = 0x80;  // the source methods' object, inside 
 constexpr uint32_t kVtableBytes = 0x80;
 constexpr uint32_t kOk = 0;
 constexpr uint32_t kFail = 0x80004005;        // E_FAIL
+constexpr uint32_t kNotImplemented = 0x80004001;  // E_NOTIMPL
 constexpr uint32_t kFull = 0x8007000E;        // E_OUTOFMEMORY
 constexpr uint32_t kUnexpected = 0x8000FFFF;  // E_UNEXPECTED
 constexpr uint32_t kInvalidArg = 0x80070057;  // E_INVALIDARG
@@ -239,6 +240,9 @@ struct Unit {
     uint32_t place_subframe = 0;
 };
 
+// how an XMA voice gets its sound, one way only until a flush
+enum class Submitted : uint8_t { Nothing, Packets, Buffers };
+
 struct Voice {
     uint32_t handle = 0;
     uint32_t refs = 1;
@@ -280,6 +284,7 @@ struct Voice {
     uint32_t context = 0;
     std::unique_ptr<audio::XmaDecoder> xma;
     Unit unit;
+    Submitted submitted = Submitted::Nothing;
 };
 
 struct Callback {
@@ -748,6 +753,8 @@ void ReadBlock(Voice& v, std::deque<Packet>::iterator at) {
         u.ring.insert(u.ring.end(), block, block + ptrdiff_t(kUnitBlock * v.channels));
         audio::AddTail(std::exchange(u.tail, {}), u.ring.end() - ptrdiff_t(kUnitBlock * v.channels));
         u.at += kUnitBlock;
+        // the end of a region is seen with the next block there is room for
+        if (p.play_end && u.at >= p.play_end && !(u.loops && u.at == u.loop_end)) return;
     }
     bool over = !Decode(v, p, next, u.at);
     if (u.loops && (u.loop_end ? u.at == u.loop_end : over && u.at > u.loop_start)) {
@@ -1338,6 +1345,7 @@ uint64_t FlushPackets(PPCContext& ctx, const Args& a) {
         v.line = {};
         v.unit = {};
         if (v.xma) v.xma->Restart();
+        v.submitted = Submitted::Nothing;
         return kOk;
     });
 }
@@ -1529,9 +1537,13 @@ uint64_t Discontinuity(PPCContext&, const Args& a) {
     });
 }
 
-uint32_t QueuePacket(Voice& v, const Packet& k, uint32_t flags) {
+uint32_t QueuePacket(Voice& v, const Packet& k, Submitted way, uint32_t flags) {
+    bool xma = v.type == kTypeXma;
     if (!k.buffer || !k.bytes) return kInvalidArg;
     if (v.packets.size() >= v.room) return kFull;
+    if (xma && v.submitted == Submitted::Nothing) v.submitted = way;
+    if (xma && v.submitted != way) return kNotImplemented;
+    if (v.packets.empty() && !xma && way == Submitted::Buffers) v.frame = k.play_begin;
     v.packets.push_back(k);
     v.dry = false;
     v.ending = (flags & kSubmitLast) != 0;
@@ -1564,7 +1576,7 @@ uint64_t SubmitPacket(PPCContext&, const Args& a) {
             k.loop_end = length ? k.loop_start + length : 0;
         }
         k.context = R32(p + kPacketContext);
-        return QueuePacket(v, k, flags);
+        return QueuePacket(v, k, Submitted::Packets, flags);
     });
 }
 
@@ -1582,9 +1594,11 @@ uint64_t SubmitBuffer(PPCContext&, const Args& a) {
         k.loop_end = R32(p + kBufferLoopEnd);
         k.play_begin = R32(p + kBufferPlayBegin);
         k.play_end = R32(p + kBufferPlayEnd);
+        // the XMA unit starts, loops and ends at its blocks
+        if (v.type == kTypeXma)
+            for (uint32_t* at : {&k.loop_start, &k.loop_end, &k.play_begin, &k.play_end}) *at -= *at % kUnitBlock;
         k.context = R32(p + kBufferPacketContext);
-        if (v.packets.empty()) v.frame = k.play_begin;
-        return QueuePacket(v, k, flags);
+        return QueuePacket(v, k, Submitted::Buffers, flags);
     });
 }
 

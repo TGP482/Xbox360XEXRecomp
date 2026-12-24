@@ -106,6 +106,7 @@ XAudioVoiceSlot_GetVoiceState = 0x30
 XAudioVoiceSlot_Stop = 0x3C
 XAudioVoiceSlot_SetVolume = 0x5C
 XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_SubmitBuffer = 0x24
 XAudioSourceSlot_GetPacketPosition = 0x3C
 XAudioSourceSlot_SetPacketPosition = 0x40
 XAudioSourceSlot_SetPacketLoopCount = 0x48

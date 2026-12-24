@@ -203,6 +203,7 @@ struct Effect {
 struct Chain {
     std::vector<Effect> effects;
     uint32_t out_channels = 0;
+    uint32_t frames = 0;  // the most its effects have room for
 };
 
 // a level over a pass, on its way from the last pass's to the one its voice is at now
@@ -307,7 +308,9 @@ struct Voice {
     uint32_t out_channels = 0;  // the chain's output, else the input's
     Filter filter;
     FilterState filter_state;
+    Filter told_filter;  // what the title is told, as the last pass had it
     std::vector<Send> sends;
+    bool cut = false;  // its last sends were refused
     std::vector<float> mix;  // what reached its input this pass
     bool fed = false;        // something did
     Line line;               // from its rate to its destination's
@@ -318,6 +321,7 @@ struct Voice {
     uint32_t callback = 0;
     float ratio = 1.0f;
     float max_ratio = 1.0f;
+    float told_ratio = 1.0f;
     bool started = false;
     bool runs = false;   // it was started as the pass began
     bool tails = false;  // stopped, but its effects ring out
@@ -549,6 +553,9 @@ uint32_t RegistrationFlags(PPCContext& ctx, uint32_t xapo) {
 // a pass at a rate
 uint32_t FramesAt(uint32_t rate) { return uint32_t(uint64_t(kPassFrames) * rate / kRate); }
 
+// room for a pass of an effect, whose voice may be sent to another rate later
+uint32_t EffectFrames(uint32_t rate) { return std::max(FramesAt(rate), kPassFrames); }
+
 // LockForProcess with one input and one output at the voice's rate, a pass at most; the parameters stay until unlock
 uint32_t LockEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
     fx.lock = mem::AllocSystem(2 * kLockBytes + 2 * kFormatBytes);
@@ -586,8 +593,8 @@ uint32_t OpenEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
     bool same = fx.in_channels == fx.out_channels;
     fx.in_place = (flags & kInPlaceRequired) || ((flags & kInPlaceSupported) && same);
     if (uint32_t hr = LockEffect(ctx, fx, rate)) return hr;
-    uint32_t in_bytes = FramesAt(rate) * fx.in_channels * 4;
-    uint32_t out_bytes = fx.in_place ? 0 : FramesAt(rate) * fx.out_channels * 4;
+    uint32_t in_bytes = EffectFrames(rate) * fx.in_channels * 4;
+    uint32_t out_bytes = fx.in_place ? 0 : EffectFrames(rate) * fx.out_channels * 4;
     fx.buffers = mem::AllocSystem(kSamplesAt + in_bytes + out_bytes, 128);
     uint32_t in = fx.buffers;
     uint32_t out = fx.buffers + kProcessBytes;
@@ -625,6 +632,7 @@ uint32_t PrepareChain(PPCContext& ctx, uint32_t chain, uint32_t channels, uint32
         in = fx.out_channels;
     }
     c->out_channels = in;
+    c->frames = EffectFrames(rate);
     out = std::move(c);
     return kOk;
 }
@@ -923,15 +931,14 @@ uint64_t SetOutputVoices(PPCContext&, const Args& a) {
         uint32_t rate = OutputRate(v);
         v.sends.swap(list);
         if (OutputRate(v) != rate) {
-            // the effects of a source are made for its rate
-            if (v.kind == Kind::Source && v.chain) {
-                v.sends.swap(list);
-                return kInvalidCall;
-            }
+            // the effects of a source are made for its rate; refused, it is not heard until it gets sends of that rate
+            v.cut = v.kind == Kind::Source && v.chain;
+            if (v.cut) return kInvalidCall;
             v.line = {};
             v.filter = {};  // the library loses it
             v.filter_state = {};
         }
+        v.cut = false;
         MixSends(v);
         if (v.kind == Kind::Submix) {
             std::erase(v.engine->order, &v);
@@ -1042,7 +1049,7 @@ uint64_t SetFilterParameters(PPCContext&, const Args& a) {
 uint64_t GetFilterParameters(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
-        WriteFilter(out, v.filter);
+        WriteFilter(out, v.told_filter);
         return kOk;
     });
 }
@@ -1054,7 +1061,7 @@ uint64_t SetOutputFilterParameters(PPCContext&, const Args& a) {
     uint32_t opset = a[3];
     return WithVoice(a[0], [&](Voice& v) {
         Send* s = FindSend(v, dest);
-        if (!s || !s->use_filter || !p) return kInvalidCall;
+        if (!s || !s->use_filter || !p) return kOk;
         s->filter = ReadFilter(p);
         SetMixed(v, *s, opset, true);
         return kOk;
@@ -1098,9 +1105,9 @@ uint64_t SetChannelVolumes(PPCContext&, const Args& a) {
     uint32_t volumes = a[2];
     uint32_t opset = a[3];
     return WithVoice(a[0], [&](Voice& v) {
-        if (channels != v.out_channels || !volumes) return kInvalidCall;
-        std::vector<float> list(channels);
-        for (uint32_t c = 0; c < channels; c++) list[c] = GF(volumes + c * 4);
+        if (!volumes) return kOk;
+        std::vector<float> list = v.channel_volumes;
+        for (uint32_t c = 0; c < channels && c < v.out_channels; c++) list[c] = GF(volumes + c * 4);
         if (std::exchange(v.channel_volumes, list) == list || (v.kind == Kind::Source && v.volume == 0)) return kOk;
         for (Send& s : v.sends) SetMixed(v, s, opset, false);
         return kOk;
@@ -1111,22 +1118,23 @@ uint64_t GetChannelVolumes(PPCContext&, const Args& a) {
     uint32_t channels = a[1];
     uint32_t out = a[2];
     return WithVoice(a[0], [&](Voice& v) {
-        for (uint32_t c = 0; c < channels && c < v.out_channels; c++) PF(out + c * 4, v.channel_volumes[c]);
+        if (channels != v.out_channels) return kOk;
+        for (uint32_t c = 0; c < channels; c++) PF(out + c * 4, v.channel_volumes[c]);
         return kOk;
     });
 }
 
-// (voice, destination, source channels, destination channels, levels, opset)
+// (voice, destination, source channels, destination channels, levels, opset): the voices' own channels count
 uint64_t SetOutputMatrix(PPCContext&, const Args& a) {
     uint32_t dest = a[1];
-    uint32_t src = a[2];
-    uint32_t dst = a[3];
     uint32_t levels = a[4];
     uint32_t opset = a[5];
     return WithVoice(a[0], [&](Voice& v) {
         Send* s = FindSend(v, dest);
         Voice* to = s ? Destination(v, *s) : nullptr;
-        if (!to || src != v.out_channels || dst != to->channels || !levels) return kInvalidCall;
+        if (!to || !levels) return kOk;
+        uint32_t src = v.out_channels;
+        uint32_t dst = to->channels;
         std::vector<float> matrix(size_t(src) * dst);
         for (uint32_t i = 0; i < matrix.size(); i++) matrix[i] = GF(levels + i * 4);
         if (MatrixOf(*s, src, dst) == matrix) return kOk;
@@ -1139,14 +1147,12 @@ uint64_t SetOutputMatrix(PPCContext&, const Args& a) {
 // (voice, destination, source channels, destination channels, levels out)
 uint64_t GetOutputMatrix(PPCContext&, const Args& a) {
     uint32_t dest = a[1];
-    uint32_t src = a[2];
-    uint32_t dst = a[3];
     uint32_t out = a[4];
     return WithVoice(a[0], [&](Voice& v) {
         Send* s = FindSend(v, dest);
         Voice* to = s ? Destination(v, *s) : nullptr;
-        if (!to || src != v.out_channels || dst != to->channels) return kOk;
-        const std::vector<float>& m = MatrixOf(*s, src, dst);
+        if (!to) return kOk;
+        const std::vector<float>& m = MatrixOf(*s, v.out_channels, to->channels);
         for (uint32_t i = 0; i < m.size(); i++) PF(out + i * 4, m[i]);
         return kOk;
     });
@@ -1177,12 +1183,10 @@ PPCFunc* const kVoiceSlots[] = {
 
 // Source voices (IXAudio2SourceVoice)
 
-// (voice, flags, opset)
+// (voice, no flags, opset)
 uint64_t Start(PPCContext&, const Args& a) {
-    uint32_t flags = a[1];
     uint32_t opset = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        if (flags) return kInvalidCall;
         Apply(v, opset, [](Voice& w) {
             w.started = true;
             w.tails = false;
@@ -1233,6 +1237,7 @@ Buffer ReadBuffer(const Voice& v, uint32_t p, uint32_t wma) {
     uint32_t loop_length = v.wma ? 0 : R32(p + kBufferLoopLength);
     b.loop_begin = v.wma ? b.play_begin : R32(p + kBufferLoopBegin);
     b.loop_end = loop_length ? b.loop_begin + loop_length : b.play_end;
+    if (b.loop_end <= b.play_begin) b.loops = 0;
     // the decoder starts and stops at its subframes
     if (v.xma)
         for (uint32_t* at : {&b.play_begin, &b.play_end, &b.loop_begin, &b.loop_end})
@@ -1252,10 +1257,10 @@ uint64_t SubmitSourceBuffer(PPCContext&, const Args& a) {
     uint32_t p = a[1];
     uint32_t wma = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        if (!p || v.buffers.size() >= kMaxQueued || (v.wma && !wma)) return kInvalidCall;
+        if (!p || (v.wma && !wma)) return kInvalidCall;
+        if (!kEarly && v.buffers.size() >= kMaxQueued) return kOutOfMemory;
         Buffer b = ReadBuffer(v, p, wma);
         if (!b.audio || !WholePackets(v, b, R32(p + kBufferBytes))) return kInvalidCall;
-        if (b.play_end <= b.play_begin) return kInvalidCall;
         if (v.buffers.empty()) v.position = b.play_begin;
         v.buffers.push_back(b);
         return kOk;
@@ -1349,9 +1354,10 @@ uint64_t SetFrequencyRatio(PPCContext&, const Args& a) {
     float ratio = float(a.Float(0));
     uint32_t opset = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        if (v.flags & kNoPitch) return kInvalidCall;
+        if (v.flags & kNoPitch) return kOk;
         float kept = std::clamp(ratio, kMinFrequencyRatio, v.max_ratio);
         Apply(v, opset, [=](Voice& w) { w.ratio = kept; });
+        if (kEarly && opset == kCommitNow) v.told_ratio = kept;
         return kOk;
     });
 }
@@ -1359,16 +1365,16 @@ uint64_t SetFrequencyRatio(PPCContext&, const Args& a) {
 uint64_t GetFrequencyRatio(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     return WithSource(a[0], [&](Voice& v) {
-        PF(out, v.ratio);
+        PF(out, v.told_ratio);
         return kOk;
     });
 }
 
-// (voice, rate): only with nothing queued
+// (voice, rate): a coded voice only with nothing queued
 uint64_t SetSourceSampleRate(PPCContext&, const Args& a) {
     uint32_t rate = a[1];
     return WithSource(a[0], [&](Voice& v) {
-        if (!v.buffers.empty() || !rate) return kInvalidCall;
+        if (!rate || (Coded(v) && !v.buffers.empty())) return kInvalidCall;
         v.rate = rate;
         if (v.xma) v.xma = std::make_unique<audio::XmaDecoder>(rate, v.channels);
         v.wma_format.rate = rate;
@@ -1784,7 +1790,7 @@ void RunEffects(Pass& pass, Pending& p) {
         if (sound::LoadEffects(p.voice, p.buf)) p.channels = uint32_t(p.buf.size() / p.frames);
         return;
     }
-    if (!p.chain) return;
+    if (!p.chain || p.frames > p.chain->frames) return;
     pass.lock.unlock();
     RunChain(pass.ctx, p);
     sound::SaveEffects(p.voice, p.buf);
@@ -1840,13 +1846,15 @@ void Rest(Send& s) {
 void Route(Voice& v, const Pending& p) {
     std::vector<float> filtered;
     uint32_t channels = p.channels;
+    if (v.cut) return;
     for (Send& s : v.sends) {
         Voice* to = Destination(v, s);
-        if (!to || FramesAt(to->rate) != p.frames) continue;
+        if (!to) continue;
         if (p.silent) {
             Rest(s);
             continue;
         }
+        uint32_t frames = std::min(p.frames, FramesAt(to->rate));  // as they come, whatever the voice's own rate
         const float* in = p.buf.data();
         if (s.use_filter) {
             filtered = p.buf;
@@ -1864,7 +1872,7 @@ void Route(Voice& v, const Pending& p) {
             Ramp level = {from[k], levels[k], p.frames, uneven};
             uint32_t c = k % channels;
             uint32_t d = k / channels;
-            for (uint32_t f = 0; f < p.frames; f++) to->mix[f * to->channels + d] += in[f * channels + c] * level.At(f);
+            for (uint32_t f = 0; f < frames; f++) to->mix[f * to->channels + d] += in[f * channels + c] * level.At(f);
         }
         if (!kEarly || changed) s.levels = std::move(levels);
     }
@@ -2217,6 +2225,8 @@ void ProcessEngine(Pass& pass, uint32_t engine) {
         std::fill(v->mix.begin(), v->mix.end(), 0.0f);
         v->fed = false;
         v->runs = v->started;
+        v->told_ratio = v->ratio;
+        v->told_filter = v->filter;
         for (Send& s : v->sends) s.turned = false;
         if (v->kind == Kind::Source) sources.insert(sources.begin(), g_voices[v->object]);
     }

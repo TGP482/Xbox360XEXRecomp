@@ -99,3 +99,5 @@ VertexInfo_Elements = 0x24
 # XAUDIO2_VOICE_DETAILS after its creation flags: active flags come first in this build, then channels and rate
 XAudio2_VoiceDetailsChannels = 0x8
 XAudio2_VoiceDetailsRate = 0xC
+# a level's ramp is whole fours of frames, and a mono voice's into a stereo one plays 6 7 8 9 of it as 8 9 8 9, and so on
+XAudio2_RampsByFour = 1

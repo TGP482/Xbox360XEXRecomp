@@ -855,6 +855,13 @@ XAM_EXPORT(0x33, NetDll_XNetStartup) {
 
 XAM_EXPORT(0x34, NetDll_XNetCleanup) { return 0; }
 
+// (id out): Live gives it when the console signs in there
+XAM_EXPORT(0x135, XNetLogonGetMachineID) {
+    constexpr uint32_t kNotSignedIn = 0x80151802;
+    W64(a[0], 0);
+    return kNotSignedIn;
+}
+
 // (caller): the title the network stack is started for
 XAM_EXPORT(0x136, XNetLogonGetTitleID) { return LoadedImage().title_id; }
 
@@ -904,6 +911,10 @@ XAM_EXPORT(0x39, NetDll_XNetXnAddrToInAddr) {
 }
 
 XAM_EXPORT(0x3A, NetDll_XNetServerToInAddr) { return kNetDown; }
+XAM_EXPORT(0x3B, NetDll_XNetTsAddrToInAddr) { return kNetDown; }
+
+// (caller, port): the port the console carries every title's system link traffic on; the host uses the title's own
+XAM_EXPORT(0x54, NetDll_XNetSetSystemLinkPort) { return 0; }
 
 // (caller, IN_ADDR, XNADDR out, key id out)
 XAM_EXPORT(0x3C, NetDll_XNetInAddrToXnAddr) {

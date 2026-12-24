@@ -71,6 +71,14 @@ XBDM_EXPORT(0x59, DmGetThreadInfoEx) {
     return kNoSuchThread;
 }
 
+// (enabled): the GPU's counters for a connected profiler
+XBDM_EXPORT(0x53, DmEnableGPUCounter) { return kNoError; }
+
+// captures for PIX on a connected PC: whether one began, which none does
+XBDM_EXPORT(0x85, PIXBeginCapture) { return 0; }
+XBDM_EXPORT(0x86, PIXCaptureGpuFrame) { return 0; }
+XBDM_EXPORT(0x88, PIXEndCapture) { return 0; }
+
 // (frame count, frames out)
 XBDM_EXPORT(0x52, DmCaptureStackBackTrace) { return kFailed; }
 

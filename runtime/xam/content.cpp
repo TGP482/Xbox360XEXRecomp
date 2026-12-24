@@ -301,39 +301,52 @@ void MountContent(uint32_t type, const std::string& host) {
     for (uint32_t user : {0u, kUserIndexNone}) kernel::MountFolder(kernel::TypeFolder(user, type), host);
 }
 
+namespace {
+
+// where every profile lists a type's packages
+fs::path SharedHost(uint32_t type) { return kernel::ResolvePath(kernel::TypeFolder(kUserIndexNone, type), 0); }
+
+bool InstallPackage(const std::vector<uint8_t>& data, const xex::PackageInfo& info) {
+    fs::path host = SharedHost(info.content_type);
+    if (!kernel::FindPackage(host, info.content_id).empty()) return true;
+    xex::Package package;
+    std::string error;
+    if (!package.Load(data, error)) {
+        LOGE("content: %s: %s", info.display_name.c_str(), error.c_str());
+        return false;
+    }
+    // written beside the type's folder and moved in whole, so a package cut short is installed again
+    fs::path part = host.parent_path() / (info.content_id + ".part");
+    std::error_code ec;
+    fs::remove_all(part, ec);
+    for (const xex::Package::File& file : package.files) {
+        std::string name = file.name;
+        std::replace(name.begin(), name.end(), '\\', '/');
+        fs::create_directories((part / name).parent_path(), ec);
+        std::ofstream(part / name, std::ios::binary)
+            .write(reinterpret_cast<const char*>(file.data.data()), std::streamsize(file.data.size()));
+    }
+    std::ofstream(part / kernel::kContentInfo) << info.display_name << "\n" << info.content_id << "\n";
+    fs::create_directories(host, ec);
+    fs::path folder = kernel::FreeFolder(host, info.display_name, info.content_id);
+    fs::rename(part, folder, ec);
+    LOGR("content: %s installed in %s", info.display_name.c_str(), folder.string().c_str());
+    return !ec;
+}
+
+}  // namespace
+
 void InstallContent(const std::string& dir) {
-    fs::path host = kernel::ResolvePath(kernel::TypeFolder(kUserIndexNone, xex::kMarketplaceContent), 0);
+    fs::path host = SharedHost(xex::kMarketplaceContent);
     if (host.empty()) return;
     for (const fs::path& path : xex::PackagesIn(dir)) {
         xex::PackageInfo info;
         bool ours = xex::ReadPackageInfo(path, info) && info.content_type == xex::kMarketplaceContent &&
                     info.title_id == kernel::LoadedImage().title_id;
         if (!ours || !kernel::FindPackage(host, info.content_id).empty()) continue;
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        std::vector<uint8_t> data(f ? size_t(f.tellg()) : 0);
-        f.seekg(0).read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()));
-        xex::Package package;
-        std::string error = "cannot be read";
-        if (!f || !package.Load(data, error)) {
-            LOGE("content: %s: %s", path.filename().string().c_str(), error.c_str());
-            continue;
-        }
-        // written beside the type's folder and moved in whole, so a package cut short is installed again
-        fs::path part = host.parent_path() / (info.content_id + ".part");
-        std::error_code ec;
-        fs::remove_all(part, ec);
-        for (const xex::Package::File& file : package.files) {
-            std::string name = file.name;
-            std::replace(name.begin(), name.end(), '\\', '/');
-            fs::create_directories((part / name).parent_path(), ec);
-            std::ofstream(part / name, std::ios::binary)
-                .write(reinterpret_cast<const char*>(file.data.data()), std::streamsize(file.data.size()));
-        }
-        std::ofstream(part / kernel::kContentInfo) << info.display_name << "\n" << info.content_id << "\n";
-        fs::create_directories(host, ec);
-        fs::path folder = kernel::FreeFolder(host, info.display_name, info.content_id);
-        fs::rename(part, folder, ec);
-        LOGR("content: %s installed in %s", info.display_name.c_str(), folder.string().c_str());
+        std::ifstream f(path, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), {});
+        InstallPackage(data, info);
     }
 }
 
@@ -358,3 +371,16 @@ void SplitContent(uint32_t type, const std::string& prefix, const std::string& h
 }
 
 }  // namespace xam
+
+namespace kernel {
+
+// (user, device, path, overlapped): a content package among the title's files, installed as a downloaded one
+XAM_EXPORT(0x26A, XamContentInstall) {
+    std::vector<uint8_t> data;
+    xex::PackageInfo info;
+    if (!ReadGameFile(ReadCString(a[2]), data)) return Complete(a[3], kErrorPathNotFound);
+    bool done = xex::ReadPackageInfo(data, info) && InstallPackage(data, info);
+    return Complete(a[3], done ? kErrorSuccess : kErrorFunctionFailed);
+}
+
+}  // namespace kernel

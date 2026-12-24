@@ -16,6 +16,7 @@ enum : uint32_t {
     kErrorInvalidParameter = 87,
     kErrorInsufficientBuffer = 122,
     kErrorAlreadyExists = 183,
+    kErrorIoIncomplete = 996,
     kErrorIoPending = 997,
     kErrorDeviceNotConnected = 1167,
     kErrorNotFound = 1168,
@@ -38,6 +39,7 @@ inline constexpr char kGamertag[] = "Player";  // the offline profile's
 // XOVERLAPPED: the result is written, the event set and the completion routine queued, before the call returns
 // ERROR_IO_PENDING; without one the result is the return value
 uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length = 0);
+uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length, uint32_t extended_error);
 
 // XamEnumerate hands out fixed size items in order
 struct Enumerator : kernel::Object {

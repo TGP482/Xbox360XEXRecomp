@@ -69,6 +69,7 @@ struct PackageInfo {
 
 bool IsPackage(const uint8_t* p, size_t size);  // by its magic
 bool ReadPackageInfo(const std::filesystem::path& path, PackageInfo& info);
+bool ReadPackageInfo(const std::vector<uint8_t>& package, PackageInfo& info);
 std::vector<std::filesystem::path> PackagesIn(const std::filesystem::path& dir);  // sorted by name
 // the arcade games in dir, and in the folders a console keeps them in: <title id>\000D0000
 std::vector<std::filesystem::path> ArcadeGamesIn(const std::filesystem::path& dir);

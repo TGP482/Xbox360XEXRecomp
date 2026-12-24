@@ -62,9 +62,15 @@ bool IsPackage(const uint8_t* p, size_t size) {
 }
 
 bool ReadPackageInfo(const std::filesystem::path& path, PackageInfo& info) {
-    uint8_t h[kDisplayName + kDisplayNameBytes] = {};
+    std::vector<uint8_t> header(kDisplayName + kDisplayNameBytes);
     std::ifstream f(path, std::ios::binary);
-    if (!f.read(reinterpret_cast<char*>(h), sizeof(h)) || !IsPackage(h, sizeof(h))) return false;
+    return f.read(reinterpret_cast<char*>(header.data()), std::streamsize(header.size())) &&
+           ReadPackageInfo(header, info);
+}
+
+bool ReadPackageInfo(const std::vector<uint8_t>& package, PackageInfo& info) {
+    const uint8_t* h = package.data();
+    if (package.size() < kDisplayName + kDisplayNameBytes || !IsPackage(h, package.size())) return false;
     info.content_type = Be32(h + kContentType);
     info.title_id = Be32(h + kTitleId);
     info.content_id.clear();

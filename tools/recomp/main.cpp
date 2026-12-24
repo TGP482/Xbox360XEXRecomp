@@ -245,9 +245,20 @@ static std::vector<std::string> LayoutKeys(const fs::path& xdk_dir, const Config
     return {keys.begin(), keys.end()};
 }
 
+// config/missed.txt, as the executable wrote it (runtime/cpu/dispatch.cpp)
+static void LoadMissed(const fs::path& path, Config& cfg) {
+    std::ifstream f(path);
+    uint32_t entry = 0;
+    uint32_t va = 0;
+    while (f >> std::hex >> entry >> va) cfg.missed.emplace(entry, va);
+}
+
 // overrides that analysis could not apply are config mistakes
 static bool CheckOverrides(const Analysis& an) {
     bool ok = true;
+    for (auto& [entry, va] : an.cfg.missed)
+        if (entry == an.img.entry && !an.functions.count(va))
+            std::fprintf(stderr, "missed.txt: %08X is not code, the game called a bad pointer\n", va);
     for (auto& [at, end] : an.cfg.function_ends)
         if (!an.functions.count(at) || (end && end <= at)) {
             std::fprintf(stderr, "[[function]] %08X: not decodable code or end not above it\n", at);
@@ -483,6 +494,7 @@ static bool BuildModule(const Config& title, const fs::path& xex_path, const fs:
     Config cfg;
     cfg.library = xex_path.filename().string();
     cfg.partitions = title.module_partitions;
+    cfg.missed = title.missed;
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return false;
@@ -513,6 +525,7 @@ int main(int argc, char** argv) {
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    LoadMissed(cfg_path.parent_path() / "missed.txt", cfg);
     if (module) return BuildModule(cfg, args[1], args[2]) ? 0 : 1;
     if (!cfg.releases.empty()) {
         if (xdk_dir.empty()) {

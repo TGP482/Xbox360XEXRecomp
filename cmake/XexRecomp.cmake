@@ -43,12 +43,20 @@ add_custom_target(xex_overrides
     BYPRODUCTS ${XEX_OVERRIDES}
     VERBATIM)
 
+# code the game reached that xex_recomp had missed, left beside the executable by the last run: config keeps it
+if(EXISTS ${CMAKE_BINARY_DIR}/missed.txt)
+    file(READ ${CMAKE_BINARY_DIR}/missed.txt missed)
+    file(APPEND ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt "${missed}")
+    file(REMOVE ${CMAKE_BINARY_DIR}/missed.txt)
+endif()
+
 # What the game needs to build its code on the player's PC (runtime/app/game_code.cpp), beside the executables: the
 # recompiler, clang and lld from the toolchain building this, the game's configs, the XDK layouts they include and the
 # headers the generated code includes
 set(XEX_COMPILER_DIR ${CMAKE_BINARY_DIR}/compiler)
 get_filename_component(XEX_LLVM_BIN ${CMAKE_CXX_COMPILER} DIRECTORY)
-file(GLOB XEX_GAME_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml)
+file(GLOB XEX_GAME_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt)
 set(XEX_COMPILER_HEADERS ${XEX_SDK_DIR}/runtime/cpu/ppc_ops.h ${XEX_SDK_DIR}/runtime/cpu/ppc_vmx.h
     ${XEX_SDK_DIR}/runtime/cpu/ppc_context.h)
 file(GLOB XEX_FREESTANDING_HEADERS CONFIGURE_DEPENDS ${XEX_SDK_DIR}/runtime/cpu/freestanding/*)
@@ -233,7 +241,8 @@ function(add_xex_image target xex config partitions game_dir)
         set(update_arg --update ${update_file})
     endif()
     xex_gen_sources(GEN_SOURCES ${GEN} ${partitions})
-    file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XEX_SDK_DIR}/xdk/*/*.toml)
+    file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
+         ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt ${XEX_SDK_DIR}/xdk/*/*.toml)
     get_filename_component(config_name ${config} NAME_WE)
     add_custom_command(
         OUTPUT ${GEN}/codegen.stamp

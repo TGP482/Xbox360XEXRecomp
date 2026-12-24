@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/app.h"
 #include "core/log.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
@@ -361,11 +363,19 @@ void LogGuestStack(PPCContext& ctx, int frames) {
 
 }  // namespace kernel
 
+// beside the executable, where the next build takes it from (cmake/XexRecomp.cmake); a title DLL has its own entry point
+static void RecordMissed(uint32_t target) {
+    const dispatch::Module* m = ModuleAt(target);
+    std::ofstream f(app::ExeDir() / "missed.txt", std::ios::app);
+    f << std::hex << (m ? m->entry : g_entry) << " " << target << "\n";
+    LOGE("%08X is in missed.txt now, build again to recompile it", target);
+}
+
 void ppc_icall(PPCContext& ctx, uint8_t* base, uint32_t target) {
     if (PPCFunc* f = dispatch::Find(target)) return f(ctx, base);
     if (PPCFunc* f = HostThunkFn(target)) return f(ctx, base);
     LOGE("indirect call to %08X has no recompiled function (lr %08X)", target, uint32_t(ctx.lr));
-    LOGE("add 0x%X to [functions] in the image's config/*.toml and rebuild", target);
+    if (dispatch::InCode(target)) RecordMissed(target);
     ppc_trap(ctx, target, "indirect call to unknown code");
 }
 

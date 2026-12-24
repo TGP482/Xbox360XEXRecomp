@@ -332,6 +332,8 @@ void Analysis::AddSeeds() {
         if (AddFunction(start)) functions[start].pdata_end = start + words * 4;
     }
     for (auto& [va, name] : cfg.functions) AddFunction(va);
+    for (auto& [entry, va] : cfg.missed)
+        if (entry == img.entry) AddFunction(va);
 }
 
 bool Analysis::AddFunction(uint32_t va) {

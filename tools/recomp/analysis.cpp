@@ -716,12 +716,13 @@ Uses UsesOf(const Analysis& an, uint32_t entry) {
 
 }  // namespace
 
-std::vector<HardwareUse> Analysis::HardwareUses(const std::set<uint32_t>& replaced) const {
+std::vector<HostNeed> Analysis::HostNeeds(const std::set<uint32_t>& replaced) const {
     constexpr int kPointers = 3;     // followed from a constant to a table of functions
     constexpr size_t kCallers = 3;
     std::unordered_map<uint32_t, Uses> uses;
     std::unordered_set<uint32_t> starts;  // of tables: one ends where the next begins
     for (auto& [entry, f] : functions) {
+        if (f.kind == Kind::Import) uses[entry] = {};
         if (f.kind != Kind::Code) continue;
         Uses& u = uses[entry] = UsesOf(*this, entry);
         starts.insert(u.constants.begin(), u.constants.end());
@@ -745,7 +746,7 @@ std::vector<HardwareUse> Analysis::HardwareUses(const std::set<uint32_t>& replac
             address = img.U32(address);
         }
     };
-    std::vector<HardwareUse> found;
+    std::vector<HostNeed> found;
     reach(img.entry, 0);
     for (size_t k = 0; k < reached.size(); k++) {
         uint32_t function = reached[k];
@@ -753,10 +754,11 @@ std::vector<HardwareUse> Analysis::HardwareUses(const std::set<uint32_t>& replac
         const Uses& u = uses.at(function);
         for (uint32_t target : u.calls) reach(target, function);
         for (uint32_t address : u.constants) follow(address, function);
-        if (!u.reg || cfg.overridden.count(function)) continue;
-        HardwareUse use{function, u.reg, {}};
-        for (uint32_t c = caller[function]; c && use.callers.size() < kCallers; c = caller[c]) use.callers.push_back(c);
-        found.push_back(use);
+        bool import = functions.at(function).kind == Kind::Import;
+        if ((!u.reg && !import) || cfg.overridden.count(function)) continue;
+        HostNeed need{function, u.reg, {}};
+        for (uint32_t c = caller[function]; c && need.callers.size() < kCallers; c = caller[c]) need.callers.push_back(c);
+        found.push_back(need);
     }
     return found;
 }

@@ -312,34 +312,72 @@ static void FindOverrides(const fs::path& src, const fs::path& cfg_path, Config&
     }
 }
 
+// the first argument of each use of a macro in the host's sources
+static std::set<std::string> MacroArguments(const fs::path& sources, const std::string& macro) {
+    std::set<std::string> arguments;
+    for (auto& e : fs::recursive_directory_iterator(sources)) {
+        if (e.path().extension() != ".cpp") continue;
+        std::ifstream f(e.path(), std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), {});
+        for (size_t at = text.find(macro); at != std::string::npos; at = text.find(macro, at + 1)) {
+            size_t argument = at + macro.size();
+            arguments.insert(text.substr(argument, text.find_first_of(",)", argument) - argument));
+        }
+    }
+    return arguments;
+}
+
 // the named functions the host's sources replace, whose recompiled bodies never run
 static std::set<uint32_t> ReplacedByHost(const fs::path& sources, const Config& cfg) {
     std::set<uint32_t> replaced;
-    for (auto& e : fs::directory_iterator(sources)) {
-        std::ifstream f(e.path(), std::ios::binary);
-        std::string text((std::istreambuf_iterator<char>(f)), {});
-        for (std::string macro : {"HLE_FUNC(", "PPC_FUNC(GUEST("})
-            for (size_t at = text.find(macro); at != std::string::npos; at = text.find(macro, at + 1)) {
-                size_t name = at + macro.size();
-                auto symbol = cfg.symbols.find(text.substr(name, text.find(')', name) - name));
-                if (symbol != cfg.symbols.end() && symbol->second) replaced.insert(symbol->second);
-            }
-    }
+    for (std::string macro : {"HLE_FUNC(", "PPC_FUNC(GUEST("})
+        for (const std::string& name : MacroArguments(sources, macro))
+            if (auto symbol = cfg.symbols.find(name); symbol != cfg.symbols.end() && symbol->second)
+                replaced.insert(symbol->second);
     return replaced;
 }
 
-static void ReportHardwareUses(const Analysis& an, const fs::path& xdk_dir) {
-    fs::path sources = xdk_dir.parent_path() / "runtime" / "xdk";
-    if (!fs::is_directory(sources)) return;  // the player's PC, which has no SDK
-    std::vector<HardwareUse> uses = an.HardwareUses(ReplacedByHost(sources, an.cfg));
-    if (uses.empty()) return;
-    std::fprintf(stderr, "library code that uses the console's hardware itself, the game crashes if it runs. Name its "
-                         "functions in [symbols]:\n");
-    for (const HardwareUse& use : uses) {
-        std::fprintf(stderr, "  %08X, %s %08X, called by", use.function,
-                     use.reg >> 16 == 0x7FEA ? "XMA decoder" : "GPU register", use.reg);
-        for (uint32_t c : use.callers) std::fprintf(stderr, " %08X", c);
-        std::fprintf(stderr, "\n");
+// library and ordinal
+static std::set<std::pair<std::string, uint32_t>> HostExports(const fs::path& sources) {
+    std::set<std::pair<std::string, uint32_t>> exports;
+    for (auto [macro, library] : {std::pair{"KERNEL_EXPORT(", "xboxkrnl.exe"}, std::pair{"XAM_EXPORT(", "xam.xex"},
+                                  std::pair{"XBDM_EXPORT(", "xbdm.xex"}})
+        for (const std::string& ordinal : MacroArguments(sources, macro)) exports.emplace(library, ParseAddr(ordinal));
+    return exports;
+}
+
+static void PrintCallers(const HostNeed& need) {
+    std::fprintf(stderr, ", called by");
+    for (uint32_t c : need.callers) std::fprintf(stderr, " %08X", c);
+    std::fprintf(stderr, "\n");
+}
+
+// what the game may reach that the host does not have
+static void ReportHostNeeds(const Analysis& an, const fs::path& xdk_dir) {
+    fs::path sources = xdk_dir.parent_path() / "runtime";
+    if (!fs::is_directory(sources / "xdk")) return;  // the player's PC, which has no SDK
+    std::vector<HostNeed> hardware;
+    std::vector<HostNeed> imports;
+    std::set<std::pair<std::string, uint32_t>> exports = HostExports(sources);
+    for (const HostNeed& need : an.HostNeeds(ReplacedByHost(sources, an.cfg))) {
+        const Function& f = an.functions.at(need.function);
+        if (need.reg) hardware.push_back(need);
+        else if (!exports.count({f.library, f.ordinal})) imports.push_back(need);
+    }
+    if (!hardware.empty())
+        std::fprintf(stderr, "library code that uses the console's hardware itself, the game crashes if it runs. Name "
+                             "its functions in [symbols]:\n");
+    for (const HostNeed& need : hardware) {
+        std::fprintf(stderr, "  %08X, %s %08X", need.function,
+                     need.reg >> 16 == 0x7FEA ? "XMA decoder" : "GPU register", need.reg);
+        PrintCallers(need);
+    }
+    if (!imports.empty())
+        std::fprintf(stderr, "console functions the SDK does not have yet, the game crashes if it calls one:\n");
+    for (const HostNeed& need : imports) {
+        const Function& f = an.functions.at(need.function);
+        std::fprintf(stderr, "  %s 0x%X", f.library.c_str(), f.ordinal);
+        PrintCallers(need);
     }
 }
 
@@ -591,7 +629,7 @@ int main(int argc, char** argv) {
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return 1;
-    ReportHardwareUses(an, xdk_dir);
+    ReportHostNeeds(an, xdk_dir);
     fs::create_directories(out_dir);
     std::ofstream list(out_dir / "overrides.txt");
     for (uint32_t va : cfg.overridden) list << std::hex << va << "\n";

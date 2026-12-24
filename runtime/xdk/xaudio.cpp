@@ -93,6 +93,7 @@ constexpr uint32_t kXmaStream = 0x08;
 constexpr uint32_t kXmaStreamBytes = 8;
 constexpr uint32_t kXmaStreamChannels = 0x04;
 constexpr uint32_t kSourceEffects = 0x44;
+constexpr uint32_t kSourceOutput = 0x48;
 // packet done callback fn({context, packet context, status}) and its context
 XDK_VALUE kSourceDoneCallback = XDK_XAudio_SourceDoneCallback;
 XDK_VALUE kSourceDoneContext = XDK_XAudio_SourceDoneContext;
@@ -1036,13 +1037,14 @@ uint32_t CreateSource(PPCContext& ctx, uint32_t init, uint32_t voice_out) {
     auto v = std::make_unique<Voice>();
     v->source = true;
     if (uint32_t hr = ReadFormat(*v, init)) return hr;
-    v->outputs = DefaultOutputs(v->channels);
     v->chain = MakeChain(ctx, R32(init + kSourceEffects), v->channels, v->channels);
     if (kSourceDoneCallback != xdk::kUnknown && kSourceDoneContext != xdk::kUnknown) {
         v->done_callback = R32(init + kSourceDoneCallback);
         v->done_context = R32(init + kSourceDoneContext);
     }
     std::lock_guard lock(g_lock);
+    uint32_t output = R32(init + kSourceOutput);
+    v->outputs = output ? ReadOutputs(output) : DefaultOutputs(v->channels);
     uint32_t h = NewHandle();
     if (!h) return kFail;
     v->handle = h;

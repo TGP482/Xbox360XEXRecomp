@@ -354,11 +354,13 @@ void Analysis::AddImports() {
 
 void Analysis::AddSeeds() {
     AddFunction(img.entry);
-    // .pdata: start, then prolog length in bits 0 to 7 and the length in instructions in bits 8 to 29
+    // .pdata: start, then prolog length in bits 0 to 7, the length in instructions in bits 8 to 29, handler in bit 31
     for (uint32_t p = img.pdata; p && p + 8 <= img.pdata + img.pdata_size; p += 8) {
         uint32_t start = img.U32(p);
         uint32_t words = img.U32(p + 4) >> 8 & 0x3FFFFF;
-        if (AddFunction(start)) functions[start].pdata_end = start + words * 4;
+        if (!AddFunction(start)) continue;
+        functions[start].pdata_end = start + words * 4;
+        functions[start].handler = img.U32(p + 4) >> 31;
     }
     for (auto& [va, name] : cfg.functions) AddFunction(va);
     for (auto& [entry, va] : cfg.missed)

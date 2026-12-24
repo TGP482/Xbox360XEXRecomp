@@ -15,6 +15,7 @@ uint32_t EntryPoint();
 bool InCode(uint32_t va);
 PPCFunc* Find(uint32_t guest);
 PPCFunc* Body(uint32_t index);  // a recompiled body by its place in the DLL's PPCBodies
+const PPCResumePoint* ResumePoint(uint32_t at);  // null when no exception goes on there
 uint32_t Symbol(uint32_t index);  // a config symbol's address by its place in the DLL's PPCSymbols
 PPCFunc* const* Table();  // for PPCContext::table
 PPCFunc* const* Imports();  // for PPCContext::imports

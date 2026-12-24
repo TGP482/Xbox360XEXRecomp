@@ -76,6 +76,7 @@ struct Function {
     uint16_t ordinal = 0;
     std::string library;  // imports: xboxkrnl.exe or xam.xex
     uint32_t pdata_end = 0;  // end of the .pdata range, 0 if none
+    bool handler = false;  // it has an exception handler
     std::vector<uint32_t> labels;  // more walk starts in its .pdata range, such as catch continuations
 };
 

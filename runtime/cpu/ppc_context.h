@@ -50,6 +50,15 @@ struct PPCImport {
     uint32_t ordinal;
 };
 
+// A place in a function an exception can go on at: after a __try block or a catch. resume is the function entered
+// there, at the one ctr names.
+struct PPCResumePoint {
+    uint32_t at;
+    uint32_t function;
+    PPCFunc* body;
+    PPCFunc* resume;
+};
+
 // produced by the recompiler, exported by the game code DLL
 extern "C" const PPCFuncMapping PPCFuncMappings[];
 extern "C" const PPCImport PPCImports[];  // index order of ppc_imports, library null at the end
@@ -60,6 +69,7 @@ extern "C" const uint32_t PPCImageEnd;
 extern "C" const uint32_t PPCEntryPoint;
 extern "C" PPCFunc* const PPCBodies[];  // each recompiled body, in the order the executable's stubs index
 extern "C" const uint8_t PPCExactCallees[];  // per mapping: calls rely on the body, so it must not be overridden
+extern "C" const PPCResumePoint PPCResumePoints[];  // in address order, at 0 at the end
 extern "C" const uint32_t PPCSymbols[];  // the addresses image_symbols.h names, as a title update moved them
 extern "C" const char PPCUpdate[];       // the SHA-1 of the title update package the code was built with, or ""
 extern "C" const uint32_t PPCLayout[];   // [xex] releases: the key count, then each XDK layout value by key

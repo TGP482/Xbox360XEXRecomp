@@ -81,12 +81,15 @@ private:
     std::map<uint32_t, Sync> label_out_;  // the same, gathered in this pass
     std::string body_;
     std::set<uint32_t> jumps_;  // calls to the CRT's setjmp, each with a host buffer
+    bool to_context_ = false;   // it takes r1 from a saved context, so its blr may not go back to its caller
+    std::vector<uint32_t> resume_at_;  // emitting the function entered at these, not at its start
     bool unknown_calls_ = false;
     std::vector<uint32_t> callees_;
     uint32_t callee_ = 0;         // the direct call on the line being emitted, stored and reloaded by its summary
     const RegSet* hook_regs_ = nullptr;  // the named registers of the hook call on the line being emitted
     std::set<uint32_t> reloads_;  // callees with a reload of their own in this function
     std::set<uint32_t> exact_called_;  // callees whose body the calls rely on, checked against overrides at start
+    std::map<uint32_t, uint32_t> resume_points_;  // where an exception can go on, to its function
     std::set<uint32_t> local_;         // small functions of other partitions the one being written holds a copy of
     size_t insn_count_ = 0;
     std::map<std::string, size_t> unimpl_;
@@ -125,6 +128,10 @@ private:
     const Summary* Exact(uint32_t target) const;
     bool BeginFunction(uint32_t entry);
     std::string EmitFunction(uint32_t entry);
+    std::vector<uint32_t> ResumePoints(uint32_t entry) const;
+    std::string EmitResume(uint32_t entry);
+    std::string ResumeTable() const;
+    bool LoadsContext() const;
     bool SmallBody(uint32_t entry) const;
     std::string EmitLocalCopy(uint32_t entry);
     std::string EmitImport(uint32_t entry, uint32_t slot);

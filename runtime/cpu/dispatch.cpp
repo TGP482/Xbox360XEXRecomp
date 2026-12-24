@@ -51,6 +51,8 @@ const PPCImport* g_import_list = nullptr;
 PPCFunc* const* g_bodies = nullptr;
 const uint8_t* g_exact = nullptr;
 const uint32_t* g_symbols = nullptr;
+const PPCResumePoint* g_resume_points = nullptr;
+size_t g_resume_count = 0;
 uint32_t g_entry = 0;
 
 #ifdef IMAGE_LAYOUT_KEYS
@@ -190,7 +192,10 @@ bool Load(const std::filesystem::path& dll) {
     g_bodies = reinterpret_cast<PPCFunc* const*>(GetProcAddress(m, "PPCBodies"));
     g_exact = reinterpret_cast<const uint8_t*>(GetProcAddress(m, "PPCExactCallees"));
     g_symbols = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "PPCSymbols"));
+    g_resume_points = reinterpret_cast<const PPCResumePoint*>(GetProcAddress(m, "PPCResumePoints"));
     if (!g_mappings || !g_import_list || !lo || !hi || !entry || !g_bodies || !g_exact || !g_symbols) return false;
+    if (!g_resume_points) return false;
+    while (g_resume_points[g_resume_count].at) g_resume_count++;
 #ifdef IMAGE_LAYOUT_KEYS
     if (!TakeLayout(reinterpret_cast<const uint32_t*>(GetProcAddress(m, "PPCLayout")))) return false;
 #endif
@@ -221,6 +226,13 @@ void Init() {
 }
 
 PPCFunc* Body(uint32_t index) { return g_bodies[index]; }
+
+const PPCResumePoint* ResumePoint(uint32_t at) {
+    const PPCResumePoint* end = g_resume_points + g_resume_count;
+    auto before = [](const PPCResumePoint& p, uint32_t va) { return p.at < va; };
+    const PPCResumePoint* p = std::lower_bound(g_resume_points, end, at, before);
+    return p != end && p->at == at ? p : nullptr;
+}
 
 uint32_t Symbol(uint32_t index) { return g_symbols[index]; }
 
@@ -315,7 +327,7 @@ uint32_t ExportAddress(Library lib, uint32_t ordinal) {
 
 // the callee gets a frame with its back chain and the stack argument slots, and the registers Args reads come back
 uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t count) {
-    constexpr uint32_t kLinkArea = 0x50;
+    constexpr uint32_t kLinkArea = 0x60;
     uint64_t saved_args[kRegisterArgs];
     std::memcpy(saved_args, &ctx.r[3], sizeof(saved_args));
     uint64_t saved_lr = ctx.lr;
@@ -324,6 +336,7 @@ uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t co
     uint32_t frame = (kLinkArea + stack_args * kStackSlot + 15) & ~15u;
     uint32_t sp = uint32_t(saved_sp) - frame;
     W32(sp, uint32_t(saved_sp));
+    W32(uint32_t(saved_sp) - 8, uint32_t(saved_lr));  // exceptions unwind on to the title code that called the host
     for (uint32_t i = 0; i < count; i++) {
         if (i < kRegisterArgs) {
             ctx.r[3 + i] = args[i];
@@ -333,7 +346,7 @@ uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t co
         W64(slot, args[i]);
     }
     ctx.r[1] = sp;
-    ctx.lr = 0;  // never a target: the callee's blr returns through the host stack
+    ctx.lr = 0;  // the callee's blr returns through the host stack, unwinding knows this frame by it
     ppc_icall(ctx, g_base, fn);
     uint64_t result = ctx.r[3];
     std::memcpy(&ctx.r[3], saved_args, sizeof(saved_args));

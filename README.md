@@ -138,7 +138,7 @@ Signatures only store the length and hashes of each function, never any library 
 ### Recompiler
 - **Automatic Function Search** - Finds the game's functions and switch tables for you, and adds any it missed once the game reaches them. Anything else it gets wrong can be corrected in the config with `[[function]]`, `[[switch]]` and `data_ranges`.
 - **Automatic XDK Setup** - Finds the Xbox 360 library functions in a new game and writes its config.
-- **Full CPU Support** - Translates the Xbox 360's integer, floating point, VMX and VMX128 instructions, with the same rounding as the console.
+- **Full CPU Support** - Translates the Xbox 360's integer, floating point, VMX and VMX128 instructions, with the same rounding as the console. C++ exceptions and the ones the game raises itself work as they do on the Xbox 360.
 - **Replaceable Functions** - Any function in the game can be replaced or hooked without editing the generated code.
 - **Faster Rebuilds** - Only files that changed are written again, so small config changes don't rebuild the whole game.
 - **No Game Code in Releases** - Releases ship without any of the game's code. The first start compiles it from the player's own copy.

@@ -409,6 +409,9 @@ bool CodeGen::EmitBranch(const Insn& i) {
                 unknown_calls_ = true;
                 Line(Fmt("\tif (%s) { uint32_t t = uint32_t(%s); %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }",
                          c.c_str(), Lr().c_str(), LrW().c_str(), i.addr + 4, CallPointer("t").c_str()));
+            } else if (to_context_) {
+                unknown_calls_ = true;
+                Line(Fmt("\tif (%s) { PPC_SPILL; ppc_resume(ctx, base); return; }", c.c_str()));
             } else {
                 Line(Fmt("\tif (%s) { PPC_SPILL; return; }", c.c_str()));
             }
@@ -505,12 +508,24 @@ void CodeGen::EmitPass(const std::vector<uint32_t>& body, bool entry_first) {
     unknown_calls_ = false;
     callees_.clear();
     reloads_.clear();
-    if (!entry_first) {
+    if (!resume_at_.empty()) {
+        for (uint32_t at : resume_at_) Flow(at);
+        reachable_ = false;
+    } else if (!entry_first) {
         Flow(entry_);
         reachable_ = false;
     }
     if (body.empty()) Line(Fmt("\tppc_trap(ctx, 0x%Xu, \"function was not decoded\");", entry_));
     EmitBody(body);
+}
+
+// the C++ runtime's way out of a catch block and the CRT's longjmp load r1 from the context they return to
+bool CodeGen::LoadsContext() const {
+    for (uint32_t va : body_set_) {
+        Insn i = an_.At(va);
+        if ((i.op == Op::ld || i.op == Op::lwz) && i.Rt() == 1 && i.Ra() != 1) return true;
+    }
+    return false;
 }
 
 // the function's labels; true when its body starts at its entry
@@ -521,6 +536,8 @@ bool CodeGen::BeginFunction(uint32_t entry) {
     const std::vector<uint32_t>& body = an_.Body(entry);
     body_set_ = std::set<uint32_t>(body.begin(), body.end());
     CollectLabels(body);
+    labels_.insert(resume_at_.begin(), resume_at_.end());
+    to_context_ = LoadsContext();
     bool entry_first = !body.empty() && body.front() == entry;
     if (!entry_first) labels_.insert(entry);
     return entry_first;
@@ -602,16 +619,49 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     // one function of thousands of labels takes clang minutes to optimise; more than the biggest seen to build quickly
     constexpr size_t kMaxOptimisedLabels = 1500;
     const char* kind = labels_.size() > kMaxOptimisedLabels ? "PPC_UNOPTIMISED_FUNC" : "PPC_FUNC";
-    out += Fmt("%s(__imp__%s) {\n", kind, name.c_str());
+    bool resume = !resume_at_.empty();
+    out += Fmt("%s(%s%s) {\n", kind, resume ? "resume_" : "__imp__", name.c_str());
     out += Declarations();
-    if (!entry_first) out += Fmt("\tgoto loc_%08X;\n", entry);
+    if (resume) {
+        out += "\tswitch (uint32_t(ctx.ctr)) {\n";
+        for (uint32_t at : resume_at_) out += Fmt("\tcase 0x%Xu: goto loc_%08X;\n", at, at);
+        out += "\tdefault: ppc_trap(ctx, uint32_t(ctx.ctr), \"entered where no exception goes on\");\n\t}\n";
+    } else if (!entry_first) {
+        out += Fmt("\tgoto loc_%08X;\n", entry);
+    }
     out += body_;
     out += "}\n#undef PPC_SPILL\n#undef PPC_RELOAD\n";
     for (uint32_t c : reloads_) out += Fmt("#undef PPC_RELOAD_%08X\n", c);
+    if (resume) return out + "\n";
     if (an_.cfg.trace.count(entry))
         out += Fmt("PPC_TRACED_FUNC(%s, __imp__%s, 0x%Xu)\n\n", name.c_str(), name.c_str(), entry);
     else
         out += Fmt("PPC_WEAK_FUNC(%s, __imp__%s)\n\n", name.c_str(), name.c_str());
+    return out;
+}
+
+// Where an exception can go on in a function with a handler: its code that the handler's tables or a catch block name.
+std::vector<uint32_t> CodeGen::ResumePoints(uint32_t entry) const {
+    const Function& f = an_.functions.at(entry);
+    if (module_ || !f.handler || f.kind != Kind::Code) return {};
+    std::vector<uint32_t> points;
+    for (uint32_t va : an_.Body(entry))
+        if (va != entry && an_.data_labels.count(va)) points.push_back(va);
+    return points;
+}
+
+// The function once more, entered at its resume points with the registers the context holds. The runtime unwinds the
+// host to the function's caller and calls this in its place, so the function itself does nothing for exceptions.
+std::string CodeGen::EmitResume(uint32_t entry) {
+    resume_at_ = ResumePoints(entry);
+    if (resume_at_.empty()) return "";
+    for (uint32_t at : resume_at_) resume_points_.emplace(at, entry);
+    size_t insn_count = insn_count_;
+    std::map<std::string, size_t> unimpl = unimpl_;
+    std::string out = EmitFunction(entry);
+    insn_count_ = insn_count;
+    unimpl_ = unimpl;
+    resume_at_.clear();
     return out;
 }
 

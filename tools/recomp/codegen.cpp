@@ -253,6 +253,7 @@ void CodeGen::WritePartitions(const std::vector<uint32_t>& funcs) {
         for (size_t k = first; k < next; k++) {
             auto slot = import_slots_.find(funcs[k]);
             text += slot != import_slots_.end() ? EmitImport(funcs[k], slot->second) : EmitFunction(funcs[k]);
+            text += EmitResume(funcs[k]);
         }
         local_.clear();
         WriteIfChanged(out_ / Fmt("ppc_recomp.%u.cpp", p), text);
@@ -277,6 +278,17 @@ std::string CodeGen::ImageTables(const std::vector<uint32_t>& funcs) const {
         s += Fmt("\t{\"%s\", %u},\n", f.library.c_str(), f.ordinal);
     }
     return s + "\t{nullptr, 0},\n};\n\n";
+}
+
+std::string CodeGen::ResumeTable() const {
+    std::string s;
+    std::set<uint32_t> functions;
+    for (auto& [at, f] : resume_points_)
+        if (functions.insert(f).second) s += Fmt("PPC_EXTERN_FUNC(resume_%s);\n", Sub(f).c_str());
+    s += "\nconst PPCResumePoint PPCResumePoints[] = {\n";
+    for (auto& [at, f] : resume_points_)
+        s += Fmt("\t{0x%Xu, 0x%Xu, __imp__%s, resume_%s},\n", at, f, Sub(f).c_str(), Sub(f).c_str());
+    return s + "\t{0, 0, nullptr, nullptr},\n};\n";
 }
 
 // the runtime fills in the host side of each import as it loads the DLL
@@ -315,7 +327,7 @@ void CodeGen::WriteMapping(const std::vector<uint32_t>& funcs, const std::vector
         s += Fmt("\nPPC_FUNC(__imp__sub_%08X) { ppc_trap(ctx, 0x%Xu, \"not in this image\"); }\n", f, f);
         s += Fmt("PPC_WEAK_FUNC(sub_%08X, __imp__sub_%08X)\n", f, f);
     }
-    s += "\n" + SymbolTable(absent);
+    s += "\n" + ResumeTable() + "\n" + SymbolTable(absent);
     WriteIfChanged(out_ / "ppc_func_mapping.cpp", s);
 }
 
@@ -326,7 +338,7 @@ void CodeGen::WriteDefs() const {
     std::vector<const char*> tables = {"PPCFuncMappings", "PPCImports", "PPCCodeBase", "PPCCodeEnd", "PPCImageBase",
                                        "PPCImageEnd", "PPCEntryPoint"};
     if (module_) tables.push_back("PPCModuleImports");
-    else tables.insert(tables.end(), {"PPCBodies", "PPCExactCallees", "PPCSymbols", "PPCUpdate"});
+    else tables.insert(tables.end(), {"PPCBodies", "PPCExactCallees", "PPCResumePoints", "PPCSymbols", "PPCUpdate"});
     for (const char* table : tables) exports += Fmt("    %s DATA\n", table);
     if (!an_.cfg.layout_keys.empty()) exports += "    PPCLayout DATA\n";
     WriteIfChanged(out_ / "exports.def", library + exports);

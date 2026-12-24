@@ -2136,6 +2136,55 @@ HLE_FUNC(D3DDevice_SetGammaRamp) {
 }
 #endif
 
+namespace {
+
+constexpr uint32_t kAcquire = 0xB1;  // KfAcquireSpinLock
+constexpr uint32_t kRelease = 0xB4;  // KfReleaseSpinLock
+
+// (ordinal, first two arguments): a kernel export as the library calls it, its result
+uint32_t CallExport(PPCContext& ctx, uint8_t* base, uint32_t ordinal, uint32_t a0, uint32_t a1) {
+    kernel::ExportFn fn = kernel::FindExport(kernel::Library::Kernel, ordinal);
+    if (!fn) return 0;
+    ctx.r[3] = a0;
+    ctx.r[4] = a1;
+    ctx.r[5] = 0;
+    fn(ctx, base);
+    return uint32_t(ctx.r[3]);
+}
+
+// the title's swap callback (7978 on) with {front buffer given, swaps, vertical blanks, blank last shown at, percent of
+// the refresh passed, blank to show at}; it may change the last
+void SwapCallback(PPCContext& ctx, uint32_t dev, bool front) {
+    constexpr uint32_t kRefreshTicks = 50000000 / 60;  // time base ticks between vertical blanks
+    XDK_VALUE kVblankCallback = XDK_Device_VblankCallback;
+    XDK_VALUE kFlips = XDK_Device_Swaps;
+    XDK_VALUE kCount = XDK_Device_VblankCount;
+    const uint32_t kCallback = kVblankCallback - 4;
+    const uint32_t kSwaps = kFlips - 4;
+    const uint32_t kTime = kCount + 4;  // the time base at the count
+    const uint32_t kShown = kCount + 8;
+    uint32_t swaps = R32(dev + kSwaps) + 1;
+    W32(dev + kSwaps, swaps);
+    uint32_t fn = R32(dev + kCallback);
+    if (!fn) return;
+    static uint32_t data = mem::AllocSystem(24);
+    uint32_t lock = dev + XDK_Device_VblankLock;
+    uint32_t irql = CallExport(ctx, kernel::g_base, kAcquire, lock, 0);
+    uint32_t count = R32(dev + kCount);
+    uint64_t passed = uint32_t(ppc_timebase()) - R32(dev + kTime);
+    W32(data, front);
+    W32(data + 4, swaps);
+    W32(data + 8, count);
+    W32(data + 12, R32(dev + kShown));
+    W32(data + 16, uint32_t(std::min<uint64_t>(passed * 100 / kRefreshTicks + 1, 100)));
+    W32(data + 20, count);
+    CallGuest(ctx, fn, {data});
+    W32(dev + kShown, R32(data + 20));
+    CallExport(ctx, kernel::g_base, kRelease, lock, irql);
+}
+
+}  // namespace
+
 // (device, front buffer texture, parameters)
 HLE_FUNC(D3DDevice_Swap) {
     app::WaitWhileUnfocused();
@@ -2154,6 +2203,7 @@ HLE_FUNC(D3DDevice_Swap) {
             Backend()->Present(front);
         }
     }
+    if (XDK_Device_FlipQueue != xdk::kUnknown) SwapCallback(ctx, a[0], a[1] != 0);
     app::Pace();
     return 0;
 }
@@ -2393,22 +2443,9 @@ void CallVblank(PPCContext& ctx, uint32_t fn, uint32_t count, uint32_t swaps) {
     if (uint32_t fn = R32(dev + kCallback)) CallVblank(ctx, fn, R32(dev + kCount), R32(dev + kSwaps));
 }
 
-// (ordinal, first two arguments): a kernel export as the library calls it, its result
-[[maybe_unused]] uint32_t CallExport(PPCContext& ctx, uint8_t* base, uint32_t ordinal, uint32_t a0, uint32_t a1) {
-    kernel::ExportFn fn = kernel::FindExport(kernel::Library::Kernel, ordinal);
-    if (!fn) return 0;
-    ctx.r[3] = a0;
-    ctx.r[4] = a1;
-    ctx.r[5] = 0;
-    fn(ctx, base);
-    return uint32_t(ctx.r[3]);
-}
-
 // a queue of 16 flips {front address, due count} with its read then write index after it (7978 on): due flips leave
 // it, one of no address ends the presentation wait; the display base the others set is the host's present
 [[maybe_unused]] void QueueVblank(PPCContext& ctx, uint8_t* base, uint32_t dev) {
-    constexpr uint32_t kAcquire = 0xB1;  // KfAcquireSpinLock
-    constexpr uint32_t kRelease = 0xB4;  // KfReleaseSpinLock
     constexpr uint32_t kSetEvent = 0x9D;  // KeSetEvent
     constexpr uint32_t kEntries = 16;
     XDK_VALUE kQueue = XDK_Device_FlipQueue;

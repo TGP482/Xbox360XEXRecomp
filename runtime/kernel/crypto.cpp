@@ -7,11 +7,11 @@ namespace crypto {
 namespace {
 
 struct Sha {
+    uint32_t bytes;
     uint32_t h[5];
-    uint64_t bytes;
     uint8_t buf[64];
 };
-static_assert(sizeof(Sha) <= 116, "must fit the console's SHA context");
+static_assert(sizeof(Sha) == 88, "the size of the console's XECRYPT_SHA_STATE");
 
 uint32_t Rol(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
 
@@ -66,7 +66,7 @@ void ShaUpdate(void* ctx, const uint8_t* data, size_t len) {
 void ShaFinal(void* ctx, uint8_t digest[20]) {
     Sha s;
     std::memcpy(&s, ctx, sizeof(s));
-    uint64_t bits = s.bytes * 8;
+    uint64_t bits = uint64_t(s.bytes) * 8;
     uint8_t pad = 0x80;
     ShaUpdate(&s, &pad, 1);
     uint8_t zero = 0;

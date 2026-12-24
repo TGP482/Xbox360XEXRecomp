@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "app/app.h"
+#include "kernel/crypto.h"
 #include "kernel/exports.h"
 
 namespace kernel {
@@ -675,6 +676,27 @@ KERNEL_EXPORT(0x155, KeTlsSetValue) {
     if (a[0] >= slots.size()) return 0;
     slots[a[0]] = a[1];
     return 1;
+}
+
+// SHA-1 in steps, its state kept in the title's own block
+
+KERNEL_EXPORT(0x18F, XeCryptShaInit) {
+    crypto::ShaInit(HostPtr(a[0]));
+    return kSuccess;
+}
+
+// (state, data, length)
+KERNEL_EXPORT(0x190, XeCryptShaUpdate) {
+    crypto::ShaUpdate(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+// (state, digest out, bytes of it wanted)
+KERNEL_EXPORT(0x191, XeCryptShaFinal) {
+    uint8_t digest[20];
+    crypto::ShaFinal(HostPtr(a[0]), digest);
+    std::memcpy(HostPtr(a[1]), digest, std::min<size_t>(a[2], sizeof(digest)));
+    return kSuccess;
 }
 
 // (config out): the host mixes the console's 5.1 master and folds it to the device, so the output is digital 5.1

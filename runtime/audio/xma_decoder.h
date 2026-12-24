@@ -20,6 +20,8 @@ public:
     void Packet(const uint8_t* packet, std::vector<int16_t>& pcm);
     // the next packet does not follow the last one: the frame left open is dropped
     void Jump();
+    // another sound begins, nothing of the last one is left
+    void Restart();
     // loop points are bits into a buffer: the number of the frame that starts there, in the buffer's first stream
     static uint32_t FrameAt(const uint8_t* buffer, uint32_t bytes, uint32_t bit);
 

@@ -49,12 +49,15 @@ bool Av::Load() {
     AV_LOAD(codec, avcodec_send_packet);
     AV_LOAD(codec, avcodec_receive_frame);
     AV_LOAD(codec, avcodec_flush_buffers);
+    AV_LOAD(codec, avcodec_default_get_buffer2);
     AV_LOAD(codec, av_packet_alloc);
     AV_LOAD(codec, av_packet_free);
     AV_LOAD(codec, av_new_packet);
     AV_LOAD(codec, av_packet_unref);
     AV_LOAD(util, av_frame_alloc);
     AV_LOAD(util, av_frame_free);
+    AV_LOAD(util, av_frame_ref);
+    AV_LOAD(util, av_frame_unref);
     AV_LOAD(util, av_channel_layout_default);
     AV_LOAD(util, av_mallocz);
     return ok;

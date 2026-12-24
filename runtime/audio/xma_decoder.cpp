@@ -3,7 +3,6 @@
 #include "audio/xma_decoder.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -55,6 +54,7 @@ void CopyBits(uint8_t* dst, uint32_t to, const uint8_t* src, uint32_t from, uint
 
 struct Stream {
     AVCodecContext* ctx = nullptr;
+    AVFrame* whole = nullptr;  // the frame being decoded, before libavcodec trims it
     uint32_t channels = 2;
     uint32_t next = 0;      // the packet number its next packet has
     uint32_t sequence = 0;  // of its WMA Pro packets
@@ -62,6 +62,18 @@ struct Stream {
     uint32_t open_bits = 0;
     std::vector<int16_t> pcm;  // decoded, its channels interleaved
 };
+
+// libavcodec keeps back a sound's first frame and the end of its last one, so the buffer it decodes into is held here
+int HoldBuffer(AVCodecContext* ctx, AVFrame* frame, int flags) {
+    const Av& av = *Libav();
+    int result = av.avcodec_default_get_buffer2(ctx, frame, flags);
+    if (result < 0) return result;
+    for (int c = 0; c < frame->ch_layout.nb_channels; c++)
+        std::memset(frame->extended_data[c], 0, size_t(frame->linesize[0]));
+    AVFrame* whole = static_cast<Stream*>(ctx->opaque)->whole;
+    av.av_frame_unref(whole);
+    return av.av_frame_ref(whole, frame);
+}
 
 // the console decoder has four rates, a stream at another decodes at the next one up
 uint32_t DecodeRate(uint32_t rate) {
@@ -111,7 +123,10 @@ XmaDecoder::Impl::Impl(uint32_t rate, uint32_t channels) {
 bool XmaDecoder::Impl::Open(Stream& s, uint32_t rate) {
     const AVCodec* codec = av->avcodec_find_decoder(AV_CODEC_ID_WMAPRO);
     s.ctx = codec ? av->avcodec_alloc_context3(codec) : nullptr;
-    if (!s.ctx) return false;
+    s.whole = av->av_frame_alloc();
+    if (!s.ctx || !s.whole) return false;
+    s.ctx->opaque = &s;
+    s.ctx->get_buffer2 = HoldBuffer;
     s.ctx->sample_rate = int(rate);
     av->av_channel_layout_default(&s.ctx->ch_layout, int(s.channels));
     s.ctx->block_align = kWmaPacketBytes;
@@ -130,7 +145,10 @@ bool XmaDecoder::Impl::Open(Stream& s, uint32_t rate) {
 
 void XmaDecoder::Impl::Close() {
     if (!av) return;
-    for (Stream& s : streams) av->avcodec_free_context(&s.ctx);
+    for (Stream& s : streams) {
+        av->avcodec_free_context(&s.ctx);
+        av->av_frame_free(&s.whole);
+    }
     av->av_packet_free(&packet);
     av->av_frame_free(&frame);
     av = nullptr;
@@ -154,13 +172,13 @@ void XmaDecoder::Impl::Walk(Stream& s, const uint8_t* data) {
     bool more = taken == continued;
     if (!continued) s.open_bits = 0;
     if (s.open_bits) Keep(s, data, kHeaderBits, taken);
-    if (s.open_bits && taken == continued) {
-        Decode(s, s.open.data(), 0, s.open_bits);
-        s.open_bits = 0;
-    }
+    // a packet no frame starts in has the most the field holds, the frame's length says whether it ends there
+    uint32_t length = s.open_bits ? ReadBits(s.open.data(), 0, kLengthBits) : 0;
+    if (length && length <= s.open_bits) Decode(s, s.open.data(), 0, length);
+    if (more || length <= s.open_bits) s.open_bits = 0;
     while (more && at < kPacketBits) {
         uint32_t left = kPacketBits - at;
-        uint32_t length = left > kLengthBits ? ReadBits(data, at, kLengthBits) : 0;
+        length = left > kLengthBits ? ReadBits(data, at, kLengthBits) : 0;
         if (length <= kLengthBits || length > left) break;
         Decode(s, data, at, length);
         more = Bit(data, at + length - 1);
@@ -178,7 +196,7 @@ void XmaDecoder::Impl::Keep(Stream& s, const uint8_t* data, uint32_t from, uint3
     s.open_bits += count;
 }
 
-// one whole frame, always 512 samples a channel: silence where libavcodec gives fewer, its first frame or a trimmed end
+// one whole frame, always 512 samples a channel, silence where libavcodec fails
 void XmaDecoder::Impl::Decode(Stream& s, const uint8_t* bits, uint32_t at, uint32_t length) {
     size_t before = s.pcm.size();
     bool fits = kWmaHeaderBits + length <= uint32_t(kWmaPacketBytes) * 8;
@@ -188,28 +206,30 @@ void XmaDecoder::Impl::Decode(Stream& s, const uint8_t* bits, uint32_t at, uint3
         // the frame's last bit stays 0: no more frames in this packet
         CopyBits(packet->data, kWmaHeaderBits, bits, at, length - 1);
         if (av->avcodec_send_packet(s.ctx, packet) == 0) {
-            while (av->avcodec_receive_frame(s.ctx, frame) == 0) Append(s);
+            while (av->avcodec_receive_frame(s.ctx, frame) == 0) continue;
         }
+        if (s.whole->nb_samples) Append(s);
+        av->av_frame_unref(s.whole);
         av->av_packet_unref(packet);
     }
-    size_t whole = before + size_t(kFrameSamples) * s.channels;
-    if (s.pcm.size() < whole) s.pcm.resize(whole);
+    s.pcm.resize(before + size_t(kFrameSamples) * s.channels);
 }
 
 // planar float to interleaved 16 bit
 void XmaDecoder::Impl::Append(Stream& s) const {
-    if (frame->format != AV_SAMPLE_FMT_FLTP) {
+    const AVFrame& whole = *s.whole;
+    if (whole.format != AV_SAMPLE_FMT_FLTP) {
         static bool logged = false;
-        if (!std::exchange(logged, true)) LOGE("XMA: the decoder gave sample format %d", frame->format);
+        if (!std::exchange(logged, true)) LOGE("XMA: the decoder gave sample format %d", whole.format);
         return;
     }
-    int planes = frame->ch_layout.nb_channels;
+    int planes = whole.ch_layout.nb_channels;
     size_t at = s.pcm.size();
-    s.pcm.resize(at + size_t(frame->nb_samples) * s.channels);
-    for (int i = 0; i < frame->nb_samples; i++) {
+    s.pcm.resize(at + size_t(whole.nb_samples) * s.channels);
+    for (int i = 0; i < whole.nb_samples; i++) {
         for (uint32_t c = 0; c < s.channels; c++) {
-            const float* plane = reinterpret_cast<const float*>(frame->extended_data[std::min(int(c), planes - 1)]);
-            s.pcm[at++] = int16_t(std::clamp(std::round(plane[i] * 32768.0f), -32768.0f, 32767.0f));
+            const float* plane = reinterpret_cast<const float*>(whole.extended_data[std::min(int(c), planes - 1)]);
+            s.pcm[at++] = ToInt16(plane[i]);
         }
     }
 }
@@ -234,6 +254,15 @@ void XmaDecoder::Packet(const uint8_t* data, std::vector<int16_t>& pcm) {
     Impl& d = *impl_;
     d.Walk(d.Owner(ReadBits(data, kSkipAt, kSkipBits)), data);
     d.Interleave(pcm);
+}
+
+void XmaDecoder::Restart() {
+    Impl& d = *impl_;
+    for (Stream& s : d.streams) {
+        s.next = d.packets + uint32_t(&s - d.streams.data());
+        s.open_bits = 0;
+        if (d.av) d.av->avcodec_flush_buffers(s.ctx);
+    }
 }
 
 void XmaDecoder::Jump() {

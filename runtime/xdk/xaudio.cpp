@@ -1386,6 +1386,7 @@ uint64_t FlushPackets(PPCContext& ctx, const Args& a) {
         v.xma_packet = 0;
         v.pcm.clear();
         v.xma_ready = false;
+        if (v.xma) v.xma->Restart();
         return kOk;
     });
     RunDone(ctx, done);

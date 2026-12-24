@@ -1155,6 +1155,7 @@ uint64_t FlushSourceBuffers(PPCContext&, const Args& a) {
         v.buffers.resize(keep);
         v.fresh |= !keep;
         if (!keep) ResetDecoder(v);
+        if (!keep && v.xma) v.xma->Restart();
         return kOk;
     });
 }

@@ -100,3 +100,6 @@ VertexInfo_Elements = 0x24
 # it to CreateSubmixVoice), no active flags yet
 XAudio2_VoiceDetailsChannels = 0x4
 XAudio2_VoiceDetailsRate = 0x8
+# the first XAudio2: what a flush drops, when a changed level counts, XMA ends and the reported buffer follow its own rules
+# (measured on this title's library as recompiled code)
+XAudio2_Early = 1

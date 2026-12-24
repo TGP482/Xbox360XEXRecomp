@@ -49,6 +49,7 @@ constexpr uint32_t kPassFrames = sound::kFrame;
 constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front right, centre, LFE, back left, back right
 constexpr uint32_t kMasterChannelMask = 0x3F;
 XDK_VALUE kRampsByFour = XDK_XAudio2_RampsByFour;
+XDK_VALUE kEarly = XDK_XAudio2_Early;
 constexpr uint32_t kRampFrames = 48;  // at 48 kHz, a level reaches a new value over a pass's first frames
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
 constexpr int kEnginePriority = 15;  // as XAudio's own thread
@@ -255,6 +256,9 @@ struct Send {
     std::vector<float> matrix;  // destination channel major: matrix[dst * source channels + src]
     std::vector<float> mixed;   // with the volumes, as the last change of any of them that is in force had them all
     std::vector<float> levels;  // mixed as it was last heard, empty before
+    bool changed = false;       // mixed did since the last pass
+    bool turned = false;        // so did a volume in it
+    bool first = false;         // made before the engine's first pass
 };
 
 // a submitted XAUDIO2_BUFFER, in frames from the start of its audio
@@ -285,6 +289,7 @@ struct Unit {
     uint32_t looped = 0;  // since the last pass
     bool finished = false;  // the buffer's late samples are in as well
     std::vector<int16_t> tail;  // of a loop's end, over the next block
+    uint32_t copied = 0;  // frames at its front that the early library has out of it already
 };
 
 struct Voice {
@@ -321,6 +326,7 @@ struct Voice {
     uint32_t position = 0;  // in the current buffer, frames
     uint64_t played = 0;    // since the last end of stream, as the last pass left it
     uint32_t taken = 0;     // more in this pass
+    uint32_t context = 0;   // of the buffer the last pass ended in
     bool stream_over = false;
     // XMA and WMA: the buffer being read, decoded from its start and kept for its loops
     std::unique_ptr<audio::XmaDecoder> xma;
@@ -352,6 +358,7 @@ struct Engine {
     uint32_t refs = 1;
     bool started = true;  // the library's Initialize starts it
     Voice* master = nullptr;
+    bool ran = false;           // it had a pass
     std::vector<Voice*> order;  // as they were made, a submix as it got its last sends
     std::vector<uint32_t> callbacks;
     std::vector<Deferred> deferred;
@@ -369,6 +376,15 @@ std::recursive_mutex g_pass_lock;
 std::recursive_mutex g_callback_lock;
 std::once_flag g_started;
 thread_local bool t_in_pass = false;  // the title's code runs within the mixer's pass
+
+// the mixer's pass: g_lock is let go around the title's code, which may call the engine and drop its voices
+struct Pass {
+    PPCContext& ctx;
+    std::unique_lock<std::mutex>& lock;
+    bool mixing = true;  // not a call of the title's that has callbacks of its own
+};
+
+void EndFlushed(Pass& pass, Voice& v);
 
 Engine* FindEngine(uint32_t object) {
     auto it = g_engines.find(object);
@@ -736,7 +752,9 @@ uint32_t OutputRate(const Voice& v) {
 bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
     out.clear();
     if (!sends) {
-        out.emplace_back().id = ++g_sends;
+        Send& s = out.emplace_back();
+        s.id = ++g_sends;
+        s.first = !v.engine->ran;
         return true;
     }
     uint32_t n = R32(sends + kSendsCount);
@@ -747,6 +765,7 @@ bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
         if (!to || to == &v || to->kind == Kind::Source || to->engine != v.engine) return false;
         Send s;
         s.id = ++g_sends;
+        s.first = !v.engine->ran;
         s.voice = to == v.engine->master ? 0 : to->object;
         s.use_filter = (R32(d + kSendFlags) & kSendUseFilter) != 0;
         out.push_back(std::move(s));
@@ -861,10 +880,16 @@ const std::vector<float>& Levels(const Voice& v, Send& s, const Voice& to) {
 void SetMixed(Voice& v, Send& s, uint32_t opset, bool in_pass) {
     Voice* to = Destination(v, s);
     if (!to) return;
+    if (kEarly && opset == kCommitNow && s.first) {
+        // the early library's change of a volume waits for the pass, and a matrix set after it for the next change
+        if (in_pass && s.turned) return;
+        s.turned = !in_pass;
+    }
     auto apply = [id = s.id, m = MixedLevels(v, s, *to), f = s.filter](Voice& w) {
         auto t = std::find_if(w.sends.begin(), w.sends.end(), [&](const Send& k) { return k.id == id; });
         if (t == w.sends.end()) return;
         t->mixed = m;
+        t->changed = true;
         t->filter_now = f;
     };
     if (opset == kCommitNow && t_in_pass && !in_pass) v.engine->next.push_back({opset, v.object, apply});
@@ -1261,14 +1286,24 @@ void BeginQueue(Voice& v) {
 
 // a running voice keeps the buffer it plays and those the XMA unit has, which gets the first one as it is submitted;
 // the others stay in its queue until the next pass begins
-uint64_t FlushSourceBuffers(PPCContext&, const Args& a) {
-    return WithSource(a[0], [](Voice& v) {
+uint64_t FlushSourceBuffers(PPCContext& ctx, const Args& a) {
+    std::shared_ptr<Voice> now;
+    uint64_t hr = WithSource(a[0], [&](Voice& v) {
         for (Buffer& b : v.buffers) {
             bool held = b.started || (v.xma && &b == &v.buffers.front());
-            b.flushed = !held || !v.started;
+            // the early library's voice plays what it has on until the pass that sees it stopped
+            b.flushed = !held || !(kEarly && (!v.xma || b.read) ? v.runs : v.started);
         }
+        if (kEarly && v.xma) now = g_voices[v.object];
         return kOk;
     });
+    if (now) {
+        // the early library ends an XMA voice's in the call
+        std::unique_lock lock(g_lock);
+        Pass pass{ctx, lock, false};
+        EndFlushed(pass, *now);
+    }
+    return hr;
 }
 
 // the last buffer queued ends the stream
@@ -1296,8 +1331,12 @@ uint64_t GetState(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     uint32_t flags = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        W32(out + kStateContext, v.buffers.empty() ? 0 : v.buffers.front().context);
-        W32(out + kStateQueued, uint32_t(v.buffers.size()));
+        // the early library names the buffer its XMA unit reads
+        auto now = kEarly ? Unread(v) : v.buffers.begin();
+        uint32_t context = now == v.buffers.end() ? 0 : now->context;
+        W32(out + kStateContext, kEarly && !v.xma ? v.context : context);
+        auto gone = [&](const Buffer& b) { return kEarly && b.flushed && !v.runs; };
+        W32(out + kStateQueued, uint32_t(v.buffers.size() - std::count_if(v.buffers.begin(), v.buffers.end(), gone)));
         if (flags & kNoSamplesPlayed) return kOk;
         W32(out + kStateSamples, uint32_t(v.played >> 32));
         W32(out + kStateSamples + 4, uint32_t(v.played));
@@ -1705,7 +1744,7 @@ void RunFilter(const Filter& f, FilterState& st, float* buf, uint32_t channels, 
 // in single precision
 bool Coarse(const Voice& v) {
     uint32_t own = v.kind == Kind::Source && v.sample == Sample::Signed16 ? 2 : 1;
-    return v.channels > own;
+    return kEarly ? own == 1 || v.channels > 1 : v.channels > own;
 }
 
 // frames of a voice's line from next(frame), which gives the next input frame
@@ -1734,16 +1773,11 @@ void Resample(Voice& v, double step, uint32_t channels, uint32_t frames, float* 
 // the voice's input this pass after its filter, as XAudio2 filters before the effects
 Pending Take(Voice& v, std::vector<float> buf, uint32_t rate, bool silent) {
     uint32_t frames = FramesAt(rate);
-    if (v.kind != Kind::Master && (v.flags & kUseFilter))
+    bool rests = kEarly && v.kind == Kind::Source && !v.runs;  // its effects ring out, the filter's state stays
+    if (v.kind != Kind::Master && (v.flags & kUseFilter) && !rests)
         RunFilter(v.filter, v.filter_state, buf.data(), v.channels, frames);
     return {v.object, v.chain, v.effects, std::move(buf), v.channels, frames, silent};
 }
-
-// the mixer's pass: g_lock is let go around the title's code, which may call the engine and drop its voices
-struct Pass {
-    PPCContext& ctx;
-    std::unique_lock<std::mutex>& lock;
-};
 
 void RunEffects(Pass& pass, Pending& p) {
     if (sound::g_remixing) {
@@ -1770,9 +1804,9 @@ void Tell(Pass& pass, const Voice& v, uint32_t slot, uint32_t arg) {
     if (!callback || sound::g_remixing) return;
     if (slot != kOnVoicePassStart && slot != kOnVoicePassEnd) sound::Told(NameOf(slot), callback, {arg});
     pass.lock.unlock();
-    t_in_pass = true;
+    bool within = std::exchange(t_in_pass, t_in_pass || pass.mixing);
     CallGuest(pass.ctx, R32(R32(callback) + slot), {callback, arg});
-    t_in_pass = false;
+    t_in_pass = within;
     pass.lock.lock();
 }
 
@@ -1797,7 +1831,8 @@ void Convert(Voice& v, Pending& p, uint32_t rate) {
 // nothing goes there: its filter starts afresh, and its next levels are not reached from the last ones
 void Rest(Send& s) {
     s.state = {};
-    s.levels.clear();
+    s.changed = false;
+    if (!kEarly) s.levels.clear();
 }
 
 // the pass through each send's filter and matrix into its destination's input; the volume of a submix or of the
@@ -1821,14 +1856,17 @@ void Route(Voice& v, const Pending& p) {
         bool uneven = kRampsByFour && channels == 1 && to->channels == 2 && !to->fed;
         to->fed = true;
         std::vector<float> levels = Levels(v, s, *to);
+        bool changed = std::exchange(s.changed, false);
         if (s.levels.size() != levels.size()) s.levels = levels;
+        // the early library's levels move with a change right before this pass alone, from where the last such one led
+        const std::vector<float>& from = kEarly && !changed ? levels : s.levels;
         for (uint32_t k = 0; k < levels.size(); k++) {
-            Ramp level = {s.levels[k], levels[k], p.frames, uneven};
+            Ramp level = {from[k], levels[k], p.frames, uneven};
             uint32_t c = k % channels;
             uint32_t d = k / channels;
             for (uint32_t f = 0; f < p.frames; f++) to->mix[f * to->channels + d] += in[f * channels + c] * level.At(f);
         }
-        s.levels = std::move(levels);
+        if (!kEarly || changed) s.levels = std::move(levels);
     }
 }
 
@@ -1958,7 +1996,10 @@ void ReadAhead(Voice& v) {
     Unit& u = v.unit;
     auto b = Unread(v);
     if (b == v.buffers.end() || !b->started) return;
-    auto full = [&] { return u.ring.size() + kUnitBlock * v.channels > u.blocks * kUnitBlock; };
+    auto full = [&] {
+        size_t copied = std::min(size_t(u.copied) * v.channels, u.ring.size());
+        return u.ring.size() - copied + kUnitBlock * v.channels > u.blocks * kUnitBlock;
+    };
     while (!b->read) {
         uint32_t end = u.loops ? b->loop_end : b->play_end;
         if (u.at < end && Decode(v, *b, u.at)) {
@@ -2020,7 +2061,8 @@ void NextRead(Pass& pass, Voice& v, float* frame) {
     }
     v.taken++;
     std::find_if(v.buffers.begin(), v.buffers.end(), [](const Buffer& b) { return b.left != 0; })->left--;
-    EndRead(pass, v);
+    if (u.copied) u.copied--;
+    if (!kEarly || u.ring.empty()) EndRead(pass, v);
 }
 
 // single precision, as the library's
@@ -2054,6 +2096,12 @@ void RenderSource(Pass& pass, Voice& v, std::vector<float>& out) {
     double step = StepOf(v);
     uint32_t frames = FramesAt(OutputRate(v));
     KeepAhead(v);
+    // the early library copies a pass at the highest ratio from the ring once it runs short, and only then sees ends
+    if (kEarly && v.xma && v.unit.copied < InputFrames(v)) {
+        EndRead(pass, v);
+        uint32_t most = std::max(InputFrames(v), uint32_t(kPassFrames * v.rate * v.max_ratio / kRate) + 1);
+        v.unit.copied = std::min(most, uint32_t(v.unit.ring.size() / v.channels));
+    }
     uint32_t taken = 0;
     auto next = [&](float* frame) {
         taken++;
@@ -2103,8 +2151,9 @@ std::vector<uint32_t> SubmixOrder(const Engine& e) {
 // a voice without input: its filters and line start afresh, and only its effects run on
 bool Rests(Voice& v) {
     v.fresh = true;
-    v.line = {};
-    v.filter_state = {};
+    if (!kEarly) v.line = {};
+    for (auto* frame : {&v.line.from, &v.line.to}) std::fill(frame->begin(), frame->end(), 0.0f);  // its place stays
+    if (v.runs || v.kind != Kind::Source || !kEarly) v.filter_state = {};
     if (v.chain || sound::HasEffects(v.object)) return false;
     for (Send& s : v.sends) Rest(s);
     return true;
@@ -2116,9 +2165,9 @@ void EndFlushed(Pass& pass, Voice& v) {
     auto flushed = [](const Buffer& b) { return b.flushed; };
     bool all = !v.buffers.empty() && (v.buffers.front().flushed || v.buffers.back().flushed) && !v.xma;
     for (;;) {
-        // those the XMA unit is through with go last
+        // those the XMA unit is through with go last, but not in the early library
         auto b = std::find_if(v.buffers.begin(), v.buffers.end(), [](const Buffer& k) { return k.flushed && !k.read; });
-        if (b == v.buffers.end()) b = std::find_if(v.buffers.begin(), v.buffers.end(), flushed);
+        if (kEarly || b == v.buffers.end()) b = std::find_if(v.buffers.begin(), v.buffers.end(), flushed);
         if (b == v.buffers.end()) return;
         bool first = b == v.buffers.begin();
         uint32_t context = b->context;
@@ -2150,6 +2199,7 @@ void RunSource(Pass& pass, Voice& v) {
         if (v.xma) v.taken = 0;  // what followed in this pass does not count
     }
     v.played += std::exchange(v.taken, 0);
+    if (v.runs) v.context = v.buffers.empty() || !v.buffers.front().started ? 0 : v.buffers.front().context;
     Tell(pass, v, kOnVoicePassEnd, 0);
     if (silent && Rests(v)) return;
     Finish(pass, Take(v, std::move(buf), rate, silent));
@@ -2160,12 +2210,14 @@ void RunSource(Pass& pass, Voice& v) {
 void ProcessEngine(Pass& pass, uint32_t engine) {
     Engine* e = FindEngine(engine);
     if (!e) return;
+    e->ran = true;
     std::vector<std::shared_ptr<Voice>> sources;
     for (Voice* v : e->order) {
         // what reaches a submix after it ran, from a later stage, is not heard
         std::fill(v->mix.begin(), v->mix.end(), 0.0f);
         v->fed = false;
         v->runs = v->started;
+        for (Send& s : v->sends) s.turned = false;
         if (v->kind == Kind::Source) sources.insert(sources.begin(), g_voices[v->object]);
     }
     for (const auto& v : sources) EndFlushed(pass, *v);
@@ -2435,7 +2487,7 @@ Voice& PlaceVoice(uint32_t object) {
 
 void Fields(sound::State& s, FilterState& f) { s(f.low, f.band); }
 void Fields(sound::State& s, Line& l) { s(l.from, l.to, l.at, l.primed); }
-void Fields(sound::State& s, Unit& u) { s(u.ring, u.blocks, u.at, u.loops, u.looped, u.tail); }
+void Fields(sound::State& s, Unit& u) { s(u.ring, u.blocks, u.at, u.loops, u.looped, u.tail, u.copied); }
 void Fields(sound::State& s, Send& o) {
     s(o.voice, o.id, o.use_filter, o.filter, o.filter_now, o.state, o.matrix, o.mixed, o.levels);
     if (s.Reading() && o.voice) PlaceVoice(o.voice);

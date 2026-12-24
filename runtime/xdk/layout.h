@@ -380,6 +380,10 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_Device_CommandBuffer
 #define XDK_Device_CommandBuffer 0xFFFFFFFFu
 #endif
+// XAudio2: the first builds' queues and levels
+#ifndef XDK_XAudio2_Early
+#define XDK_XAudio2_Early 0
+#endif
 // XAudio2: levels ramp four frames at a time
 #ifndef XDK_XAudio2_RampsByFour
 #define XDK_XAudio2_RampsByFour 0

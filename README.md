@@ -73,7 +73,7 @@ Another release of the same game can run on the same exe:
 If more than one release is found, the player picks which one to start.
 
 ### Supported XDK Versions
-Games built with the following XDK versions are supported: 2417, 2920, 3215, 3424, 3529, 7978, 9328 and 20764.
+Games built with the following XDK versions are supported: 2417, 2920, 3215, 3424, 3529, 7978, 9328, 20500 and 20764.
 
 Any other version needs its own folder in `xdk`, with a `layout.toml` and a `signatures.toml`. The signatures are made from a game with a finished config:
 ```

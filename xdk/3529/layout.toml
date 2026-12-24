@@ -43,6 +43,8 @@ Device_RingSegment = 0x34B4
 Device_RingSegmentStart = 0x34C4
 # vertical blank (interrupt handler 821F3620): callback, count, count at the swap wait's end, swap wait, swaps
 Device_Vblank = 0x3B10
+# the present interval: Reset 8223A348 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x33A4
 # predicated tiling (BeginTiling 82208230, EndTiling 82208728, SetPredication 822080A8): flags byte and its tiling
 # bit, tile count, tile rects (16 bytes each) and their top left aligned to 32 (8 bytes each); SetViewport 821F73F0
 # sizes to the extent (x then y) while the targets equal those saved at BeginTiling (the first target, then colour 0

@@ -2209,6 +2209,18 @@ void SwapCallback(PPCContext& ctx, uint32_t dev, bool front) {
     CallExport(ctx, kernel::g_base, kRelease, lock, irql);
 }
 
+// the frame rate the title's present interval gives on the console's 60 Hz
+uint32_t TitleRate(uint32_t dev) {
+    constexpr uint32_t kTwo = 2;    // D3DPRESENT_INTERVAL_TWO
+    constexpr uint32_t kThree = 4;  // D3DPRESENT_INTERVAL_THREE
+    if (XDK_Device_PresentInterval == xdk::kUnknown) return 60;
+    switch (R32(dev + XDK_Device_PresentInterval)) {
+        case kTwo: return 30;
+        case kThree: return 20;
+        default: return 60;
+    }
+}
+
 }  // namespace
 
 // (device, front buffer texture, parameters)
@@ -2230,7 +2242,7 @@ HLE_FUNC(D3DDevice_Swap) {
         }
     }
     if (XDK_Device_FlipQueue != xdk::kUnknown) SwapCallback(ctx, a[0], a[1] != 0);
-    app::Pace();
+    app::Pace(TitleRate(a[0]));
     return 0;
 }
 

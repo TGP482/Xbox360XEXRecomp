@@ -48,6 +48,8 @@ Device_Swaps = 0x4240
 Device_FlipQueue = 0x4244
 Device_VblankLock = 0x42D0
 Device_VblankEvent = 0x5F7C
+# the present interval: Reset 826898D0 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x36A0
 # the behaviour flags CreateDevice 82678B40 keeps, and the one that leaves out D3D's hardware threads (826843C8)
 Device_CreateFlags = 0x5F38
 Device_NoHardwareThreads = 0x100

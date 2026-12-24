@@ -47,6 +47,8 @@ Device_VblankCount = 0x4174
 Device_Swaps = 0x4188
 Device_FlipQueue = 0x418C
 Device_VblankLock = 0x4218
+# the present interval: Reset 8251E6A8 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x35EC
 # the behaviour flags CreateDevice 8251DE78 keeps, and the one that leaves out D3D's hardware threads (825290B0)
 Device_CreateFlags = 0x5E80
 Device_NoHardwareThreads = 0x100

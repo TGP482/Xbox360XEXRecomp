@@ -47,6 +47,8 @@ Device_VblankCount = 0x40A4
 Device_Swaps = 0x40B8
 Device_FlipQueue = 0x40BC
 Device_VblankLock = 0x4148
+# the present interval: Reset 82C36FE0 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x351C
 # predicated tiling: flags byte and its tiling bit, tile count, tile rects (16 bytes each) and their top left aligned
 # to 32 (8 bytes each); 8240B0C0 sizes to the extent (x then y) while the targets equal those saved at BeginTiling
 # (the first target, then colour 0 to 3 and depth)

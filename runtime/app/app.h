@@ -183,12 +183,15 @@ struct GameInfo {
     bool (*frame_colour)(float m[9]);
     // the title draws half a pixel up and left, as Direct3D 9 on a PC wants, so its screen passes end on pixel edges
     bool half_pixel_offset;
+    // the refresh rate cap is the rate the title asks Direct3D for, its speed isn't proven above it
+    bool title_frame_rate;
 };
 extern const GameInfo kGame;
 const Release* FoundRelease();  // the release FindGame found, null for the game this executable was made from
 
-// sleeps out the rest of the frame for the fps cap
-void Pace();
+// sleeps out the rest of the frame for the fps cap; the rate the title asks Direct3D for, 0 when not known
+void Pace(uint32_t title_rate = 0);
+uint32_t TitleRate();  // that rate, 0 without GameInfo::title_frame_rate
 // each Swap: waits while the window is in the background or minimized, with the guest's clocks and sound stopped
 void WaitWhileUnfocused();
 

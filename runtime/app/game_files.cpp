@@ -1,5 +1,5 @@
-// The game in assets: its files, or a disc image (.iso) with this executable's xex on it. The xex must be the one
-// this executable was recompiled from; another release's would run its own data under this code.
+// The game in assets: its files, a disc image (.iso) or an Xbox Live Arcade package, with this executable's xex. The
+// xex must be the one this executable was recompiled from; another release's would run its own data under this code.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -95,15 +95,16 @@ std::string Sha1(const std::vector<uint8_t>& data) {
 
 bool FindGame(GameFiles& game) {
     fs::path assets = FindFolder(IMAGE_ASSETS);
-    std::vector<fs::path> isos;
+    std::vector<fs::path> images;
     std::error_code ec;
     if (!assets.empty())
         for (auto& e : fs::directory_iterator(assets, ec)) {
             std::wstring ext = e.path().extension().wstring();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
-            if (ext == L".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+            if (ext == L".iso" && e.is_regular_file(ec)) images.push_back(e.path());
         }
-    std::sort(isos.begin(), isos.end());
+    std::sort(images.begin(), images.end());
+    for (const fs::path& package : xex::ArcadeGamesIn(assets)) images.push_back(package);
 
     // the first copy with this xex wins, the extracted files before any image; another release is kept to offer
     GameFiles other;
@@ -157,7 +158,7 @@ bool FindGame(GameFiles& game) {
     std::vector<uint8_t> xex;
     bool extracted = !assets.empty() && ReadHostFile(assets / IMAGE_XEX, xex);
     // the game and a release both there: the player picks
-    if (release && ((extracted && Sha1(xex) == kImageSha1) || !isos.empty())) {
+    if (release && ((extracted && Sha1(xex) == kImageSha1) || !images.empty())) {
         int pick = Choose(L"Which version do you want to start?", {kGame.short_title, release->name});
         if (pick < 0) return false;
         if (pick == 1) return start_release();
@@ -166,18 +167,18 @@ bool FindGame(GameFiles& game) {
         AddUpdate(assets, game);
         return true;
     }
-    for (const fs::path& iso : isos) {
+    for (const fs::path& image : images) {
         auto disc = std::make_unique<kernel::Disc>();
         std::string error;
-        if (!disc->Open(iso, error)) {
-            LOGR("game: %s: %s", iso.string().c_str(), error.c_str());
+        if (!disc->Open(image, error)) {
+            LOGR("game: %s: %s", image.string().c_str(), error.c_str());
             continue;
         }
         if (!disc->Load(IMAGE_XEX, xex)) {
-            LOGR("game: %s has no %s", iso.string().c_str(), IMAGE_XEX);
+            LOGR("game: %s has no %s", image.string().c_str(), IMAGE_XEX);
             continue;
         }
-        if (!consider(iso, std::move(xex), std::move(disc))) continue;
+        if (!consider(image, std::move(xex), std::move(disc))) continue;
         AddUpdate(assets, game);
         return true;
     }

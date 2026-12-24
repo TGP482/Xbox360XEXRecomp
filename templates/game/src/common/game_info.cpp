@@ -11,7 +11,8 @@ const app::GameInfo app::kGame = {
     .log = GAME_EXE,                      // log file prefix
     .settings = "settings.toml",          // settings file beside the exe
     .splash = L"splash",                  // optional splash.png or splash.bmp beside the exe
-    .missing = L"Put the game in the assets folder: its disc image (.iso), or " GAME_XEX " with its folders beside it.",
+    .missing = L"Put the game in the assets folder: its disc image (.iso), its Xbox Live Arcade package, or " GAME_XEX
+               " with its folders beside it.",
     .images = {{GAME_XEX, GAME_EXE}},     // each recompiled xex and its exe, for title launches
     .options = {},                        // game settings kept in the settings file
     .load = nullptr,                      // reads more from the settings file's toml::table

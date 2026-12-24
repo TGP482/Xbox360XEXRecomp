@@ -17,7 +17,7 @@ set "VSINST=%PF86%\Microsoft Visual Studio\Installer"
 set "VSWHERE=%VSINST%\vswhere.exe"
 set "OUT=%CD%\out\build\release"
 
-if not exist assets\%GAME_XEX% goto :nogame
+if not exist assets\%GAME_XEX% call :package || goto :nogame
 
 rem toolchain
 echo [1/3] Toolchain
@@ -79,6 +79,12 @@ echo.
 goto :symbols
 
 rem helpers
+rem an arcade game's package holds the xex, in assets or in the <title id>\000D0000 folder it was copied with
+:package
+for /d %%d in (assets\*) do if exist "%%d\000D0000\*" exit /b 0
+findstr /b /l /m /c:"LIVE" /c:"PIRS" /c:"CON " assets\* >nul 2>nul
+exit /b
+
 :setuptools
 set TOOLS_OK=
 set MISSING=
@@ -109,7 +115,8 @@ goto :fail
 :nogame
 echo   Put the full game files in the assets folder first:
 echo     %CD%\assets
-echo   It needs %GAME_XEX% with the game's folders beside it.
+echo   It needs %GAME_XEX% with the game's folders beside it, or an Xbox Live Arcade
+echo   game's package.
 goto :fail
 
 :fail

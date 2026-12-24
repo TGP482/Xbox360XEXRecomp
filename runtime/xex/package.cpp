@@ -54,35 +54,6 @@ std::string Lower(std::string s) {
     return s;
 }
 
-// Where a data block sits past the hash tables before it: a level 0 table opens every 170 blocks, a level 1 table
-// follows the first 170 and a level 2 table the first 170 * 170. Packages that keep a spare copy have two of each.
-struct Blocks {
-    const std::vector<uint8_t>& file;
-    uint64_t start = 0;
-    uint64_t tables = 1;
-
-    uint64_t Offset(uint64_t block) const {
-        uint64_t before = (block / kPerTable + 1) * tables;
-        if (block >= kPerTable) before += (block / kPerTable2 + 1) * tables;
-        if (block >= kPerTable2) before += tables;
-        return start + (block + before) * kBlock;
-    }
-
-    // bytes from count consecutive blocks
-    bool Read(uint32_t first, uint32_t count, uint64_t bytes, std::vector<uint8_t>& out) const {
-        if (bytes > uint64_t(count) * kBlock) return false;
-        out.clear();
-        out.reserve(bytes);
-        for (uint32_t i = 0; out.size() < bytes; i++) {
-            uint64_t at = Offset(uint64_t(first) + i);
-            uint64_t n = std::min<uint64_t>(kBlock, bytes - out.size());
-            if (at + n > file.size()) return false;
-            out.insert(out.end(), file.data() + at, file.data() + at + n);
-        }
-        return true;
-    }
-};
-
 }  // namespace
 
 bool IsPackage(const uint8_t* p, size_t size) {
@@ -139,40 +110,111 @@ std::vector<std::filesystem::path> ArcadeGamesIn(const std::filesystem::path& di
     return found;
 }
 
-bool Package::Load(const std::vector<uint8_t>& file, std::string& error) {
-    if (!IsPackage(file.data(), file.size()) || file.size() < kVolume + kVolumeSize) {
+bool ReadGameFile(const std::filesystem::path& path, std::vector<uint8_t>& out) {
+    if (std::ifstream f(path, std::ios::binary); f) {
+        out.assign(std::istreambuf_iterator<char>(f), {});
+        return true;
+    }
+    for (const std::filesystem::path& game : ArcadeGamesIn(path.parent_path())) {
+        std::ifstream f(game, std::ios::binary);
+        PackageReader package;
+        std::string error;
+        auto read = [&](uint64_t at, void* to, uint32_t len) {
+            f.clear();
+            f.seekg(std::streamoff(at)).read(static_cast<char*>(to), len);
+            return uint32_t(f.gcount());
+        };
+        if (!package.Open(read, error)) continue;
+        for (const PackageReader::Entry& e : package.entries) {
+            if (e.folder || e.parent != PackageReader::kRoot) continue;
+            if (Lower(e.name) != Lower(path.filename().string())) continue;
+            out.resize(e.size);
+            return package.Read(e.at, out.data(), e.size) == e.size;
+        }
+    }
+    return false;
+}
+
+// A level 0 hash table opens every 170 blocks, a level 1 table follows the first 170 and a level 2 table the first
+// 170 * 170. Packages that keep a spare copy have two of each.
+uint64_t PackageReader::FilePosition(uint64_t block) const {
+    uint64_t before = (block / kPerTable + 1) * tables_;
+    if (block >= kPerTable) before += (block / kPerTable2 + 1) * tables_;
+    if (block >= kPerTable2) before += tables_;
+    return start_ + (block + before) * kBlock;
+}
+
+uint32_t PackageReader::Read(uint64_t at, void* out, uint32_t len) const {
+    constexpr uint64_t kPiece = kPerTable * kBlock;  // between two hash tables
+    uint8_t* to = static_cast<uint8_t*>(out);
+    uint32_t done = 0;
+    while (done < len) {
+        uint64_t from = at + done;
+        uint32_t want = uint32_t(std::min<uint64_t>(len - done, kPiece - from % kPiece));
+        uint32_t got = source_(FilePosition(from / kBlock) + from % kBlock, to + done, want);
+        done += got;
+        if (got < want) break;
+    }
+    return done;
+}
+
+bool PackageReader::Open(Source source, std::string& error) {
+    source_ = std::move(source);
+    uint8_t header[kVolume + kVolumeSize];
+    if (source_(0, header, sizeof(header)) != sizeof(header) || !IsPackage(header, sizeof(header))) {
         error = "not an STFS package";
         return false;
     }
-    const uint8_t* volume = file.data() + kVolume;
-    title_id = Be32(file.data() + kTitleId);
-    Blocks blocks{file};
-    blocks.start = (uint64_t(Be32(file.data() + kHeaderSize)) + kBlock - 1) & ~uint64_t(kBlock - 1);
-    blocks.tables = (volume[kBlockSeparation] & 1) ? 1 : 2;
-    uint32_t table_blocks = Le16(volume + kTableBlocks);
-    std::vector<uint8_t> table;
-    if (!blocks.Read(Le24(volume + kTableFirst), table_blocks, uint64_t(table_blocks) * kBlock, table)) {
+    const uint8_t* volume = header + kVolume;
+    title_id = Be32(header + kTitleId);
+    start_ = (uint64_t(Be32(header + kHeaderSize)) + kBlock - 1) & ~uint64_t(kBlock - 1);
+    tables_ = (volume[kBlockSeparation] & 1) ? 1 : 2;
+    std::vector<uint8_t> table(Le16(volume + kTableBlocks) * kBlock);
+    if (Read(uint64_t(Le24(volume + kTableFirst)) * kBlock, table.data(), uint32_t(table.size())) != table.size()) {
         error = "package file table is cut short";
         return false;
     }
-    files.clear();
-    std::vector<std::string> names;  // every entry's path, which its children start from
+    entries.clear();
     for (size_t o = 0; o + kEntrySize <= table.size(); o += kEntrySize) {
         const uint8_t* e = table.data() + o;
         uint8_t flags = e[kEntryFlags];
         if (!(flags & kNameLength)) break;
-        std::string name(reinterpret_cast<const char*>(e), flags & kNameLength);
-        uint16_t parent = Be16(e + kEntryParent);
-        if (parent < names.size()) name = names[parent] + "\\" + name;
-        names.push_back(name);
-        if (flags & kFolder) continue;
-        if (!(flags & kConsecutive)) {
-            error = name + " is not in consecutive blocks";
+        Entry entry;
+        entry.name.assign(reinterpret_cast<const char*>(e), flags & kNameLength);
+        entry.at = uint64_t(Le24(e + kEntryFirst)) * kBlock;
+        entry.size = Be32(e + kEntryBytes);
+        entry.parent = Be16(e + kEntryParent);
+        entry.folder = (flags & kFolder) != 0;
+        if (!entry.folder && !(flags & kConsecutive)) {
+            error = entry.name + " is not in consecutive blocks";
             return false;
         }
-        File f{name, {}};
-        if (!blocks.Read(Le24(e + kEntryFirst), Le24(e + kEntryBlocks), Be32(e + kEntryBytes), f.data)) {
-            error = name + " is cut short";
+        if (!entry.folder && entry.size > uint64_t(Le24(e + kEntryBlocks)) * kBlock) {
+            error = entry.name + " is cut short";
+            return false;
+        }
+        entries.push_back(std::move(entry));
+    }
+    return true;
+}
+
+bool Package::Load(const std::vector<uint8_t>& file, std::string& error) {
+    PackageReader reader;
+    auto read = [&](uint64_t at, void* out, uint32_t len) {
+        uint32_t n = uint32_t(std::min<uint64_t>(len, file.size() - std::min<uint64_t>(at, file.size())));
+        std::memcpy(out, file.data() + (n ? at : 0), n);
+        return n;
+    };
+    if (!reader.Open(read, error)) return false;
+    title_id = reader.title_id;
+    files.clear();
+    std::vector<std::string> names;  // every entry's path, which its children start from
+    for (const PackageReader::Entry& e : reader.entries) {
+        names.push_back(e.parent < names.size() ? names[e.parent] + "\\" + e.name : e.name);
+        if (e.folder) continue;
+        File f{names.back(), std::vector<uint8_t>(e.size)};
+        if (reader.Read(e.at, f.data.data(), e.size) != e.size) {
+            error = f.name + " is cut short";
             return false;
         }
         files.push_back(std::move(f));

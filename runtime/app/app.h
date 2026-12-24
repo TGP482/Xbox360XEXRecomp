@@ -93,8 +93,8 @@ bool Widescreen();
 float FrameAspect();
 
 std::filesystem::path ExeDir();
-// the game in assets (game_files.cpp): its folder and this executable's xex, from the extracted files or a disc
-// image (.iso), which it mounts as game:; false after telling the player what is missing
+// the game in assets (game_files.cpp): its folder and this executable's xex, from the extracted files, a disc
+// image (.iso) or an arcade package, which it mounts as game:; false after telling the player what is missing
 struct GameFiles {
     std::filesystem::path dir;
     std::vector<uint8_t> xex;

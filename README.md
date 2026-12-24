@@ -30,6 +30,8 @@ Place your extracted game data files in the `assets` folder, with the game's `.x
 > [!NOTE]
 > Building does not support the ISO format, so the files must be extracted. ISOs only work for playing.
 
+Xbox Live Arcade games don't have to be extracted. Place the package the console downloaded in the `assets` folder, on its own or in its title ID folder.
+
 ### 3. Install Dependencies
 Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and select the following **Workloads** and **Individual components**:
 - Desktop development with C++
@@ -120,6 +122,7 @@ Signatures only store the length and hashes of each function, never any library 
 - **Custom Music** - Put your own songs in a `music` folder beside the exe to play them in games that support the Xbox 360's music player. Each folder inside it is a playlist.
 - **Title Update and DLC Support** - Plays with or without a Title Update, and installs DLC packages from the `assets` folder.
 - **ISO Support** - Plays from an ISO in the `assets` folder, or from the extracted data files.
+- **Xbox Live Arcade Support** - Builds and plays from the package in the `assets` folder. The game starts as the full version, unless the package is a trial.
 
 ### Miscellaneous
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.

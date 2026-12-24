@@ -64,11 +64,11 @@ struct Image {
 
     // with a title update package, the image that update makes
     bool Load(const fs::path& path, const fs::path& update = {}) {
-        std::ifstream f(path, std::ios::binary);
-        std::vector<uint8_t> file((std::istreambuf_iterator<char>(f)), {});
+        std::vector<uint8_t> file;
         std::string err;
-        if (file.empty() || !x.Load(file, err)) {
-            std::fprintf(stderr, "%s: %s\n", path.string().c_str(), file.empty() ? "cannot read" : err.c_str());
+        if (!xex::ReadGameFile(path, file)) err = "not there, nor in an arcade package beside it";
+        if (!err.empty() || !x.Load(file, err)) {
+            std::fprintf(stderr, "%s: %s\n", path.string().c_str(), err.c_str());
             return false;
         }
         if (!update.empty() && !LoadUpdate(path, update)) return false;

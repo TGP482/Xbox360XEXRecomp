@@ -313,13 +313,9 @@ static void FindOverrides(const fs::path& src, const fs::path& cfg_path, Config&
 }
 
 static bool ReadFile(const fs::path& path, std::vector<uint8_t>& data) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        std::fprintf(stderr, "cannot open %s\n", path.string().c_str());
-        return false;
-    }
-    data.assign(std::istreambuf_iterator<char>(f), {});
-    return true;
+    if (xex::ReadGameFile(path, data)) return true;
+    std::fprintf(stderr, "cannot open %s\n", path.string().c_str());
+    return false;
 }
 
 static bool ReadImage(const fs::path& path, xex::Image& img) {

@@ -181,6 +181,24 @@ function(xex_assets_dir out config)
     set(${out} ${CMAKE_CURRENT_SOURCE_DIR}/${dir} PARENT_SCOPE)
 endfunction()
 
+# The file a build reads the xex from: itself, or the arcade packages of the assets folder when it is missing.
+function(xex_source_file out assets xex)
+    set(files ${assets}/${xex})
+    if(NOT EXISTS ${files})
+        file(GLOB packages LIST_DIRECTORIES false CONFIGURE_DEPENDS ${assets}/* ${assets}/*/000D0000/*)
+        foreach(package ${packages})
+            file(READ ${package} magic LIMIT 4 HEX)
+            if(magic MATCHES "^(4c495645|50495253|434f4e20)$")  # LIVE, PIRS, CON
+                list(APPEND found ${package})
+            endif()
+        endforeach()
+        if(found)
+            set(files ${found})
+        endif()
+    endif()
+    set(${out} ${files} PARENT_SCOPE)
+endfunction()
+
 # The title's own DLLs, [xex] modules in config/<config>: assets/<path> to modules/<name>.dll beside the executable,
 # in module_partitions files. One the assets lack is left out, so a build can carry some levels alone.
 function(add_xex_modules target config game_dir)
@@ -227,8 +245,8 @@ endfunction()
 # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
 # loads: built here from config/<config> (partitions as that config sets them, library = "<target>.dll"), while a
 # release leaves it out and the executable builds it from the player's xex (runtime/app/game_code.cpp, which compiles
-# with the same flags). Expects assets/<xex> and the config's out = "generated/<game_dir>". At run time the game may be
-# a disc image instead. A title update package in assets (TU_*) that the config names in [[update]] builds the code
+# with the same flags). Expects assets/<xex>, or the arcade package it comes in, and the config's
+# out = "generated/<game_dir>". At run time the game may be a disc image instead. A title update package in assets (TU_*) that the config names in [[update]] builds the code
 # patched by it; the executable is the same either way.
 function(add_xex_image target xex config partitions game_dir)
     set(GEN ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir})
@@ -240,6 +258,7 @@ function(add_xex_image target xex config partitions game_dir)
     if(update_file)
         set(update_arg --update ${update_file})
     endif()
+    xex_source_file(xex_file ${assets} ${xex})
     xex_gen_sources(GEN_SOURCES ${GEN} ${partitions})
     file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
          ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt ${XEX_SDK_DIR}/xdk/*/*.toml)
@@ -258,7 +277,7 @@ function(add_xex_image target xex config partitions game_dir)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/stubs.txt ${XEX_COMPILER_DIR}/config/${config_name}.stubs
         COMMAND ${XEX_LLVM_BIN}/lld-link.exe /lib /machine:x64 /def:${GEN}/imports.def /out:${GEN}/code.lib
         COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/codegen.stamp
-        DEPENDS xex_recomp ${configs} ${assets}/${xex} ${update_file} ${XEX_OVERRIDES}
+        DEPENDS xex_recomp ${configs} ${xex_file} ${update_file} ${XEX_OVERRIDES}
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         COMMENT "Recompiling ${xex}"
         VERBATIM)

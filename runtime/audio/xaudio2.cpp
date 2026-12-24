@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <iterator>
 #include <mutex>
@@ -56,14 +57,10 @@ std::atomic<uint32_t> g_mode{kOutputAuto};
 std::atomic<bool> g_mode_changed{false};
 
 // the console's stereo downmix: centre and back pair at -3 dB, no sub
-constexpr float kCentreFold = 0.7071f;
-constexpr float kBackFold = 0.7071f;
-constexpr DWORD kFront = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY;
+constexpr float kFold = 0.7071f;
+constexpr DWORD kFront = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
 constexpr DWORD kBack = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
 constexpr DWORD kSide = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
-// the speaker of each master channel, in its order
-constexpr DWORD kSourceSpeaker[kChannels] = {SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_FRONT_CENTER,
-                                             SPEAKER_LOW_FREQUENCY, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT};
 
 WAVEFORMATEXTENSIBLE FloatFormat(uint32_t channels) {
     static const DWORD kMasks[] = {0, SPEAKER_FRONT_CENTER, SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT, 0, 0, 0,
@@ -83,53 +80,29 @@ WAVEFORMATEXTENSIBLE FloatFormat(uint32_t channels) {
     return f;
 }
 
-// the master's speakers have a centre, a sub and a back or side pair
-bool HasSurround(DWORD mask) {
-    bool back = (mask & kBack) == kBack;
-    bool side = (mask & kSide) == kSide;
-    return (mask & kFront) == kFront && (back || side);
-}
-
 // output index of a speaker in a channel mask, outputs follow the mask's bit order
-int OutputOf(DWORD mask, DWORD speaker) {
-    if (!(mask & speaker)) return -1;
-    DWORD below = mask & (speaker - 1);
-    int index = 0;
-    for (; below; below &= below - 1) index++;
-    return index;
-}
+uint32_t OutputOf(DWORD mask, DWORD speaker) { return uint32_t(std::popcount(mask & (speaker - 1))); }
 
-// every master channel on its own speaker. A 5.1 signal's back pair is the side pair of a 7.1 layout
-std::vector<float> SurroundMatrix(DWORD mask, uint32_t outputs) {
+// each master channel on its own speaker, folded into the front pair where the device has none: the centre into both, a
+// back into its side. A 5.1 signal's back pair is the side pair of a 7.1 layout, and a sub that is not there stays out
+std::vector<float> Matrix(DWORD mask, uint32_t outputs) {
     std::vector<float> m(outputs * kChannels, 0.0f);
+    auto set = [&](DWORD speaker, uint32_t channel, float level) {
+        m[OutputOf(mask, speaker) * kChannels + channel] = level;
+    };
+    set(SPEAKER_FRONT_LEFT, 0, 1);
+    set(SPEAKER_FRONT_RIGHT, 1, 1);
+    if (mask & SPEAKER_FRONT_CENTER) {
+        set(SPEAKER_FRONT_CENTER, 2, 1);
+    } else {
+        set(SPEAKER_FRONT_LEFT, 2, kFold);
+        set(SPEAKER_FRONT_RIGHT, 2, kFold);
+    }
+    if (mask & SPEAKER_LOW_FREQUENCY) set(SPEAKER_LOW_FREQUENCY, 3, 1);
     bool side = (mask & kSide) == kSide;
-    for (uint32_t s = 0; s < kChannels; s++) {
-        DWORD speaker = kSourceSpeaker[s];
-        if (side && speaker == SPEAKER_BACK_LEFT) speaker = SPEAKER_SIDE_LEFT;
-        if (side && speaker == SPEAKER_BACK_RIGHT) speaker = SPEAKER_SIDE_RIGHT;
-        int o = OutputOf(mask, speaker);
-        if (o >= 0) m[o * kChannels + s] = 1.0f;
-    }
-    return m;
-}
-
-// L = FL + kCentreFold C + kBackFold BL and R = FR + kCentreFold C + kBackFold BR without the sub, on the first two
-// outputs. Mono, or a mono device, hears the average of the two, as the console's mono downmix.
-std::vector<float> FoldToStereo(uint32_t outputs, bool mono) {
-    static const float kLeft[kChannels] = {1, 0, kCentreFold, 0, kBackFold, 0};
-    static const float kRight[kChannels] = {0, 1, kCentreFold, 0, 0, kBackFold};
-    std::vector<float> m(outputs * kChannels, 0.0f);
-    bool average = mono || outputs == 1;
-    for (uint32_t s = 0; s < kChannels; s++) {
-        float left = kLeft[s];
-        float right = kRight[s];
-        if (average) {
-            left = (kLeft[s] + kRight[s]) * 0.5f;
-            right = left;
-        }
-        m[s] = left;
-        if (outputs > 1) m[kChannels + s] = right;
-    }
+    bool back = (mask & kBack) == kBack;
+    set(side ? SPEAKER_SIDE_LEFT : back ? SPEAKER_BACK_LEFT : SPEAKER_FRONT_LEFT, 4, side || back ? 1 : kFold);
+    set(side ? SPEAKER_SIDE_RIGHT : back ? SPEAKER_BACK_RIGHT : SPEAKER_FRONT_RIGHT, 5, side || back ? 1 : kFold);
     return m;
 }
 
@@ -139,17 +112,18 @@ void ApplyMatrix(Device& d) {
     uint32_t outputs = details.InputChannels;
     DWORD mask = 0;
     d.master->GetChannelMask(&mask);
-    // a stereo device that names no speakers is the front pair
-    if (!mask && outputs == 2) mask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     uint32_t mode = g_mode;
-    bool mono = mode == kOutputMono;
-    bool surround = mode == kOutputSurround || (mode == kOutputAuto && HasSurround(mask));
-    // a 5.1 mix on a device without 5.1 speakers is folded to stereo
-    bool own_speakers = surround && HasSurround(mask);
-    std::vector<float> m = own_speakers ? SurroundMatrix(mask, outputs) : FoldToStereo(outputs, mono);
+    // the front pair is the first two outputs, also where the device names no speakers or more than it has
+    bool named = (mask & kFront) == kFront && uint32_t(std::popcount(mask)) <= outputs;
+    if (!named || mode == kOutputStereo || mode == kOutputMono) mask = kFront;
+    std::vector<float> m = Matrix(mask, std::max(outputs, 2u));
+    // mono, or a mono device, hears the average of the pair, as the console's mono downmix
+    if (mode == kOutputMono || outputs == 1) {
+        for (uint32_t c = 0; c < kChannels; c++) m[c] = m[kChannels + c] = (m[c] + m[kChannels + c]) * 0.5f;
+    }
     d.voice->SetOutputMatrix(d.master, kChannels, outputs, m.data());
-    const char* name = surround ? "5.1" : "stereo";
-    LOGR("audio: %s output, %u device channels", mono ? "mono" : name, outputs);
+    LOGR("audio: output mode %u, %u device channels, speakers %X, %u Hz", mode, outputs, uint32_t(mask),
+         details.InputSampleRate);
 }
 
 // the next ring slot, the audio output setting applied first

@@ -22,7 +22,7 @@ void Submit(const float* samples, uint32_t frames);
 void SubmitStereo(const float* samples, uint32_t frames);
 
 // the audio output setting, any thread; a change applies at the next submit
-constexpr uint32_t kOutputAuto = 0;  // 5.1 when the default device has 5.1 speakers, else stereo
+constexpr uint32_t kOutputAuto = 0;  // every speaker the default device has
 constexpr uint32_t kOutputStereo = 1;
 constexpr uint32_t kOutputSurround = 2;
 constexpr uint32_t kOutputMono = 3;

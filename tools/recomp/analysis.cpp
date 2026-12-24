@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <optional>
 #include <unordered_set>
 
 using ppc::Insn;
@@ -12,7 +13,7 @@ namespace {
 constexpr uint32_t kThunkSize = 16;
 constexpr uint32_t kSprCtr = 9;
 constexpr uint32_t kSprLr = 8;
-constexpr int kTableWindow = 128;  // instructions searched back from a bctr
+constexpr size_t kTableWindow = 128;  // instructions searched back from a bctr
 constexpr uint32_t kMaxTableEntries = 4096;
 constexpr uint32_t kPadding = 0;
 
@@ -127,10 +128,11 @@ struct Regs {
 
 Value Fresh(const Insn& i) { return Value::Symbol(Mix(i.addr, 0xF00D)); }
 
-// a value loaded from a table can itself be a switch variable
+// a value loaded from a table can itself be a switch variable, as can one with a constant added
 Value AsIndex(const Value& v) {
-    if (v.kind != Value::kEntry || v.relative) return v;
+    if (v.kind != Value::kEntry) return v;
     Value index = Value::Symbol(Mix(v.id, v.value));
+    if (v.relative) return Value::Symbol(Mix(Mix(index.id, uint32_t(v.shift)), v.base));
     index.scale = 1u << v.shift;
     return index;
 }
@@ -146,7 +148,8 @@ Value TableLoad(const Value& a, const Value& b, uint32_t size, const Insn& i) {
     return e;
 }
 
-Value Shift(const Value& v, uint32_t sh, const Insn& i) {
+Value Shift(const Value& from, uint32_t sh, const Insn& i) {
+    Value v = from.relative ? AsIndex(from) : from;
     if (v.kind == Value::kSymbol && v.scale == 1) {
         Value s = v;
         s.scale = 1u << sh;
@@ -154,7 +157,7 @@ Value Shift(const Value& v, uint32_t sh, const Insn& i) {
         if (v.max && v.max < 0xFFFFFFFFu >> sh) s.max = v.max;
         return s;
     }
-    if (v.kind == Value::kEntry && v.shift == 0 && !v.relative) {
+    if (v.kind == Value::kEntry && v.shift == 0) {
         Value e = v;
         e.shift = int(sh);
         return e;
@@ -262,6 +265,32 @@ void Step(Regs& s, const Insn& i) {
             break;
     }
     Clobber(s, i);
+}
+
+// What a bctr jumps to, with its table's entry count when a compare checks the index, else 0. The index is checked
+// once, so any path holding the check will do: from the nearest join, where values hold on every path, then back.
+Value TableEntry(const std::vector<Insn>& path, const std::vector<size_t>& joins, uint32_t& count) {
+    Value nearest;
+    for (size_t n : joins) {
+        Regs s;
+        for (size_t k = n; k-- > 0;) Step(s, path[k]);
+        if (s.ctr.kind != Value::kEntry) continue;
+        auto bound = s.bounds.find(s.ctr.id);
+        if (bound != s.bounds.end()) {
+            count = bound->second + 1;
+            return s.ctr;
+        }
+        if (nearest.kind != Value::kEntry) nearest = s.ctr;
+    }
+    return nearest;
+}
+
+std::optional<uint32_t> EntryTarget(const xex::Image& img, const Value& table, uint32_t index) {
+    uint32_t at = table.value + index * table.scale;
+    if (!img.Contains(at, table.size)) return std::nullopt;
+    const uint8_t* p = img.Ptr(at);
+    uint32_t entry = table.size == 4 ? img.U32(at) : table.size == 2 ? uint32_t(p[0] << 8 | p[1]) : p[0];
+    return table.relative ? table.base + (entry << table.shift) : entry;
 }
 
 }  // namespace
@@ -468,32 +497,24 @@ bool Analysis::ResolveTable(uint32_t bctr) {
         jump_tables[bctr] = {bctr, sw->second};
         return true;
     }
-    // values flow from the nearest branch target, where paths join
-    uint32_t start = bctr;
-    for (int k = 1; k <= kTableWindow && IsCode(bctr - 4 * k) && !EndsPath(At(bctr - 4 * k)); k++) {
-        start = bctr - 4 * k;
-        if (labels_.count(start)) break;
-    }
-    Regs s;
-    for (uint32_t a = start; a < bctr; a += 4) Step(s, At(a));
-    const Value& v = s.ctr;
-    if (v.kind != Value::kEntry) return false;  // through a function pointer, not a table
-    auto bound = s.bounds.find(v.id);
+    Path path = PathTo(bctr);
     uint32_t count = 0;
-    if (bound != s.bounds.end()) count = bound->second + 1;
-    else if (v.id <= 32) count = BoundBefore(start, uint32_t(v.id - 1));
+    Value v = TableEntry(path.insns, path.joins, count);
+    if (v.kind != Value::kEntry) return false;  // through a function pointer, not a table
     bool by_max = !count && v.max;
     if (by_max) count = v.max + 1;
     if (!count && v.size == 4 && !v.relative && v.value == bctr + 4) count = InlineTableCount(v.value);
+    // unchecked, as the default case cannot happen: it ends at the first entry outside the function
+    uint32_t owner = PdataOwner(bctr);
+    if (!count && owner && bctr + 4 < functions.at(owner).pdata_end) {
+        for (auto t = EntryTarget(img, v, 0); t && IsCode(*t) && PdataOwner(*t) == owner; t = EntryTarget(img, v, count))
+            count++;
+    }
     JumpTable jt{bctr, {}};
     for (uint32_t k = 0; count && count <= kMaxTableEntries && k < count; k++) {
-        uint32_t at = v.value + k * v.scale;
-        if (!img.Contains(at, v.size)) break;
-        const uint8_t* p = img.Ptr(at);
-        uint32_t entry = v.size == 4 ? img.U32(at) : v.size == 2 ? uint32_t(p[0] << 8 | p[1]) : p[0];
-        uint32_t target = v.relative ? v.base + (entry << v.shift) : entry;
-        if (!IsCode(target)) break;
-        jt.targets.push_back(target);
+        std::optional<uint32_t> target = EntryTarget(img, v, k);
+        if (!target || !IsCode(*target)) break;
+        jt.targets.push_back(*target);
     }
     // a table bounded only by its index type ends at its first entry that is not code
     if (by_max && jt.targets.size() > 1) count = uint32_t(jt.targets.size());
@@ -503,8 +524,27 @@ bool Analysis::ResolveTable(uint32_t bctr) {
     }
     for (uint32_t a = v.value & ~3u; a < v.value + count * v.scale; a += 4)
         if (a >= lo_ && a < hi_ && CoverAt(a) == kFree) CoverAt(a) = kData;
+    for (uint32_t target : jt.targets) sources_.emplace(target, bctr);
     jump_tables[bctr] = std::move(jt);
     return true;
+}
+
+// back from a bctr along one path: at a join the one that falls in, else a branch to it or an outer table's bctr
+Analysis::Path Analysis::PathTo(uint32_t bctr) const {
+    Path path;
+    std::unordered_set<uint32_t> seen;
+    uint32_t a = bctr;
+    while (path.insns.size() < kTableWindow) {
+        auto source = sources_.find(a);
+        if (IsCode(a - 4) && !EndsPath(At(a - 4))) a -= 4;
+        else if (source != sources_.end()) a = source->second;
+        else break;
+        if (!seen.insert(a).second) break;
+        path.insns.push_back(At(a));
+        if (sources_.count(a)) path.joins.push_back(path.insns.size());
+    }
+    path.joins.push_back(path.insns.size());
+    return path;
 }
 
 // An unbounded table of addresses right after its bctr ends where the first case after it starts.
@@ -519,21 +559,14 @@ uint32_t Analysis::InlineTableCount(uint32_t table) const {
     return end == 0xFFFFFFFF ? 0 : n;
 }
 
-// A switch variable live into the table's block: the cmpli on its register before it, while nothing rewrites it.
-uint32_t Analysis::BoundBefore(uint32_t start, uint32_t reg) const {
-    for (int k = 1; k <= kTableWindow && IsCode(start - 4 * k); k++) {
-        Insn i = At(start - 4 * k);
-        if (i.op == Op::cmpli && i.Ra() == reg) return i.Uimm() + 1;
-        if (EndsPath(i) || GprWritten(i) == int(reg) || (UpdatesBase(i.op) && i.Ra() == reg)) return 0;
-    }
-    return 0;
-}
-
-void Analysis::FindLabels() {
+void Analysis::FindSources() {
     for (uint32_t a = lo_; a + 4 <= hi_; a += 4) {
         if (!IsCode(a)) continue;
         Insn i = At(a);
-        if ((i.op == Op::b || i.op == Op::bc) && !i.Link()) labels_.insert(i.Target());
+        if ((i.op != Op::b && i.op != Op::bc) || i.Link()) continue;
+        // the nearest before the target, else the first after it
+        uint32_t target = i.Target();
+        if (a < target || !sources_.count(target)) sources_[target] = a;
     }
 }
 
@@ -638,7 +671,7 @@ void Analysis::Finish() {
 
 void Analysis::Run() {
     MarkData();
-    FindLabels();
+    FindSources();
     AddImports();
     FindHelpers();
     AddSeeds();

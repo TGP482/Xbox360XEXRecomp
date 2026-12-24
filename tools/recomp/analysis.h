@@ -112,11 +112,16 @@ private:
         bool ok = true;
     };
 
+    struct Path {
+        std::vector<ppc::Insn> insns;  // newest first
+        std::vector<size_t> joins;     // how many of them go back to each join, then all of them
+    };
+
     uint32_t lo_ = 0;
     uint32_t hi_ = 0;
     std::vector<uint8_t> cover_;  // per word
     std::map<uint32_t, uint32_t> helper_run_;  // helper entry to the blr ending its run
-    std::unordered_set<uint32_t> labels_;      // direct branch targets
+    std::unordered_map<uint32_t, uint32_t> sources_;  // branch or jump table target to an instruction jumping there
     std::unordered_map<uint32_t, std::vector<uint32_t>> bodies_;
 
     Cover& CoverAt(uint32_t va) { return reinterpret_cast<Cover&>(cover_[(va - lo_) / 4]); }
@@ -133,9 +138,9 @@ private:
     Walked Walk(uint32_t entry);
     void Branch(uint32_t entry, uint32_t target, Walked& w, std::vector<uint32_t>& todo) const;
     bool ResolveTable(uint32_t bctr);
-    uint32_t BoundBefore(uint32_t start, uint32_t reg) const;
+    Path PathTo(uint32_t bctr) const;
     uint32_t InlineTableCount(uint32_t table) const;
-    void FindLabels();
+    void FindSources();
     bool AddFunction(uint32_t va);
     uint32_t PdataOwner(uint32_t va) const;
     void AddCode(uint32_t va);

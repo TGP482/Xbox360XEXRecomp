@@ -144,6 +144,7 @@ constexpr uint32_t kStopFrames = 10;   // a fade halves the volume each frame, t
                                        // effects' tail plays if it is longer
 constexpr uint32_t kStartDeferred = 0x1;  // Start waits for XAudioStartDeferredVoices
 constexpr uint32_t kSubmitLast = 0x1;     // Submit: no packets follow this one
+constexpr uint32_t kCallAfterMix = 1;     // RegisterRenderCallback: run once the frame is mixed
 
 struct Voice;
 
@@ -245,6 +246,7 @@ struct Voice {
 };
 
 struct Callback {
+    bool after;
     uint32_t fn;
     uint32_t context;
 };
@@ -261,7 +263,7 @@ std::recursive_mutex g_lock;
 std::unordered_map<uint32_t, std::unique_ptr<Voice>> g_voices;  // by the handle the title holds
 std::vector<Voice*> g_order;                                     // creation order, submixes mix in it
 Voice* g_master = nullptr;                                       // made when a title first asks for it
-std::unordered_map<uint32_t, Callback> g_callbacks;
+std::map<uint32_t, Callback> g_callbacks;  // by handle, so they run in the order they came
 std::vector<Done> g_done;  // packets the mixer finished, their callbacks run outside g_lock
 uint32_t g_next_callback = 1;
 uint32_t g_engine_refs = 0;
@@ -845,11 +847,12 @@ void RunDone(PPCContext& ctx, const std::vector<Done>& done) {
     mem::FreeSystem(info);
 }
 
-void RunCallbacks(PPCContext& ctx) {
+void RunCallbacks(PPCContext& ctx, bool after) {
     std::vector<Callback> list;
     {
         std::lock_guard lock(g_lock);
-        for (auto& [h, c] : g_callbacks) list.push_back(c);
+        for (auto& [h, c] : g_callbacks)
+            if (c.after == after) list.push_back(c);
     }
     for (const Callback& c : list) CallGuest(ctx, c.fn, {c.context});
 }
@@ -870,7 +873,7 @@ void StartMixer() {
                 deadline += std::chrono::microseconds(1000000ull * kFrame / kRate);
                 std::this_thread::sleep_until(deadline);
             }
-            RunCallbacks(ctx);
+            RunCallbacks(ctx, false);
             MixFrame(ctx, frame.data());
             std::vector<Done> done;
             {
@@ -878,6 +881,7 @@ void StartMixer() {
                 done.swap(g_done);
             }
             RunDone(ctx, done);
+            RunCallbacks(ctx, true);
             audio::Submit(frame.data(), kFrame);
         }
     });
@@ -1009,11 +1013,11 @@ uint64_t StartDeferredVoices(PPCContext&, const Args&) {
     return kOk;
 }
 
-// (flags, fn, context, handle out): fn(context) each frame before it mixes
+// (when, fn, context, handle out): fn(context) each frame, before it mixes or after
 uint64_t RegisterRenderCallback(PPCContext&, const Args& a) {
     std::lock_guard lock(g_lock);
     uint32_t h = g_next_callback++;
-    g_callbacks[h] = {a[1], a[2]};
+    g_callbacks[h] = {a[0] == kCallAfterMix, a[1], a[2]};
     if (a[3]) W32(a[3], h);
     return kOk;
 }

@@ -1,5 +1,7 @@
 #include "xdk/sound_capture.h"
 
+#include <xmmintrin.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -27,7 +29,7 @@ struct FileHead {
     char magic[8];
     uint32_t version;
 };
-constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 4};
+constexpr FileHead kHead = {{'X', 'E', 'X', 'S', 'O', 'U', 'N', 'D'}, 5};
 enum class Kind : uint32_t { Memory, Voice, Call, Effects, Frame };
 struct RecordHead {
     Kind kind;
@@ -322,6 +324,8 @@ std::filesystem::path Remix(const std::filesystem::path& capture) {
     }
     kernel::g_base = mem::Base();
     g_remixing = true;
+    constexpr uint32_t kFlushDenormals = 0x8040;  // as on the mixer's thread
+    _mm_setcsr(_mm_getcsr() | kFlushDenormals);
     std::filesystem::path file;
     for (int n = 2; file.empty() || std::filesystem::exists(file); n++)
         file = capture.parent_path() / ("mix " + std::to_string(n) + ".wav");

@@ -1030,7 +1030,7 @@ constexpr size_t kBoolBytes = 8 * 4;
 constexpr size_t kLoopBytes = 32 * 4;
 constexpr size_t kFetchBytes = 32 * 6 * 4;
 
-enum class RecordedOp { Draw, Clear, Resolve };
+enum class RecordedOp { Draw, Clear, Resolve, Hook };
 
 struct Recorded {
     Recorded() {}  // bank_bytes left unset, only CopyBanks fills what is read
@@ -1047,6 +1047,8 @@ struct Recorded {
     gpu::Rect rect{};
     bool has_rect = false;
     gpu::ResolveArgs resolve;
+    uint32_t id = 0;            // Post's
+    std::vector<float> values;  // and its values
     std::vector<uint8_t> vertices;  // a BeginVertices draw's copy of what the title wrote
     std::vector<uint8_t> indices;   // and a BeginIndexedVertices draw's indices
     std::vector<GpuLoad> loads;     // read again each time it runs, as the GPU does
@@ -1068,6 +1070,7 @@ struct Recorded {
         has_rect = false;
         resolve = {};
         streams.clear();
+        values.clear();
         vertices.clear();
         indices.clear();
         loads.clear();
@@ -1277,6 +1280,8 @@ std::string Describe(const Recorded& r) {
     } else if (r.op == RecordedOp::Clear) {
         std::snprintf(text, sizeof(text), "clear flags %X colour %g %g %g %g z %g", r.flags, r.color[0], r.color[1],
                       r.color[2], r.color[3], r.z);
+    } else if (r.op == RecordedOp::Hook) {
+        std::snprintf(text, sizeof(text), "hook command %u", r.id);
     } else {
         std::snprintf(text, sizeof(text), "resolve %u to %08X format %u clear %X", r.resolve.source, r.resolve.dst_base,
                       r.resolve.dst_format, r.resolve.clear);
@@ -1344,6 +1349,8 @@ void RunRecorded(gpu::Backend* backend, Recorded& r, const RunTiling& tiling, ui
         backend->Draw(r.state, r.draw);
     } else if (r.op == RecordedOp::Clear) {
         backend->Clear(r.state, r.flags, r.color, r.z, r.stencil, r.has_rect ? &r.rect : nullptr);
+    } else if (r.op == RecordedOp::Hook) {
+        backend->HookCommand(r.state, r.id, r.values.data(), uint32_t(r.values.size()));
     } else {
         backend->Resolve(r.state, r.resolve);
     }
@@ -1772,6 +1779,25 @@ void SendState(uint32_t dev, const StatePart& part, const void* data) {
     if (!state->sent[part.at / 4]) state->parts.push_back(part);
     state->sent[part.at / 4] = true;
     W64(dev + part.dirty_at, R64(dev + part.dirty_at) & ~part.dirty);
+}
+
+void Post(uint32_t dev, uint32_t id, const float* p, uint32_t n) {
+    std::lock_guard lock(g_lock);
+    if (!g_backend) return;
+    FlushVertices(dev);
+    gpu::State s;
+    ReadRegisters(dev, s);
+    if (uint32_t buffer = RecordingTo(dev)) {
+        Recorded& r = g_buffers[buffer].Now().Add();
+        r.op = RecordedOp::Hook;
+        r.predicate = PredicateOf(dev);
+        r.state = s;
+        r.id = id;
+        r.values.assign(p, p + n);
+        NoteRecorded(buffer, r);
+        return;
+    }
+    g_backend->HookCommand(s, id, p, n);
 }
 
 // Shaders: the library makes its object, the host translates the container's microcode as created

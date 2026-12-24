@@ -76,7 +76,7 @@ constexpr size_t kRunBatch = 32;  // commands the render thread takes per lock
 constexpr size_t kBatchDraws = 512;  // draws in a row it takes past that for a renderer recording them side by side
 constexpr uint32_t kSpins = 4096;  // pauses before a fence wait yields, about what a batch takes
 
-enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job };
+enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job, Hook };
 
 struct Command {
     Op op = Op::Draw;
@@ -86,7 +86,7 @@ struct Command {
     std::vector<Change> changes;  // the banks' blocks that differ from the command before
     DrawArgs draw;
     std::vector<StreamFetch> streams;
-    std::vector<uint8_t> data;  // indices, then each stream's vertices
+    std::vector<uint8_t> data;  // indices, then each stream's vertices; Hook: its floats
     bool held = false;          // its buffers held read only until it runs, in place of a copy
     ResolveArgs resolve;
     CopyArgs copy;
@@ -100,6 +100,7 @@ struct Command {
     bool capture = false;  // Present: the renderer saves the frame after it
     uint32_t query = 0;
     uint64_t ended = 0;  // Poll: the EndQuery it asks about
+    uint32_t id = 0;     // Hook
     uint32_t* where = nullptr;  // Signal
     uint32_t value = 0;
     std::function<void(Backend&, uint64_t)> job;
@@ -450,6 +451,15 @@ public:
         c->resolve = r;
         Push(std::move(c));
     }
+    void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override {
+        if (g_calls) g_calls.Add("hook command %u", id);
+        std::unique_ptr<Command> c = New(Op::Hook);
+        recorded_banks_.Record(s, *c, kNoConstants, kNoFetches);
+        c->id = id;
+        const uint8_t* values = reinterpret_cast<const uint8_t*>(p);
+        c->data.assign(values, values + n * sizeof(float));
+        Push(std::move(c));
+    }
     void Copy(const CopyArgs& a) override {
         if (g_calls) {
             uint32_t from = xenos::DecodeTextureFetch(a.src).base;
@@ -483,7 +493,7 @@ public:
         }
         if (inner_->Lost()) {
             Recover();
-        } else if (Renderer(app::Get().renderer) != renderer_) {
+        } else if (app::Get().renderer != renderer_) {
             Swap();
         }
     }
@@ -651,10 +661,10 @@ private:
         return true;
     }
 
-    // the first renderer in order that starts, skip aside, and none an extension rules out; the settings keep it
+    // the first renderer in order that starts, skip aside; the settings keep it
     bool StartOther(app::Renderer skip) {
         for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
-            if (r == skip || Renderer(r) != r || !Start(r)) continue;
+            if (r == skip || !Start(r)) continue;
             LOGR("Renderer: %s in place of %s", app::RendererName(r), app::RendererName(skip));
             app::Get().renderer = r;
             app::Save();
@@ -700,7 +710,7 @@ private:
     }
 
     void Swap() {
-        app::Renderer want = Renderer(app::Get().renderer);
+        app::Renderer want = app::Get().renderer;
         app::Renderer was = renderer_;
         LOGR("Renderer: %s to %s", app::RendererName(was), app::RendererName(want));
         Stop();
@@ -748,7 +758,7 @@ private:
     // a lock and a wake per draw cost the title more than the render thread waits for a batch; whatever the title
     // may wait on next (present, resolve, copy, job) goes at once, a query's result only when polled again
     uint64_t Push(std::unique_ptr<Command> c) {
-        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::Signal, Op::BeginQuery, Op::EndQuery, Op::Poll};
+        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::Signal, Op::BeginQuery, Op::EndQuery, Op::Poll, Op::Hook};
         bool now = std::find(std::begin(kBatched), std::end(kBatched), c->op) == std::end(kBatched);
         uint64_t seq = c->seq = ++recorded_;
         pending_.push_back(std::move(c));
@@ -796,6 +806,10 @@ private:
             case Op::Signal:
                 fences_.fetch_add(1, std::memory_order_release);
                 PassFence(c.where, c.value);
+                break;
+            case Op::Hook:
+                inner_->HookCommand(state_, c.id, reinterpret_cast<const float*>(c.data.data()),
+                                    uint32_t(c.data.size() / sizeof(float)));
                 break;
             case Op::Job:
                 c.job(*inner_, fences_.load(std::memory_order_acquire));
@@ -980,7 +994,7 @@ private:
 }  // namespace
 
 std::unique_ptr<Backend> Threaded(app::Renderer renderer) {
-    return std::make_unique<ThreadedBackend>(Renderer(renderer));
+    return std::make_unique<ThreadedBackend>(renderer);
 }
 
 }  // namespace gpu

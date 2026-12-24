@@ -1,6 +1,5 @@
 #include "cpu/dispatch.h"
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,7 +7,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 #include <xmmintrin.h>
 
@@ -29,7 +27,6 @@
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 
-#ifdef _WIN32
 // the C runtime functions the game code DLL calls, passed on to the DLLs that have them
 #pragma comment(linker, "/EXPORT:memcpy=vcruntime140.memcpy")
 #pragma comment(linker, "/EXPORT:memmove=vcruntime140.memmove")
@@ -39,7 +36,6 @@
 #pragma comment(linker, "/EXPORT:fmaf=ucrtbase.fmaf")
 #pragma comment(linker, "/EXPORT:exp2f=ucrtbase.exp2f")
 #pragma comment(linker, "/EXPORT:log2f=ucrtbase.log2f")
-#endif
 
 namespace {
 
@@ -47,7 +43,6 @@ std::vector<PPCFunc*> g_table;  // one slot per code word
 std::vector<PPCFunc*> g_imports;
 uint32_t g_lo = 0;
 uint32_t g_hi = 0;
-#ifdef _WIN32
 // the recompiled code's tables, exported by the game code DLL
 const PPCFuncMapping* g_mappings = nullptr;
 const PPCImport* g_import_list = nullptr;
@@ -55,14 +50,6 @@ PPCFunc* const* g_bodies = nullptr;
 const uint8_t* g_exact = nullptr;
 const uint32_t* g_symbols = nullptr;
 uint32_t g_entry = 0;
-#else
-// the headless harness links them in
-const PPCFuncMapping* g_mappings = PPCFuncMappings;
-const PPCImport* g_import_list = PPCImports;
-PPCFunc* const* g_bodies = PPCBodies;
-const uint32_t* g_symbols = PPCSymbols;
-uint32_t g_entry = PPCEntryPoint;
-#endif
 
 #ifdef IMAGE_LAYOUT_KEYS
 static_assert(IMAGE_LAYOUT_KEYS <= dispatch::kMaxLayoutKeys);
@@ -160,7 +147,6 @@ const dispatch::Module* ModuleAt(uint32_t va) {
 
 bool InTitle(uint32_t va) { return va >= g_lo && va < g_hi; }
 
-#ifdef _WIN32
 template <typename T>
 T* Exported(HMODULE dll, const char* name) {
     return reinterpret_cast<T*>(GetProcAddress(dll, name));
@@ -185,13 +171,11 @@ std::unique_ptr<dispatch::Module> ReadModule(HMODULE dll) {
     for (; imports->library; imports++) *bound++ = BindImport(*imports);
     return m;
 }
-#endif
 
 }  // namespace
 
 namespace dispatch {
 
-#ifdef _WIN32
 // the game code DLL and its tables; data comes by name, as the delay loaded imports carry only functions
 bool Load(const std::filesystem::path& dll) {
     HMODULE m = LoadLibraryW(dll.c_str());
@@ -213,7 +197,6 @@ bool Load(const std::filesystem::path& dll) {
     g_entry = *entry;
     return true;
 }
-#endif
 
 uint32_t EntryPoint() { return g_entry; }
 bool InCode(uint32_t va) { return InTitle(va) || ModuleAt(va); }
@@ -221,24 +204,15 @@ PPCFunc* const* Table() { return g_table.data(); }
 PPCFunc* const* Imports() { return g_imports.data(); }
 
 void Init() {
-#ifndef _WIN32
-    g_lo = PPCCodeBase;
-    g_hi = PPCCodeEnd;
-#ifdef IMAGE_LAYOUT_KEYS
-    if (!TakeLayout(PPCLayout)) std::abort();
-#endif
-#endif
     g_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
     for (const PPCFuncMapping* m = g_mappings; m->host; m++, n++) {
         if (InTitle(m->guest)) g_table[(m->guest - g_lo) / 4] = m->host;
-#ifdef _WIN32
         // the recompiler stored and reloaded around calls to it by what the body touches
         if (g_exact[n] && m->host != m->body) {
             LOGE("dispatch: sub_%08X has a host override the recompiler did not see, name it in [symbols]", m->guest);
             std::abort();
         }
-#endif
     }
     LOGR("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
     BindImports();
@@ -257,7 +231,6 @@ PPCFunc* Find(uint32_t guest) {
     return m ? m->table[(guest - m->lo) / 4] : nullptr;
 }
 
-#ifdef _WIN32
 // called by one thread at a time (kernel/modules.cpp)
 const Module* LoadModule(const std::filesystem::path& dll) {
     static std::map<HMODULE, std::unique_ptr<Module>> loaded;
@@ -267,10 +240,6 @@ const Module* LoadModule(const std::filesystem::path& dll) {
     if (first) it->second = ReadModule(handle);
     return it->second.get();
 }
-#else
-// the headless harness links one image's code in
-const Module* LoadModule(const std::filesystem::path&) { return nullptr; }
-#endif
 
 bool Activate(const Module& module) {
     for (auto& slot : g_modules) {
@@ -407,9 +376,7 @@ void ppc_trap(PPCContext& ctx, uint32_t va, const char* what) {
     LOGE("guest trap at %08X: %s", va, what);
     kernel::LogGuestStack(ctx, 32);
     logx::Flush();
-#ifdef _WIN32
     __debugbreak();
-#endif
     std::abort();
 }
 

@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-// Draw state a title puts into the GPU's commands itself, past the library's setters
+// What a title or its port puts among the GPU's commands itself, past the library's calls
 namespace d3d {
 
 // a part of the GPU state the device keeps a copy of, and the bits its setters mark it changed with
@@ -14,5 +14,8 @@ struct StatePart {
 
 // the device's draws use data, laid out as the device's copy, until a setter changes the part; the copy stays as it is
 void SendState(uint32_t dev, const StatePart& part, const void* data);
+
+// n values for RenderHooks::Command, reached in order with dev's draws; a command buffer records them like the draws
+void Post(uint32_t dev, uint32_t id, const float* p = nullptr, uint32_t n = 0);
 
 }  // namespace d3d

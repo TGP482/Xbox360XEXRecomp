@@ -1,5 +1,4 @@
-// Which renderer draws: the one the setting names, Direct3D 12 for a title that extends it, and whether the GPU has
-// what each one needs
+// The renderer a setting names, and whether the GPU has what each one needs
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -21,7 +20,6 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/backend.h"
-#include "gpu/ext.h"
 #include "gpu/vulkan_api.h"
 #include "kernel/kernel.h"
 
@@ -164,10 +162,8 @@ void LogSupport() {
     }
 }
 
-app::Renderer Renderer(app::Renderer setting) { return g_extension ? app::Renderer::D3D12 : setting; }
-
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
-    switch (Renderer(setting)) {
+    switch (setting) {
         case app::Renderer::D3D12: return CreateBackend();
         case app::Renderer::D3D11: return CreateD3D11Backend();
         case app::Renderer::Vulkan: return CreateVulkanBackend();

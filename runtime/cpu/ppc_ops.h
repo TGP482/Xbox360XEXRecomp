@@ -16,15 +16,9 @@
 // the DLL links without a C runtime: the two symbols clang expects from one
 extern "C" __attribute__((used)) inline int _fltused = 0;
 #pragma comment(linker, "/alternatename:??_7type_info@@6B@=_fltused")
-#elif defined(_WIN32)
+#else
 #define PPC_HOST_API __declspec(dllexport)
 #define PPC_HOST_EXPORT __declspec(dllexport)
-#else
-// the headless harness links the generated code into its executable
-#define PPC_HOST_API
-#define PPC_HOST_EXPORT
-#define PPC_WEAK_FUNC(name, impl) \
-    extern "C" __attribute__((weak, noinline)) void name(PPCContext& __restrict ctx, uint8_t* base) { impl(ctx, base); }
 #endif
 
 #define PPC_FUNC(name) extern "C" PPC_HOST_EXPORT void name(PPCContext& __restrict ctx, uint8_t* base)

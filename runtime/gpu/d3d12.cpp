@@ -1,15 +1,25 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
-#include "gpu/ext.h"
+#include "gpu/hooks_common.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
+#include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/xenos_format.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d12.h>
 #include <dxgi1_6.h>
 #include <immintrin.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -19,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -250,6 +261,56 @@ D3D12_TEXTURE_ADDRESS_MODE AddressMode(uint32_t clamp) {
     }
 }
 
+// a console render target as this renderer holds it
+struct Target : TargetBase {
+    ComPtr<ID3D12Resource> res;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t view = 0;        // RTV or DSV slot
+    uint32_t draws = 0;       // since its last resolve
+    uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
+    bool drawn = false;       // since its last resolve
+    bool waited = false;      // a draw into it was left out since then, its shaders still building
+};
+
+constexpr uint32_t kNoView = ~0u;
+
+// the hooks' picture: one of MakePicture's, which owns its resource, or another's lent out
+struct Pic : Picture {
+    ID3D12Resource* res = nullptr;
+    D3D12_RESOURCE_STATES* state = nullptr;
+    DXGI_FORMAT read = DXGI_FORMAT_UNKNOWN;  // as shaders read it
+    uint32_t samples = 1;
+    uint32_t view = kNoView;  // RTV slot
+    ComPtr<ID3D12Resource> own;
+    D3D12_RESOURCE_STATES own_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    // ReadTexel's copies, the submission each lands in, 0 for none
+    ComPtr<ID3D12Resource> texel[kFrames];
+    uint64_t fence[kFrames] = {};
+    uint32_t next = 0;
+};
+
+constexpr DXGI_FORMAT kDepthRead = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+constexpr DXGI_FORMAT kStencilRead = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+
+// null reads zero
+D3D12_SHADER_RESOURCE_VIEW_DESC PictureView(const Pic* p) {
+    bool ms = p && p->samples > 1;
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = p ? p->read : DXGI_FORMAT_R8G8B8A8_UNORM;
+    v.ViewDimension = ms ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (ms) return v;  // a multisampled view takes the plane from its format
+    v.Texture2D.MipLevels = 1;
+    v.Texture2D.PlaneSlice = v.Format == kStencilRead ? 1 : 0;
+    return v;
+}
+
+// by PassBlend
+constexpr D3D12_BLEND kPassSrc[] = {D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ZERO,
+                                    D3D12_BLEND_ONE};
+constexpr D3D12_BLEND kPassDest[] = {D3D12_BLEND_ZERO, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA,
+                                     D3D12_BLEND_SRC_COLOR, D3D12_BLEND_ONE};
+
 // a resource a texture view shows, read in the shader resource state
 struct Shown {
     ID3D12Resource* res;
@@ -302,7 +363,7 @@ struct Texture {
     uint32_t levels = 1;
     uint64_t hash = 0;
     uint64_t checked = ~0ull;  // present it was last hashed in
-    uint8_t flags = 0;         // Extension::Decoded's
+    uint8_t flags = 0;         // RenderHooks::Decoded's
     // the guest bytes it covers, hashed ahead for the present in hashed_for
     xenos::TextureFetch guest;
     std::vector<xenos::Level> guest_levels;
@@ -615,9 +676,9 @@ float4 ps(O i) : SV_Target {
 }
 )";
 
-// Context::Blit: taps per axis averaged, colour times mul, sRGB encoded when asked
+// Blit: uvrect of src, filtered
 const char* kBlitHlsl = R"(
-cbuffer P : register(b1) { float4 uvrect; float4 opts; };
+cbuffer P : register(b1) { float4 uvrect; };
 Texture2D<float4> img : register(t0);
 SamplerState ls : register(s0);
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
@@ -628,18 +689,7 @@ O vs(uint id : SV_VertexID) {
     o.uv = uvrect.xy + t * uvrect.zw;
     return o;
 }
-float4 blit(O i) : SV_Target {
-    int n = max(int(opts.z), 1);
-    float2 px = fwidth(i.uv);
-    float4 c = 0;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
-    c /= n * n;
-    c.rgb *= opts.w;
-    float3 l = saturate(c.rgb);
-    if (opts.x > 0) c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308));
-    return float4(c.rgb, opts.y > 0 ? c.a : 1);
-}
+float4 blit(O i) : SV_Target { return img.SampleLevel(ls, i.uv, 0); }
 )";
 
 uint64_t ResolvedKey(uint32_t base, uint64_t key) { return uint64_t(base) | key << 32; }
@@ -787,39 +837,41 @@ struct FetchHash {
     size_t operator()(const std::array<uint32_t, 6>& f) const { return size_t(Hash64(f.data(), sizeof(f))); }
 };
 
-class D3D12Backend final : public Backend, public Context {
+class D3D12Backend final : public Backend, public PassContext {
 public:
     ~D3D12Backend() override;
     bool Init(uint32_t width, uint32_t height) override;
     void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
-    bool BatchesDraws() const override { return !ext_ && !cap_ && !open_queries_; }
+    bool BatchesDraws() const override { return !hooks_ && !cap_ && !open_queries_; }
     void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
     void ReadExports(uint32_t base) override;
+    void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override;
     void Present(const uint32_t front[6]) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
     bool Lost() override { return lost_.load(std::memory_order_relaxed); }
 
-    // Context
-    ID3D12Device* Device() override { return dev_.Get(); }
-    ID3D12GraphicsCommandList* List() override { return L().cl.Get(); }
-    void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want) override;
-    void Release(ComPtr<ID3D12Resource> r) override { CurrentFrame().garbage.push_back(std::move(r)); }
-    D3D12_CPU_DESCRIPTOR_HANDLE View(const Target& t) override { return Rtv(t.view); }
-    void Unbind() override;
-    ID3D12Resource* Feedback(Target& t) override;
-    void Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], bool gamma, bool alpha, uint32_t taps,
-              float mul, DXGI_FORMAT rtv) override;
-    void Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh, uint32_t w,
-              uint32_t h, ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3], const float p[8],
-              float blend) override;
-    void Capture(Target& t, const char* tag, float mul) override;
+    // RenderContext
+    app::Renderer Api() const override { return app::Renderer::D3D12; }
+    Picture* MakePicture(uint32_t w, uint32_t h, DXGI_FORMAT fmt, const void* pixels = nullptr,
+                         uint32_t pitch = 0) override;
+    void ReleasePicture(Picture* p) override;
+    TargetBase* FindTarget(const Edram& e, bool depth) override {
+        return FindTargetIn(targets_, *hooks_, e, depth);
+    }
+    Picture* FindResolve(uint32_t address, uint64_t key = 0) override;
+    bool RunPass(const PassInfo& p, Picture& out) override;
+    bool RunPass(const PassInfo& p, TargetBase& out) override;
+    std::string PixelHlsl() override;
+    bool Redraw(const std::string& pixel_hlsl, Picture& out) override;
+    bool ReadTexel(Picture& p, uint32_t x, uint32_t y, void* texel) override;
+    void Capture(TargetBase& t, const char* tag) override;
     float Scale() const override { return scale_; }
     void GuestSize(uint32_t& w, uint32_t& h) const override {
         w = guest_w_;
@@ -838,6 +890,9 @@ private:
                        ID3D12PipelineState* pso);
 
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
+    void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want);
+    void Release(ComPtr<ID3D12Resource> r) { CurrentFrame().garbage.push_back(std::move(r)); }
+    void Unbind();
     void Begin();
     void Submit(bool wait);
     void Kick();
@@ -857,7 +912,7 @@ private:
 
     // targets
     uint32_t TargetHeight(const State& s) const;
-    Target* EnsureTarget(const Surface& sf, bool depth, uint32_t width, uint32_t height);
+    Target* EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
     Target* DepthTarget(const State& s, uint32_t height);
@@ -870,6 +925,7 @@ private:
     // shaders and pipelines
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
     Variant* FindVariant(Shader* s, const ShaderOptions& opt);
+    void Build(Variant& v, std::string hlsl, const wchar_t* profile);
     ID3D12PipelineState* EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps);
     ID3D12PipelineState* FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps);
     ComPtr<ID3D12PipelineState> MakePipeline(const BuiltPipeline& b) const;
@@ -928,7 +984,7 @@ private:
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
     D3D12_GPU_VIRTUAL_ADDRESS UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
     void BindConstants(const State& s, D3D12_GPU_VIRTUAL_ADDRESS fetch, DrawConstants& c, const Target* rt,
-                       uint32_t src_blend);
+                       uint32_t blend);
     void BindFloats(uint32_t root, const uint8_t* be, const uint64_t (&read)[2]);
     void FillKeyStates(const State& s, float scale, PipelineKey& k) const;
 
@@ -938,9 +994,10 @@ private:
     bool EnsureOutTargets();
     void BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping, uint32_t w,
                     uint32_t h, DXGI_FORMAT rtv);
-    void DrawFront(const xenos::TextureFetch& t, DXGI_FORMAT rtv);
+    const Pic* HookedFrame(const xenos::TextureFetch& t);
+    void DrawFront(const xenos::TextureFetch& t, const Pic* shown, DXGI_FORMAT rtv);
     void RenderUi();
-    void PresentHdr(const xenos::TextureFetch& t, D3D12_CPU_DESCRIPTOR_HANDLE bb);
+    void PresentHdr(const xenos::TextureFetch& t, const Pic* shown, D3D12_CPU_DESCRIPTOR_HANDLE bb);
     void ShowFrame(const xenos::TextureFetch& t);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void LatchCpuRead(const uint32_t fetch[6]);
@@ -948,16 +1005,22 @@ private:
     Resolved* ShrinkForRead(CpuRead& read, Resolved& from);
     void LandCpuReads();
     D3D12_GPU_VIRTUAL_ADDRESS ExportBuffer(const State& s);
-    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1,
-                             uint32_t levels = 1);
+    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
+                             uint32_t faces = 1, uint32_t levels = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
 
     // passes
-    ID3D12PipelineState* EnsurePassPipeline(const std::string& hlsl, const char* entry, DXGI_FORMAT rtv, float blend);
-    void ShaderView(ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t slot);
-    void FullScreen(ID3D12PipelineState* pso, uint32_t views, const float p[8]);
+    ID3D12PipelineState* EnsurePassPipeline(const PassInfo& p, DXGI_FORMAT rtv, uint32_t samples = 1);
+    void FullScreen(ID3D12PipelineState* pso, uint32_t views, const void* constants, size_t bytes);
+    void Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], DXGI_FORMAT rtv);
+    bool DrawPass(const PassInfo& p, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+                  uint32_t samples);
+    Picture* Lend(TargetBase& t, bool stencil) override;
+    void FillPicture(Pic& p, const void* pixels, uint32_t pitch);
+    void ReleasePictures();
+    void ResetHooks();
 
     // F3 capture under XEX_CAPTURE_DIR, else captures beside the exe: the next frame's draws listed, each target
     // saved as the frame leaves it
@@ -1022,7 +1085,19 @@ private:
     float scale_ = 1;
     uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
     uint32_t msaa_set_ = 0;  // app::Settings::msaa they came from
-    Extension* ext_ = nullptr;
+    RenderHooks* hooks_ = nullptr;
+    HookedConstants hooked_constants_;
+    std::vector<std::unique_ptr<Pic>> pictures_;  // MakePicture's
+    std::deque<Pic> lent_;                        // until the present
+    // the draw Drawn is about, for PixelHlsl and Redraw; none once a pass ran over what it set
+    struct LastDraw {
+        const State* state = nullptr;
+        const PipelineKey* key = nullptr;
+        const Variant* vs = nullptr;
+        const ShaderOptions* ps_opt = nullptr;
+        const TargetBase* bound = nullptr;
+        uint32_t count = 0;
+    } last_draw_;
 
     std::unordered_map<uint64_t, Target> targets_;
     // a clear of a target's EDRAM range, held until the target is next drawn to, read or cleared
@@ -1240,12 +1315,12 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     scale_ = app::RenderScale(guest_h_);
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
-    ext_ = g_extension.get();
-    if (ext_) {
-        ext_->Settings();
-        ext_->Reset(*this);
-    }
     Begin();
+    hooks_ = g_render_hooks.get();
+    if (hooks_) {
+        hooks_->Settings();
+        hooks_->Reset(*this);
+    }
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
     std::unique_lock lock(g_d3d12_lock);
@@ -1676,21 +1751,21 @@ uint32_t D3D12Backend::TargetHeight(const State& s) const {
     return std::max<uint32_t>({Bits(br, 16, 15), s.tiled_height, 1});
 }
 
-uint64_t TargetMapKey(const Surface& sf, bool depth, uint32_t width, uint64_t key) {
+uint64_t TargetMapKey(const Edram& sf, bool depth, uint32_t width, uint64_t key) {
     uint64_t k = uint64_t(sf.base) | uint64_t(sf.format) << 12 | uint64_t(depth) << 16 | uint64_t(sf.samples) << 17 |
                  uint64_t(width) << 24;
     return k ^ key * 0x9E3779B97F4A7C15ull;
 }
 
-// a colour target's view format when the extension left the console's
+// the format a colour target's texels are read in, raw where the hooks left the console's
 DXGI_FORMAT ReadFormat(const Target& t) {
     return t.fmt == ColorFormat(t.surface.format) ? ColorReadFormat(t.surface.format) : t.fmt;
 }
 
-Target* D3D12Backend::EnsureTarget(const Surface& sf, bool depth, uint32_t width, uint32_t height) {
+Target* D3D12Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height) {
     if (width == 0) return nullptr;
     uint64_t key = 0;
-    if (ext_ && !ext_->TargetKey(sf, depth, key)) return nullptr;
+    if (hooks_ && !hooks_->TargetKey(sf, depth, key)) return nullptr;
     uint64_t map_key = TargetMapKey(sf, depth, width, key);
     if (!OnRenderThread()) {
         auto made = targets_.find(map_key);
@@ -1709,7 +1784,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& sf, bool depth, uint32_t width
     t.height = std::max(height, old.height);
     t.scale = scale_;
     t.fmt = depth ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : ColorFormat(sf.format);
-    if (ext_) ext_->MakeTarget(sf, depth, t.width, t.height, t.scale, t.fmt);
+    if (hooks_) hooks_->MakeTarget(sf, depth, t.width, t.height, t.scale, t.samples, t.fmt);
     t.w = uint32_t(std::ceil(t.width * t.scale));
     t.h = uint32_t(std::ceil(t.height * t.scale));
     DXGI_FORMAT resource = t.fmt == ColorFormat(sf.format) ? ColorResourceFormat(sf.format) : t.fmt;
@@ -1732,7 +1807,8 @@ Target* D3D12Backend::EnsureTarget(const Surface& sf, bool depth, uint32_t width
         t.view = old.view;
         t.tag = old.tag;
         Release(old.res);
-        Release(old.fb);
+        ReleasePicture(old.copy);
+        ReleasePicture(old.stencil);
     } else if (!pool.empty()) {
         t.view = pool.back();
         pool.pop_back();
@@ -1817,16 +1893,15 @@ bool RawResolve(const State& s, const ResolveArgs& r, const Target& src) {
 }
 
 Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
-    uint32_t info = ColorInfo(s, i);
-    Surface sf{Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
+    Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
-        Surface held = sf;
+        Edram held = sf;
         held.format = kColor2_10_10_10Float;
         uint64_t key = 0;
-        bool keyed = !ext_ || ext_->TargetKey(held, false, key);
+        bool keyed = !hooks_ || hooks_->TargetKey(held, false, key);
         auto made = targets_.find(TargetMapKey(held, false, width, key));
         if (keyed && made != targets_.end() && made->second.res) sf = held;
     }
@@ -1834,14 +1909,12 @@ Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
 }
 
 Target* D3D12Backend::DepthTarget(const State& s, uint32_t height) {
-    uint32_t info = s.Reg(kRbDepthInfo);
-    Surface sf{Bits(info, 0, 12), Bits(info, 16, 1), SurfaceSamples(s), SurfacePitch(s)};
-    return EnsureTarget(sf, true, TargetWidth(s), height);
+    return EnsureTarget(DepthSurface(s), true, TargetWidth(s), height);
 }
 
 // EDRAM tiles hold 80 x 16 samples of 32 bits, 40 x 16 of 64
 uint32_t D3D12Backend::SpanTiles(const Target& t) const {
-    const Surface& sf = t.surface;
+    const Edram& sf = t.surface;
     uint32_t tile_w = !t.depth && WideColor(sf.format) ? 40 : 80;
     uint32_t sx = sf.samples == 4 ? 2 : 1;
     uint32_t sy = sf.samples >= 2 ? 2 : 1;
@@ -1871,7 +1944,8 @@ void D3D12Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
         L().cl->ClearDepthStencilView(Dsv(t.view), f, 1 - z, stencil, count, rects);
     } else if (flags & kClearColors) {
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        L().cl->ClearRenderTargetView(Rtv(t.view), color, count, rects);
+        float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
+        L().cl->ClearRenderTargetView(Rtv(t.view), held, count, rects);
     }
 }
 
@@ -1947,18 +2021,23 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     v->opt = opt;
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_6_0" : (opt.barycentrics ? L"ps_6_1" : L"ps_6_0");
-    g_perf.shaders++;
-    if (FindHlsl(hlsl, profile, v->dxil)) {
-        v->key = Hash64(v->dxil.data(), v->dxil.size());
-    } else if (Async()) {
-        v->building = true;
-        Want(v->wanted);
-        auto build = [variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); };
-        PostShader(std::move(build), v->wanted, false);
-    } else {
-        BuildVariant(*v, hlsl, profile);
-    }
+    Build(*v, std::move(hlsl), profile);
     return v.get();
+}
+
+// from the cache, else on a build thread when async
+void D3D12Backend::Build(Variant& v, std::string hlsl, const wchar_t* profile) {
+    g_perf.shaders++;
+    if (FindHlsl(hlsl, profile, v.dxil)) {
+        v.key = Hash64(v.dxil.data(), v.dxil.size());
+    } else if (Async()) {
+        v.building = true;
+        Want(v.wanted);
+        auto build = [variant = &v, hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); };
+        PostShader(std::move(build), v.wanted, false);
+    } else {
+        BuildVariant(v, hlsl, profile);
+    }
 }
 
 void FillBlend(const PipelineKey& k, D3D12_BLEND_DESC& d) {
@@ -2434,7 +2513,7 @@ void D3D12Backend::UploadTexture(Texture& tex, const xenos::TextureFetch& t) {
             for (uint32_t z = 0; z < planes; z++) {
                 uint32_t pitch = 0;
                 xenos::LoadLevel(memory, t, levels[l], volume ? z : face, rows, pitch);
-                if (ext_) ext_->Decoded(t, volume ? z : face, l, rows, pitch, tex.flags);
+                if (hooks_) hooks_->Decoded(t, volume ? z : face, l, rows, pitch, tex.flags);
                 CopyRows(rows, pitch, fp, row_count, row_size, z, a.cpu);
             }
             fp.Offset = a.offset;
@@ -2484,7 +2563,7 @@ bool DeepFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
 Resolved* D3D12Backend::FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage,
                                      uint32_t slot) {
     uint64_t key = 0;
-    if (ext_) ext_->Sample(t.base, stage, slot, key);
+    if (hooks_) hooks_->Sample(t.base, stage, slot, key);
     auto resolved = resolved_.find(ResolvedKey(t.base, key));
     if (resolved == resolved_.end()) return nullptr;
     Resolved* r = &resolved->second;
@@ -2524,15 +2603,15 @@ void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool dee
     }
 }
 
-// what the extension's Sampled makes of each texture the stage binds
+// what the hooks' Sampled makes of each texture the stage binds
 void D3D12Backend::TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
         bool resolve = FindResolved(t, info.textures[i], stage, i) != nullptr;
-        Texture* tex = resolve ? nullptr : EnsureTexture(t);
-        ext_->Sampled(t, resolve, tex ? tex->flags : 0, flags[i]);
+        Texture* tex = resolve ? nullptr : FrameTexture(fetch, t);
+        hooks_->Sampled(t, resolve, tex ? tex->flags : 0, flags[i]);
     }
 }
 
@@ -2723,10 +2802,10 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     for (uint32_t i = 0; i < used; i++) ReadFetch(s, info.textures[i].fetch, t.fetch[i]);
     size_t fetch_bytes = used * sizeof(t.fetch[0]);
     made = false;
-    // the shader and fetch constants of the stage's last draw: its tables again. An extension may pick by pass.
+    // the shader and fetch constants of the stage's last draw: its tables again. The hooks may pick by pass.
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
     Binds::Stage& kept = L().binds.stages[side];
-    bool same = !ext_ && kept.info == &info && kept.aniso == t.aniso;
+    bool same = !hooks_ && kept.info == &info && kept.aniso == t.aniso;
     if (same && std::memcmp(kept.fetch, t.fetch, fetch_bytes) == 0) {
         std::copy_n(kept.samplers, used, samplers);
         L().draw_resolves[side] = kept.resolves;
@@ -2735,7 +2814,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     // or the tables an earlier draw made for them
     uint64_t key = Hash64(t.fetch, fetch_bytes, uint64_t(uintptr_t(&info)) + t.aniso);
     auto found = L().tables[side].find(key);
-    bool hit = !ext_ && found != L().tables[side].end() && found->second.info == &info &&
+    bool hit = !hooks_ && found != L().tables[side].end() && found->second.info == &info &&
                found->second.aniso == t.aniso && std::memcmp(found->second.fetch, t.fetch, fetch_bytes) == 0;
     if (hit) {
         for (uint32_t i = 0; i < used; i++) {
@@ -2767,7 +2846,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
             }
         }
         NullViews(t.table + first + used, slots - used);
-        if (!ext_) L().tables[side][key] = t;
+        if (!hooks_) L().tables[side][key] = t;
     }
     kept.info = &info;
     kept.aniso = t.aniso;
@@ -2811,7 +2890,6 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
     D3D12_CPU_DESCRIPTOR_HANDLE rtv[4];
     uint32_t count = 0;
     b = {TargetWidth(s), height, scale_};
-    k.samples = HostSamples(SurfaceSamples(s));
     for (uint32_t i = 0; i < 4; i++) {
         if (!(ps.exports >> i & 1) || !Bits(s.Reg(kRbColorMask), 4 * i, 4)) continue;
         Target* t = ColorTarget(s, i, height);
@@ -2838,7 +2916,9 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
     }
     if (!count && !ds) return false;
     b.ds = ds;
-    b.scale = b.rt ? b.rt->scale : ds->scale;
+    const Target& sized = b.rt ? *b.rt : *ds;
+    b.scale = sized.scale;
+    k.samples = sized.samples;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = ds ? Dsv(ds->view) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     TargetViews views;
     for (uint32_t i = 0; i < count; i++) views.rtv[i] = rtv[i].ptr;
@@ -3194,49 +3274,28 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::UploadStreams(const DrawArgs& a, const S
     return HeldConstants(kRootFetch, fetch.data(), uint32_t(fetch.size() * sizeof(VertexFetchConstant)));
 }
 
-// float constants come big endian from the title's banks: swapped as they go up, skipped when unchanged
+// float, bool and loop constants come big endian from the title's banks: swapped as they go up, skipped when unchanged;
+// blend: colour 0's RB_BLENDCONTROL
 void D3D12Backend::BindConstants(const State& s, D3D12_GPU_VIRTUAL_ADDRESS fetch, DrawConstants& c, const Target* rt,
-                                 uint32_t src_blend) {
-    auto bind = [&](uint32_t root, const uint8_t* be, uint32_t bytes) {
-        if (!L().const_gpu[root] || std::memcmp(L().const_last[root], be, bytes) != 0) {
-            Alloc a = Upload(bytes, kCbAlign);
-            for (uint32_t i = 0; i < bytes; i += 4) {
-                uint32_t v = Be32(be + i);
-                std::memcpy(a.cpu + i, &v, 4);
-            }
-            std::memcpy(L().const_last[root], be, bytes);
-            L().const_gpu[root] = a.gpu;
-            L().const_held[root][0] = L().const_held[root][1] = ~0ull;
-        }
-        D3D12_GPU_VIRTUAL_ADDRESS gpu = L().const_gpu[root];
-        if (Latch(L().binds.roots[root], gpu)) L().cl->SetGraphicsRootConstantBufferView(root, gpu);
-    };
-    if (ext_) {
-        float vsc[256][4];
-        for (uint32_t i = 0; i < kConstBytes; i += 4) {
-            uint32_t v = Be32(s.consts + i);
-            std::memcpy(reinterpret_cast<uint8_t*>(vsc) + i, &v, 4);
-        }
-        ext_->Constants(vsc, c.ext, rt, src_blend);
-        // back to the title's byte order, so one upload path serves both
-        uint8_t be[kConstBytes];
-        for (uint32_t i = 0; i < kConstBytes; i += 4) {
-            uint32_t v;
-            std::memcpy(&v, reinterpret_cast<uint8_t*>(vsc) + i, 4);
-            v = __builtin_bswap32(v);
-            std::memcpy(be + i, &v, 4);
-        }
-        bind(kRootVsConsts, be, kConstBytes);
-        bind(kRootPsConsts, s.consts + kConstBytes, kConstBytes);
-    } else {
-        static const uint64_t kNone[2] = {};
-        BindFloats(kRootVsConsts, s.consts, s.vs->info.constants);
-        BindFloats(kRootPsConsts, s.consts + kConstBytes, s.ps ? s.ps->info.constants : kNone);
-    }
+                                 uint32_t blend) {
+    static const uint64_t kNone[2] = {};
+    const uint8_t* floats = hooks_ ? hooked_constants_.Edit(*hooks_, s, c, rt, blend) : s.consts;
+    BindFloats(kRootVsConsts, floats, s.vs->info.constants);
+    BindFloats(kRootPsConsts, floats + kConstBytes, s.ps ? s.ps->info.constants : kNone);
     uint8_t flow[sizeof(FlowConstants)];
     std::memcpy(flow, s.bools, 32);
     std::memcpy(flow + 32, s.loops, 128);
-    bind(kRootFlow, flow, sizeof(flow));
+    D3D12_GPU_VIRTUAL_ADDRESS& held = L().const_gpu[kRootFlow];
+    if (!held || std::memcmp(L().const_last[kRootFlow], flow, sizeof(flow)) != 0) {
+        Alloc a = Upload(sizeof(flow), kCbAlign);
+        for (uint32_t i = 0; i < sizeof(flow); i += 4) {
+            uint32_t v = Be32(flow + i);
+            std::memcpy(a.cpu + i, &v, 4);
+        }
+        std::memcpy(L().const_last[kRootFlow], flow, sizeof(flow));
+        held = a.gpu;
+    }
+    if (Latch(L().binds.roots[kRootFlow], held)) L().cl->SetGraphicsRootConstantBufferView(kRootFlow, held);
     D3D12_GPU_VIRTUAL_ADDRESS draw = HeldConstants(kRootDraw, &c, sizeof(c));
     if (Latch(L().binds.roots[kRootDraw], draw)) L().cl->SetGraphicsRootConstantBufferView(kRootDraw, draw);
     if (Latch(L().binds.roots[kRootFetch], fetch)) L().cl->SetGraphicsRootConstantBufferView(kRootFetch, fetch);
@@ -3500,22 +3559,22 @@ void D3D12Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
     }
 }
 
-void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
+void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     auto skip = [&](const char* why) {
-        if (cap_) CapSkip(cap_, cap_i_++, s, a, why);
+        if (cap_) CapSkip(cap_, cap_i_++, s, given, why);
     };
     if (!s.vs || !s.consts || !s.fetch) return skip("no shader or constants");
-    if (!a.count) return skip("no vertices");
+    if (!given.count) return skip("no vertices");
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
-    // EndDraw on every way out
-    struct DrawScope {
-        Extension* ext;
-        ~DrawScope() {
-            if (ext) ext->EndDraw();
-        }
-    } scope{ext_};
-    if (ext_) ext_->BeginDraw(s);
+    DrawEnd draw_end{hooks_};
+    DrawArgs edited;
+    if (hooks_) {
+        hooks_->BeginDraw(s);
+        edited = given;
+        if (!hooks_->Geometry(s, edited)) return skip("the game's hooks");
+    }
+    const DrawArgs& a = hooks_ ? edited : given;
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     vs_opt.sampler_heap = true;
@@ -3526,7 +3585,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
-    if (ext_) {
+    if (hooks_) {
+        PickVariants(s, vs_opt, ps_opt);
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
@@ -3553,8 +3613,10 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     Bound bound;
     PipelineKey unbound = k;
     if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
-    if (ext_ && ext_->Bound(*this, s, bound.rt, bound.ds)) {
+    if (hooks_ && hooks_->Bound(*this, s, TargetsOf(bound))) {
         k = unbound;
+        RingRoom(kDrawUploads, 16);
+        BindViews(s, vs->info, ps_info);
         if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
     }
     // saving the last target submitted the list this draw's views and targets were set on
@@ -3567,6 +3629,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     // a point and a rectangle face either way
     if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!k.ds_format) k.depth_control = 0;
+    uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
+    if (hooks_) EditStates(*hooks_, s, k, stencil_ref);
     D3D12_PRIMITIVE_TOPOLOGY topo;
     uint32_t count = 0;
     uint32_t min = 0;
@@ -3621,19 +3685,17 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
             if (q.open) q.per_title = per_title;
         }
     }
-    // the source factor of colour 0, 1 without blending
-    uint32_t b0 = k.blend[0];
-    uint32_t src_blend = (b0 & 0x1FFF1FFF) != 0x00010001 ? Bits(b0, 0, 5) : 1;
-    BindConstants(s, UploadStreams(a, vs->info, min, max), c, bound.rt, src_blend);
-    D3D12_VIEWPORT vp{0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale), 0, 1};
+    BindConstants(s, UploadStreams(a, vs->info, min, max), c, bound.rt, k.blend[0]);
+    float view[4] = {0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale)};
     D3D12_RECT sc = HostRect(GuestScissor(s, bound.w, bound.h), bound.scale);
+    if (hooks_) hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
+    D3D12_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
     if (Latch(L().binds.viewport, vp)) L().cl->RSSetViewports(1, &vp);
     if (Latch(L().binds.scissor, sc)) L().cl->RSSetScissorRects(1, &sc);
     float blend[4];
     for (uint32_t i = 0; i < 4; i++) blend[i] = s.RegF(kRbBlendRed + i);
     if (ColourByConstantAlpha(k.blend)) blend[0] = blend[1] = blend[2] = blend[3];
     if (Latch(L().binds.blend, blend)) L().cl->OMSetBlendFactor(blend);
-    uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
     if (Latch(L().binds.stencil_ref, stencil_ref)) L().cl->OMSetStencilRef(stencil_ref);
     if (Latch(L().binds.pso, pso)) L().cl->SetPipelineState(pso);
     if (Latch(L().binds.topology, topo)) L().cl->IASetPrimitiveTopology(topo);
@@ -3683,6 +3745,10 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
             if (!resolve) CapTexture(cap_dir_, t);
         }
     }
+    if (!hooks_) return;
+    last_draw_ = {&s, &k, vs, &ps_opt, bound.rt ? bound.rt : bound.ds, count};
+    hooks_->Drawn(*this, s);
+    last_draw_ = {};
 }
 
 // 0 for a draw without a stream
@@ -3730,6 +3796,7 @@ void D3D12Backend::Clear(const State& s, uint32_t flags, const float color[4], f
     uint32_t height = TargetHeight(s);
     uint32_t width = TargetWidth(s);
     Rect r = GuestScissor(s, width, height);
+    if (hooks_) rect = hooks_->Clear(s, rect);
     if (rect) {
         r = {std::max(r.x1, rect->x1), std::max(r.y1, rect->y1), std::min(r.x2, rect->x2), std::min(r.y2, rect->y2)};
     }
@@ -3792,7 +3859,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     if (src) ApplySpanClear(*src);
     const xenos::FormatInfo& fi = xenos::Info(xenos::TexFormat(r.dst_format));
-    if (src && src->range != 1 && ext_) ext_->Resolve(*this, *src);
+    bool copies = src && (!hooks_ || hooks_->Resolving(*this, s, *src, r));
     if (src && cap_) {
         std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
                      src->surface.base, r.dst_base, r.dst_format);
@@ -3805,7 +3872,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         CapSave(*src, name, 1);
     }
     // every draw into it since its last resolve waited on a shader: the texture keeps what it holds
-    bool fresh = src && (src->drawn || !src->waited);
+    bool fresh = copies && (src->drawn || !src->waited);
     if (src) {
         src->drawn = false;
         src->waited = false;
@@ -3817,12 +3884,14 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         float ints[4] = {};
         IntegerResolve(r, host, ints);
         if (RawResolve(s, r, *src)) host = src->fmt;
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, r.dst_faces, r.dst_levels);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, src->scale, r.dst_faces,
+                                       r.dst_levels);
         dst.copied = -1;
         dst.soft = src->draws && src->soft_draws == src->draws;
         src->draws = 0;
         src->soft_draws = 0;
         if (dst.res) CopyResolve(*src, dst, r);
+        if (dst.res && hooks_) hooks_->Resolved(*this, s, *src, r);
         if (cap_ && dst.res) CapRaw(dst, std::to_string(cap_i_ - 1) + "_raw_" + std::to_string(r.dst_base));
         auto read = cpu_reads_.find(r.dst_base);
         if (read != cpu_reads_.end()) ReadBackResolve(read->second, dst);
@@ -3848,16 +3917,16 @@ bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
-Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces,
-                                       uint32_t levels) {
+Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
+                                       uint32_t faces, uint32_t levels) {
     constexpr size_t kSpares = 16;  // a downsample chain resolving each of its sizes to one address
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, levels, scale_)) return dst;
+    if (Fits(dst, format, w, h, faces, levels, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
-        if (it->second.scale != scale_) {
+        if (it->second.scale != scale) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, levels, scale_)) {
+        } else if (Fits(it->second, format, w, h, faces, levels, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -3877,9 +3946,9 @@ Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     dst.height = h;
     dst.faces = faces;
     dst.levels = levels;
-    dst.scale = scale_;
-    uint32_t hw = uint32_t(std::ceil(w * scale_));
-    uint32_t hh = uint32_t(std::ceil(h * scale_));
+    dst.scale = scale;
+    uint32_t hw = uint32_t(std::ceil(w * scale));
+    uint32_t hh = uint32_t(std::ceil(h * scale));
     D3D12_RESOURCE_DESC d = TextureDesc(format, hw, hh, faces, levels);
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -3954,9 +4023,10 @@ void D3D12Backend::Copy(const CopyArgs& c) {
     Rect to = c.dst_rect;
     if (to.x2 <= to.x1 || to.y2 <= to.y1) to = {0, 0, int32_t(dst.width), int32_t(dst.height)};
     for (uint64_t key : keys) {
-        Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height);
+        Resolved& in = resolved_[ResolvedKey(src.base, key)];
+        Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, in.scale);
         out.copied = int32_t(dst.format);
-        if (out.res) CopyResolved(resolved_[ResolvedKey(src.base, key)], out, from, to);
+        if (out.res) CopyResolved(in, out, from, to);
     }
 }
 
@@ -3966,16 +4036,17 @@ void D3D12Backend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, c
     Transition(to.res.Get(), to.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(to.view);
     L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    float dw = (dst.x2 - dst.x1) * scale_;
-    float dh = (dst.y2 - dst.y1) * scale_;
-    D3D12_VIEWPORT vp{dst.x1 * scale_, dst.y1 * scale_, dw, dh, 0, 1};
-    D3D12_RECT sc{0, 0, LONG(std::ceil(to.width * scale_)), LONG(std::ceil(to.height * scale_))};
+    float ts = to.scale;
+    float dw = (dst.x2 - dst.x1) * ts;
+    float dh = (dst.y2 - dst.y1) * ts;
+    D3D12_VIEWPORT vp{dst.x1 * ts, dst.y1 * ts, dw, dh, 0, 1};
+    D3D12_RECT sc{0, 0, LONG(std::ceil(to.width * ts)), LONG(std::ceil(to.height * ts))};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
     float w = float(from.width);
     float h = float(from.height);
     float uv[4] = {src.x1 / w, src.y1 / h, (src.x2 - src.x1) / w, (src.y2 - src.y1) / h};
-    Blit(from.res.Get(), from.format, uv, false, true, 1, 1, to.format);
+    Blit(from.res.Get(), from.format, uv, to.format);
 }
 
 // a lock: resolves to the texture are read back from now on, when the host holds its texels as the guest's bytes
@@ -4026,7 +4097,7 @@ Resolved* D3D12Backend::ShrinkForRead(CpuRead& read, Resolved& from) {
     // the title's texels may fill less than the host texture, which is rounded up to whole host texels
     D3D12_RESOURCE_DESC host = from.res->GetDesc();
     float uv[4] = {0, 0, from.width * from.scale / float(host.Width), from.height * from.scale / float(host.Height)};
-    Blit(from.res.Get(), from.format, uv, false, true, 1, 1, title_copy.format);
+    Blit(from.res.Get(), from.format, uv, title_copy.format);
     return &title_copy;
 }
 
@@ -4116,7 +4187,7 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     uint32_t views = AllocViews(kPsTextures);
     NullViews(views + 1, kPsTextures - 1);
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-    v.Format = src.depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ReadFormat(src);
+    v.Format = src.depth ? kDepthRead : ReadFormat(src);
     v.ViewDimension = ms ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     if (r.swap && !src.depth) v.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
@@ -4126,12 +4197,13 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     // source in its own host pixels; destination in whole host pixels by HostRect's rule, so tiled resolves meet
     float ss = src.scale;
-    float k = ss / scale_;
+    float ds = dst.scale;
+    float k = ss / ds;
     Rect span{r.dst_x, r.dst_y, r.dst_x + r.rect.x2 - r.rect.x1, r.dst_y + r.rect.y2 - r.rect.y1};
-    D3D12_RECT to = HostRect(span, scale_);
+    D3D12_RECT to = HostRect(span, ds);
     float bias = src.depth ? 1.0f : std::exp2(float(r.exp_bias));
-    float sx = r.rect.x1 * ss + (to.left - r.dst_x * scale_) * k;
-    float sy = r.rect.y1 * ss + (to.top - r.dst_y * scale_) * k;
+    float sx = r.rect.x1 * ss + (to.left - r.dst_x * ds) * k;
+    float sy = r.rect.y1 * ss + (to.top - r.dst_y * ds) * k;
     float sw = (to.right - to.left) * k;
     float sh = (to.bottom - to.top) * k;
     DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
@@ -4155,8 +4227,8 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     }
     L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
-    LONG level_w = std::max(LONG(std::ceil(dst.width * scale_)) >> r.dst_level, 1L);
-    LONG level_h = std::max(LONG(std::ceil(dst.height * scale_)) >> r.dst_level, 1L);
+    LONG level_w = std::max(LONG(std::ceil(dst.width * ds)) >> r.dst_level, 1L);
+    LONG level_h = std::max(LONG(std::ceil(dst.height * ds)) >> r.dst_level, 1L);
     D3D12_RECT sc{0, 0, level_w, level_h};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
@@ -4273,8 +4345,17 @@ void D3D12Backend::RenderUi() {
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), L().cl.Get());
 }
 
-// the title's front buffer into the bound target of format rtv
-void D3D12Backend::DrawFront(const xenos::TextureFetch& t, DXGI_FORMAT rtv) {
+// what the hooks show in place of the title's front buffer, null for nothing
+const Pic* D3D12Backend::HookedFrame(const xenos::TextureFetch& t) {
+    return hooks_ ? static_cast<const Pic*>(hooks_->Frame(*this, FindResolve(t.base))) : nullptr;
+}
+
+// the title's front buffer, or what is shown in its place, into the bound target of format rtv
+void D3D12Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, DXGI_FORMAT rtv) {
+    if (shown) {
+        BlitToSwap(shown->res, *shown->state, shown->read, ComponentMapping(t), shown->w, shown->h, rtv);
+        return;
+    }
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end()) {
         Resolved& r = resolved->second;
@@ -4286,7 +4367,7 @@ void D3D12Backend::DrawFront(const xenos::TextureFetch& t, DXGI_FORMAT rtv) {
 }
 
 // HDR10: the frame and the overlay into their own targets, then both into the back buffer
-void D3D12Backend::PresentHdr(const xenos::TextureFetch& t, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
+void D3D12Backend::PresentHdr(const xenos::TextureFetch& t, const Pic* shown, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
     D3D12_CPU_DESCRIPTOR_HANDLE frame = Rtv(kOutRtv);
     D3D12_CPU_DESCRIPTOR_HANDLE panel = Rtv(kOutRtv + 1);
     float black[4] = {0, 0, 0, 1};
@@ -4297,22 +4378,30 @@ void D3D12Backend::PresentHdr(const xenos::TextureFetch& t, D3D12_CPU_DESCRIPTOR
     L().cl->ClearRenderTargetView(frame, black, 0, nullptr);
     L().cl->ClearRenderTargetView(panel, clear, 0, nullptr);
     L().cl->OMSetRenderTargets(1, &frame, FALSE, nullptr);
-    DrawFront(t, kOutFrameFormat);
-    if (ext_) ext_->Presenting(*this);
+    DrawFront(t, shown, kOutFrameFormat);
     L().cl->OMSetRenderTargets(1, &panel, FALSE, nullptr);
     RenderUi();
     Begin();  // RenderUi left ImGui's heap and root signature bound
+    float c[8] = {hdr_.paper, hdr_.peak};
+    PassInfo p;
+    p.hlsl = kHdr10Hlsl;
+    p.ps = "hdr10";
+    p.constants = c;
+    p.bytes = sizeof(c);
+    const DXGI_FORMAT formats[kOutTargets] = {kOutFrameFormat, kSwapFormat};
+    Pic in[kOutTargets];
     for (uint32_t i = 0; i < kOutTargets; i++) {
-        Transition(out_[i].Get(), out_state_[i], D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        in[i].res = out_[i].Get();
+        in[i].state = &out_state_[i];
+        in[i].read = formats[i];
+        p.in[i] = &in[i];
     }
-    ID3D12Resource* const src[3] = {out_[0].Get(), out_[1].Get(), nullptr};
-    const DXGI_FORMAT fmt[3] = {kOutFrameFormat, kSwapFormat, kSwapFormat};
-    float p[8] = {hdr_.paper, hdr_.peak};
-    Pass(kHdr10Hlsl, "hdr10", kHdr10Format, bb, swap_w_, swap_h_, src, fmt, p, -1);
+    DrawPass(p, bb, swap_w_, swap_h_, kHdr10Format, 1);
 }
 
 // the frame and the UI into the back buffer, then shown
 void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
+    const Pic* shown = HookedFrame(t);
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
     D3D12_RESOURCE_STATES bs = D3D12_RESOURCE_STATE_PRESENT;
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -4320,11 +4409,10 @@ void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
     float black[4] = {0, 0, 0, 1};
     L().cl->ClearRenderTargetView(rh, black, 0, nullptr);
     if (hdr_out_ && EnsureOutTargets()) {
-        PresentHdr(t, rh);
+        PresentHdr(t, shown, rh);
     } else {
         L().cl->OMSetRenderTargets(1, &rh, FALSE, nullptr);
-        DrawFront(t, kSwapFormat);
-        if (ext_) ext_->Presenting(*this);
+        DrawFront(t, shown, kSwapFormat);
         RenderUi();
     }
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
@@ -4353,6 +4441,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     for (const UploadChunk& c : LaneRing().list) g_perf.upload_bytes += c.used;
     presents_++;
     frame_++;
+    lent_.clear();
     HashAhead();
     frame_textures_.clear();
     Frame& next = CurrentFrame();
@@ -4375,11 +4464,12 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
+    bool remade = false;
     if (float scale = app::RenderScale(guest_h_); scale != scale_) {
         Submit(true);
         DropTargets();
         scale_ = scale;
-        if (ext_) ext_->Reset(*this);
+        remade = true;
         LOGR("D3D12: render scale %.3f", scale_);
     }
     if (app::Get().msaa != msaa_set_) {
@@ -4387,16 +4477,18 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         DropTargets();
         msaa_set_ = app::Get().msaa;
         msaa_ = Samples(msaa_set_);
-        if (ext_) ext_->Reset(*this);
+        remade = true;
     }
-    if (ext_ && ext_->Settings()) {
+    if (!hooks_) return;
+    if (hooks_->Settings()) {
         Submit(true);
         DropTargets();
-        ext_->Reset(*this);
+        remade = true;
     }
+    if (remade) ResetHooks();
 }
 
-// Extension passes
+// Passes
 
 // the draw state set since is set again by the next draw
 void D3D12Backend::Unbind() {
@@ -4408,78 +4500,38 @@ void D3D12Backend::Unbind() {
     if (OnRenderThread()) unbinds_++;
 }
 
-// a copy of the target to read while drawing to it; a multisampled one is resolved into it
-ID3D12Resource* D3D12Backend::Feedback(Target& t) {
-    if (t.depth) return nullptr;
-    bool ms = t.samples > 1;
-    if (!t.fb) {
-        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-        D3D12_RESOURCE_DESC d = t.res->GetDesc();
-        d.Flags = D3D12_RESOURCE_FLAG_NONE;
-        d.SampleDesc.Count = 1;
-        if (ms) d.Format = t.fmt;
-        t.fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, t.fb_state, nullptr,
-                                                 IID_PPV_ARGS(&t.fb)))) {
-            return nullptr;
-        }
-    }
-    auto read = ms ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
-    auto write = ms ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
-    Transition(t.res.Get(), t.state, read);
-    Transition(t.fb.Get(), t.fb_state, write);
-    if (ms)
-        L().cl->ResolveSubresource(t.fb.Get(), 0, t.res.Get(), 0, t.fmt);
-    else
-        L().cl->CopyResource(t.fb.Get(), t.res.Get());
-    Transition(t.fb.Get(), t.fb_state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-    return t.fb.Get();
-}
-
-// a full screen pipeline of hlsl's vs and entry, kept by its source; null when it cannot be made
-ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const std::string& hlsl, const char* entry, DXGI_FORMAT rtv,
-                                                      float blend) {
-    uint64_t seed = uint64_t(rtv) << 1 | (blend >= 0 ? 1 : 0);
-    uint64_t key = Hash64(entry, std::strlen(entry), Hash64(hlsl.data(), hlsl.size(), seed));
-    auto& pso = pass_pipelines_[key];
+// p's shaders as a full screen pipeline, kept by their source; null when it cannot be made
+ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const PassInfo& p, DXGI_FORMAT rtv, uint32_t samples) {
+    const uint32_t into[3] = {uint32_t(rtv), uint32_t(p.blend), samples};
+    auto& pso = pass_pipelines_[Hash64(into, sizeof(into), PassSourceHash(p))];
     if (pso) return pso.Get();
     std::vector<uint8_t> vs;
     std::vector<uint8_t> ps;
-    if (!CompileHlsl("#define vs main\n" + hlsl, L"vs_6_0", vs)) return nullptr;
-    if (!CompileHlsl(std::string("#define ") + entry + " main\n" + hlsl, L"ps_6_0", ps)) return nullptr;
+    if (!CompileHlsl(PassSource(p.hlsl, p.vs), L"vs_6_0", vs)) return nullptr;
+    if (!CompileHlsl(PassSource(p.hlsl, p.ps), L"ps_6_0", ps)) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.pRootSignature = root_.Get();
     d.VS = {vs.data(), vs.size()};
     d.PS = {ps.data(), ps.size()};
     D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
     b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    if (blend >= 0) {
-        b.BlendEnable = TRUE;
-        b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_BLEND_FACTOR;
-        b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_INV_BLEND_FACTOR;
-        b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-    }
+    b.BlendEnable = p.blend != PassBlend::None;
+    b.SrcBlend = kPassSrc[size_t(p.blend)];
+    b.DestBlend = kPassDest[size_t(p.blend)];
+    b.SrcBlendAlpha = D3D12_BLEND_ZERO;
+    b.DestBlendAlpha = D3D12_BLEND_ONE;
+    b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     d.SampleMask = UINT_MAX;
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = 1;
     d.RTVFormats[0] = rtv;
-    d.SampleDesc.Count = 1;
+    d.SampleDesc.Count = samples;
     if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
     return pso.Get();
 }
 
-void D3D12Backend::ShaderView(ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t slot) {
-    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-    v.Format = res ? fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
-    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    v.Texture2D.MipLevels = 1;
-    dev_->CreateShaderResourceView(res, &v, ViewCpu(slot));
-}
-
-// one triangle over the viewport: p in b1, the views table from t0, s0 linear and s1 point, both clamped
 // s0 linear, s1 point, both clamped
 D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::LinearSamplers() {
     D3D12_SAMPLER_DESC linear{};
@@ -4492,10 +4544,13 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::LinearSamplers() {
     return SamplerTable(SamplerRun(pair, 2));
 }
 
-void D3D12Backend::FullScreen(ID3D12PipelineState* pso, uint32_t views, const float p[8]) {
+// one triangle over the viewport: the constants in b1, the views table from t0, LinearSamplers
+void D3D12Backend::FullScreen(ID3D12PipelineState* pso, uint32_t views, const void* constants, size_t bytes) {
     D3D12_GPU_DESCRIPTOR_HANDLE samplers = LinearSamplers();
+    Alloc cb = Upload(kPassBytes, kCbAlign);
+    if (bytes) std::memcpy(cb.cpu, constants, std::min(bytes, kPassBytes));
     L().cl->SetPipelineState(pso);
-    L().cl->SetGraphicsRootConstantBufferView(kRootFlow, UploadConstants(p, 8 * sizeof(float)));
+    L().cl->SetGraphicsRootConstantBufferView(kRootFlow, cb.gpu);
     L().cl->SetGraphicsRootDescriptorTable(kRootPsViews, ViewGuest(views));
     L().cl->SetGraphicsRootDescriptorTable(kRootPsSamplers, samplers);
     L().cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -4503,36 +4558,236 @@ void D3D12Backend::FullScreen(ID3D12PipelineState* pso, uint32_t views, const fl
     Unbind();
 }
 
-void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], bool gamma, bool alpha,
-                        uint32_t taps, float mul, DXGI_FORMAT rtv) {
-    ID3D12PipelineState* pso = EnsurePassPipeline(kBlitHlsl, "blit", rtv, -1);
+// into the bound target of format rtv, over the bound viewport
+void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], DXGI_FORMAT rtv) {
+    PassInfo p;
+    p.hlsl = kBlitHlsl;
+    p.ps = "blit";
+    ID3D12PipelineState* pso = EnsurePassPipeline(p, rtv);
     if (!pso) return;
+    Pic in;
+    in.read = fmt;
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = PictureView(&in);
     uint32_t views = AllocViews(kPsTextures);
-    ShaderView(src, fmt, views);
+    dev_->CreateShaderResourceView(src, &v, ViewCpu(views));
     NullViews(views + 1, kPsTextures - 1);
-    float p[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3], gamma ? 1.0f : 0.0f, alpha ? 1.0f : 0.0f, float(taps),
-                  mul};
-    FullScreen(pso, views, p);
+    FullScreen(pso, views, uvrect, 4 * sizeof(float));
 }
 
-void D3D12Backend::Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh,
-                        uint32_t w, uint32_t h, ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3],
-                        const float p[8], float blend) {
-    ID3D12PipelineState* pso = EnsurePassPipeline(hlsl, entry, rtv, blend);
-    if (!pso) return;
+// into rtv, whose resource the caller made a render target
+bool D3D12Backend::DrawPass(const PassInfo& p, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h,
+                            DXGI_FORMAT fmt, uint32_t samples) {
+    constexpr uint32_t kInputs = uint32_t(std::size(PassInfo{}.in));
+    ID3D12PipelineState* pso = EnsurePassPipeline(p, fmt, samples);
+    if (!pso) return false;
     uint32_t views = AllocViews(kPsTextures);
-    for (uint32_t i = 0; i < 3; i++) ShaderView(src[i], fmt[i], views + i);
-    NullViews(views + 3, kPsTextures - 3);
-    L().cl->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+    for (uint32_t i = 0; i < kInputs; i++) {
+        const Pic* in = static_cast<const Pic*>(p.in[i]);
+        if (in) Transition(in->res, *in->state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        D3D12_SHADER_RESOURCE_VIEW_DESC v = PictureView(in);
+        dev_->CreateShaderResourceView(in ? in->res : nullptr, &v, ViewCpu(views + i));
+    }
+    NullViews(views + kInputs, kPsTextures - kInputs);
+    LinearSamplers();  // before the targets: a full sampler heap starts a new command list
+    L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
     D3D12_RECT sc{0, 0, LONG(w), LONG(h)};
+    if (p.rect[2]) sc = {p.rect[0], p.rect[1], p.rect[2], p.rect[3]};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
-    if (blend >= 0) {
-        float f[4] = {blend, blend, blend, blend};
-        L().cl->OMSetBlendFactor(f);
+    FullScreen(pso, views, p.constants, p.bytes);
+    last_draw_ = {};
+    return true;
+}
+
+// Render hooks
+
+void D3D12Backend::HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) {
+    if (!hooks_) return;
+    if (cap_) std::fprintf(cap_, "%04u hook command %u\n", cap_i_++, id);
+    hooks_->Command(*this, s, id, p, n);
+}
+
+void D3D12Backend::ReleasePictures() {
+    while (!pictures_.empty()) ReleasePicture(pictures_.back().get());
+}
+
+void D3D12Backend::ResetHooks() {
+    ReleasePictures();
+    hooks_->Reset(*this);
+}
+
+Picture* D3D12Backend::MakePicture(uint32_t w, uint32_t h, DXGI_FORMAT fmt, const void* pixels, uint32_t pitch) {
+    if (free_rtv_.empty()) return nullptr;
+    auto p = std::make_unique<Pic>();
+    p->w = w;
+    p->h = h;
+    p->fmt = p->read = fmt;
+    p->state = &p->own_state;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d = TextureDesc(fmt, w, h);
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, p->own_state, nullptr,
+                                             IID_PPV_ARGS(&p->own)))) {
+        return nullptr;
     }
-    FullScreen(pso, views, p);
+    p->res = p->own.Get();
+    p->view = free_rtv_.back();
+    free_rtv_.pop_back();
+    dev_->CreateRenderTargetView(p->res, nullptr, Rtv(p->view));
+    FillPicture(*p, pixels, pitch);
+    pictures_.push_back(std::move(p));
+    return pictures_.back().get();
+}
+
+// pixels, or black without any
+void D3D12Backend::FillPicture(Pic& p, const void* pixels, uint32_t pitch) {
+    if (!pixels) {
+        Transition(p.res, *p.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        float black[4] = {};
+        L().cl->ClearRenderTargetView(Rtv(p.view), black, 0, nullptr);
+        return;
+    }
+    const auto* from = static_cast<const uint8_t*>(pixels);
+    UploadRows(p.res, 0, std::vector<uint8_t>(from, from + size_t(pitch) * p.h), pitch);
+}
+
+void D3D12Backend::ReleasePicture(Picture* p) {
+    auto it = std::find_if(pictures_.begin(), pictures_.end(), [&](const auto& own) { return own.get() == p; });
+    if (it == pictures_.end()) return;
+    free_rtv_.push_back((*it)->view);
+    Release(std::move((*it)->own));
+    for (auto& copy : (*it)->texel) Release(std::move(copy));
+    pictures_.erase(it);
+}
+
+Picture* D3D12Backend::Lend(TargetBase& base, bool stencil) {
+    Target& t = static_cast<Target&>(base);
+    ApplySpanClear(t);
+    Pic& p = lent_.emplace_back();
+    p.w = t.w;
+    p.h = t.h;
+    p.fmt = t.depth ? DXGI_FORMAT_R32_FLOAT : t.fmt;
+    p.res = t.res.Get();
+    p.state = &t.state;
+    p.read = t.depth ? kDepthRead : t.fmt;
+    if (stencil) p.read = kStencilRead;
+    p.samples = t.samples;
+    return &p;
+}
+
+Picture* D3D12Backend::FindResolve(uint32_t address, uint64_t key) {
+    auto it = resolved_.find(ResolvedKey(address, key));
+    if (it == resolved_.end() || !it->second.res || it->second.faces > 1) return nullptr;
+    Resolved& r = it->second;
+    // the view is of the level resolved last
+    if (r.levels > 1) {
+        D3D12_RENDER_TARGET_VIEW_DESC top{};
+        top.Format = r.format;
+        top.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev_->CreateRenderTargetView(r.res.Get(), &top, Rtv(r.view));
+    }
+    Pic& p = lent_.emplace_back();
+    p.w = uint32_t(std::ceil(r.width * r.scale));
+    p.h = uint32_t(std::ceil(r.height * r.scale));
+    p.fmt = p.read = r.format;
+    p.res = r.res.Get();
+    p.state = &r.state;
+    p.view = r.view;
+    return &p;
+}
+
+bool D3D12Backend::RunPass(const PassInfo& p, Picture& out) {
+    Pic& to = static_cast<Pic&>(out);
+    if (to.view == kNoView) return false;
+    Transition(to.res, *to.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    return DrawPass(p, Rtv(to.view), to.w, to.h, to.fmt, 1);
+}
+
+bool D3D12Backend::RunPass(const PassInfo& p, TargetBase& out) {
+    Target& t = static_cast<Target&>(out);
+    if (t.depth) return false;
+    ApplySpanClear(t);
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!DrawPass(p, Rtv(t.view), t.w, t.h, t.fmt, t.samples)) return false;
+    t.drawn = true;
+    return true;
+}
+
+std::string D3D12Backend::PixelHlsl() {
+    const Shader* ps = last_draw_.state ? last_draw_.state->ps : nullptr;
+    if (!ps) return {};
+    ShaderInfo info;
+    return TranslateShader(ShaderStage::Pixel, ps->code.data(), ps->code.size(), *last_draw_.ps_opt, info);
+}
+
+bool D3D12Backend::Redraw(const std::string& pixel_hlsl, Picture& out) {
+    Pic& to = static_cast<Pic&>(out);
+    const LastDraw& d = last_draw_;
+    if (!d.bound || to.view == kNoView || to.w != d.bound->w || to.h != d.bound->h) return false;
+    // kept with the title's shader, as a build thread may still be on it once this renderer went
+    const Shader* owner = d.state->ps ? d.state->ps : d.state->vs;
+    auto& ps = Host(owner).variants[Hash64(pixel_hlsl.data(), pixel_hlsl.size(), owner->hash)];
+    if (!ps) {
+        ps = std::make_unique<Variant>();
+        Build(*ps, pixel_hlsl, barycentrics_ ? L"ps_6_1" : L"ps_6_0");
+    }
+    if (ps->building.load(std::memory_order_acquire)) Want(ps->wanted);
+    if (ps->building.load(std::memory_order_acquire) || ps->dxil.empty()) return false;
+    PipelineKey k = *d.key;
+    k.ps = ps->key;
+    std::fill(std::begin(k.rt_formats), std::end(k.rt_formats), 0);
+    k.rt_formats[0] = to.fmt;
+    k.ds_format = 0;
+    k.samples = 1;
+    std::fill(std::begin(k.blend), std::end(k.blend), kNoBlend);
+    k.color_mask = 0xF;
+    k.color_control = k.depth_control = 0;
+    ID3D12PipelineState* pso = EnsurePipeline(k, *d.vs, ps.get());
+    if (!pso) return false;
+    Transition(to.res, *to.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(to.view);
+    L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    L().cl->SetPipelineState(pso);
+    L().cl->DrawIndexedInstanced(d.count, 1, 0, 0, 0);
+    Unbind();
+    return true;
+}
+
+bool D3D12Backend::ReadTexel(Picture& picture, uint32_t x, uint32_t y, void* texel) {
+    Pic& p = static_cast<Pic&>(picture);
+    if (!p.own || x >= p.w || y >= p.h) return false;
+    ComPtr<ID3D12Resource>& buffer = p.texel[p.next];
+    uint64_t& fence = p.fence[p.next];
+    if (fence > fence_->GetCompletedValue()) return false;
+    uint32_t bytes = PictureTexelBytes(p.fmt);
+    bool got = false;
+    if (fence) {
+        D3D12_RANGE range{0, bytes};
+        D3D12_RANGE none{0, 0};
+        void* from = nullptr;
+        got = SUCCEEDED(buffer->Map(0, &range, &from));
+        if (got) std::memcpy(texel, from, bytes);
+        if (got) buffer->Unmap(0, &none);
+        fence = 0;
+    }
+    if (!buffer) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&buffer)))) {
+            return got;
+        }
+    }
+    D3D12_TEXTURE_COPY_LOCATION dst{buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst.PlacedFootprint.Footprint = {p.fmt, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+    D3D12_TEXTURE_COPY_LOCATION src{p.res, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_BOX box{x, y, 0, x + 1, y + 1, 1};
+    Transition(p.res, *p.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    L().cl->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    fence = fence_value_ + 1;  // the next submission's
+    p.next = (p.next + 1) % kFrames;
+    return got;
 }
 
 // Capture
@@ -4641,15 +4896,17 @@ void D3D12Backend::CapRaw(Resolved& r, const std::string& name) {
 }
 
 void D3D12Backend::CapSave(Target& t, const std::string& name, float mul) {
-    DXGI_FORMAT view = t.depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ReadFormat(t);
+    DXGI_FORMAT view = t.depth ? kDepthRead : ReadFormat(t);
     CapSave(t.res.Get(), t.state, view, t.samples, t.depth, t.w, t.h, t.depth ? 1 : mul, name);
 }
 
-void D3D12Backend::Capture(Target& t, const char* tag, float mul) {
+void D3D12Backend::Capture(TargetBase& base, const char* tag) {
     if (!cap_) return;
+    Target& t = static_cast<Target&>(base);
+    last_draw_ = {};
     char name[48];
     std::snprintf(name, sizeof(name), "%04u_%s_%u", cap_i_++, tag, t.surface.base);
-    CapSave(t, name, mul);
+    CapSave(t, name, t.range);
 }
 
 // the registers that pick a step's targets and how it blends and tests

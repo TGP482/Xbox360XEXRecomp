@@ -1740,7 +1740,10 @@ std::string Translator::Translate() {
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
                             ShaderInfo& info, ShaderTarget target, const FetchLayouts& layouts) {
     info = {};
-    return Translator(stage, code, dwords, opt, info, target, layouts).Translate();
+    std::string hlsl = Translator(stage, code, dwords, opt, info, target, layouts).Translate();
+    if (!opt.variant) return hlsl;
+    return stage == ShaderStage::Vertex ? Hooks().Vertex(std::move(hlsl), opt.variant)
+                                        : Hooks().Pixel(std::move(hlsl), opt.variant);
 }
 
 FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords) {

@@ -9,9 +9,7 @@
 // host functions the guest calls through a pointer.
 namespace dispatch {
 
-#ifdef _WIN32
 bool Load(const std::filesystem::path& dll);  // the game code DLL
-#endif
 void Init();  // after the kernel and XAM exports registered
 uint32_t EntryPoint();
 bool InCode(uint32_t va);

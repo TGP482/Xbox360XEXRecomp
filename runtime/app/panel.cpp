@@ -256,15 +256,13 @@ bool* ToggleFlag(Settings& s, RowId id) {
     }
 }
 
-// a renderer extension keeps the game on Direct3D 12
 bool RendererChoice() {
-    bool extension = gpu::Renderer(Renderer::D3D11) != Renderer::D3D11;
-    return !extension && std::count_if(std::begin(kRenderers), std::end(kRenderers), gpu::Supported) > 1;
+    return std::count_if(std::begin(kRenderers), std::end(kRenderers), gpu::Supported) > 1;
 }
 
 // the setting's renderer in kRenderers, the one the game swaps to at its next frame
 int RendererIndex(const Settings& s) {
-    auto at = std::find(std::begin(kRenderers), std::end(kRenderers), gpu::Renderer(s.renderer));
+    auto at = std::find(std::begin(kRenderers), std::end(kRenderers), s.renderer);
     return int(at - std::begin(kRenderers));
 }
 

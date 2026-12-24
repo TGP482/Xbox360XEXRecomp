@@ -124,7 +124,6 @@ Signatures only store the length and hashes of each function, never any library 
 - **Frame Capture** - Press F3 to save everything the game drew in a frame, along with its textures, Direct3D calls, threads and memory. Files go in the `captures` folder, or wherever `XEX_CAPTURE_DIR` points.
 - **Sound Capture** - Press F4 to start saving every call the game makes to its audio library, how each sound was played, its samples, each submix and the mix as `.wav` files, along with levels, threads and memory, and again to stop. Files go in the same folder. Drop the `sound.capture` it makes onto the game's exe to mix the same sound again with a newer build.
 - **Debug Options** - In a debug build, set `XEX_PERF` to log frame timing, `XEX_D3D12_DEBUG` to turn on the Direct3D 12 debug layer, or `XEX_VULKAN_DEBUG` to turn on Vulkan's validation layer.
-- **Headless Harness** - Runs a game on Linux without a window, GPU, audio or controller for testing, with `harness/build.sh`.
 - **SDK Sync** - Compares the `sdk` folders in your game repositories with this one and copies changes either way, with `tools/sdk_sync`.
 
 ### Recompiler
@@ -139,7 +138,7 @@ Signatures only store the length and hashes of each function, never any library 
 - **XEX Loading** - Reads retail `.xex` files as they are on the disc, so they don't need to be decrypted or unpacked first.
 - **Kernel and XAM** - Implements the threads, files, memory, crypto, saves and profiles that games use.
 - **Direct3D 9** - Implements the Xbox 360's version of Direct3D 9. The game's shaders are translated to HLSL, and drawing runs on its own thread.
-- **Custom Rendering** - Your port can add its own passes, render targets and shader changes on Direct3D 12 through `gpu::Extension`.
+- **Custom Rendering** - Your port can add its own passes, render targets and shader changes on every renderer through `gpu::RenderHooks`.
 - **XAudio and XAudio2** - Implements both of the Xbox 360's audio engines, with XMA decoded through FFmpeg.
 - **Switching Between XEXs** - Starts the matching exe when the game loads another `.xex`, and keeps the picture on screen while it does.
 

@@ -5,8 +5,10 @@
 #include "gpu/backend_common.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
+#include "gpu/hooks_common.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
+#include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/xenos_format.h"
@@ -24,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -156,29 +159,37 @@ uint32_t Swizzle(const xenos::TextureFetch& t) {
            uint32_t(t.swizzle[3]) << 9;
 }
 
-// where the title's Direct3D put a render target in EDRAM
-struct Edram {
-    uint32_t base = 0;    // EDRAM tile
-    uint32_t format = 0;  // RB_COLOR_INFO or RB_DEPTH_INFO format
-    uint32_t samples = 1;
-    uint32_t pitch = 0;   // title pixels
-};
-
 // a console render target as this renderer holds it
-struct Target {
+struct Target : TargetBase {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> srv;  // the whole target, by sample when multisampled; depth as its float
-    bool depth = false;
-    Edram surface;
-    uint32_t samples = 1;  // host samples: the title's, or the MSAA setting's on a multisampled target
-    uint32_t width = 0;    // title pixels
-    uint32_t height = 0;
-    uint32_t w = 0;  // host pixels
-    uint32_t h = 0;
-    float scale = 1;
-    DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;  // a colour target's view format
+    // the hooks', made when asked for: a gamma target as linear colour, a depth target's stencil
+    ComPtr<ID3D11ShaderResourceView> linear_srv;
+    ComPtr<ID3D11ShaderResourceView> stencil_srv;
+};
+
+// the hooks' picture: one of MakePicture's or another's lent out, which rtv is null for when it only reads
+struct Pic : Picture {
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    // ReadTexel's copies, those the GPU may still be writing
+    ComPtr<ID3D11Texture2D> texel[kFrames];
+    bool pending[kFrames] = {};
+    uint32_t next = 0;
+};
+
+// by PassBlend
+constexpr D3D11_BLEND kPassSrc[] = {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO,
+                                    D3D11_BLEND_ONE};
+constexpr D3D11_BLEND kPassDest[] = {D3D11_BLEND_ZERO, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA,
+                                     D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ONE};
+
+// a pass's shaders, null when they failed
+struct PassShaders {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
 };
 
 // what a texture fetch constant points at, uploaded once per change of its guest bytes
@@ -187,6 +198,7 @@ struct Texture {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t levels = 1;
     bool cube = false;
+    uint8_t flags = 0;  // RenderHooks::Decoded's
     uint64_t hash = 0;
     uint64_t checked = ~0ull;  // present it was last hashed in
     // the guest bytes it covers, hashed ahead for the present in hashed_for
@@ -433,7 +445,7 @@ void LogPerf() {
 
 void TakeHash(Texture& tex);
 
-class D3D11Backend final : public Backend {
+class D3D11Backend final : public Backend, public PassContext {
 public:
     ~D3D11Backend() override;
     bool Init(uint32_t width, uint32_t height) override;
@@ -444,11 +456,34 @@ public:
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
     void ReadExports(uint32_t base) override;
+    void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override;
     void Present(const uint32_t front[6]) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
     bool Lost() override { return lost_.load(std::memory_order_relaxed); }
+
+    // RenderContext
+    app::Renderer Api() const override { return app::Renderer::D3D11; }
+    Picture* MakePicture(uint32_t w, uint32_t h, DXGI_FORMAT fmt, const void* pixels = nullptr,
+                         uint32_t pitch = 0) override;
+    void ReleasePicture(Picture* p) override;
+    TargetBase* FindTarget(const Edram& e, bool depth) override {
+        return FindTargetIn(targets_, *hooks_, e, depth);
+    }
+    Picture* FindResolve(uint32_t address, uint64_t key = 0) override;
+    bool RunPass(const PassInfo& p, Picture& out) override;
+    bool RunPass(const PassInfo& p, TargetBase& out) override;
+    std::string PixelHlsl() override;
+    bool Redraw(const std::string& pixel_hlsl, Picture& out) override;
+    bool ReadTexel(Picture& p, uint32_t x, uint32_t y, void* texel) override;
+    void Capture(TargetBase& t, const char* tag) override;
+    float Scale() const override { return scale_; }
+    void GuestSize(uint32_t& w, uint32_t& h) const override {
+        w = guest_w_;
+        h = guest_h_;
+    }
+    uint64_t Presents() const override { return presents_; }
 
 private:
     bool CreateDevice();
@@ -467,6 +502,7 @@ private:
         return std::min(scale, float(max_size_) / float(std::max(w, h)));
     }
     void MakeTargetViews(Target& t);
+    ComPtr<ID3D11ShaderResourceView> MakeTargetSrv(const Target& t, DXGI_FORMAT fmt);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
     Target* DepthTarget(const State& s, uint32_t height);
@@ -481,6 +517,7 @@ private:
     // shaders and states
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts = {});
     Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
+    void Build(Variant& v, std::string hlsl, const wchar_t* profile);
     ID3D11VertexShader* VertexShader(const Variant& v);
     ID3D11PixelShader* PixelShader(const Variant& v);
     bool Async() const { return app::Get().async_shaders && !cap_; }
@@ -490,9 +527,10 @@ private:
     bool EnsurePass(Pass p);
 
     // textures
-    Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b);
-    ID3D11ShaderResourceView* TextureView(const TextureBinding& b, const uint32_t fetch[6],
-                                          const Resolved** resolve = nullptr);
+    Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage, uint32_t slot);
+    void TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]);
+    ID3D11ShaderResourceView* TextureView(const TextureBinding& b, const uint32_t fetch[6], ShaderStage stage,
+                                          uint32_t slot, const Resolved** resolve = nullptr);
     Texture* EnsureTexture(const xenos::TextureFetch& t);
     Texture* FrameTexture(const uint32_t fetch[6], const xenos::TextureFetch& t);
     void HashAhead();
@@ -513,6 +551,7 @@ private:
         float scale = 1;
         Target* rt = nullptr;  // the first colour target
         Target* ds = nullptr;
+        Target* color[4] = {};  // each colour target bound
     };
     bool BindTargets(const State& s, const ShaderInfo& ps, StateKey& k, Bound& b);
     void FillKeyStates(const State& s, float scale, StateKey& k) const;
@@ -520,7 +559,7 @@ private:
                        uint32_t& max);
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
     void UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
-    void BindConstants(const State& s, const DrawConstants& c);
+    void BindConstants(const State& s, DrawConstants& c, const Target* rt, uint32_t blend);
     void BindFloats(ShaderStage stage, const uint8_t* be, const uint64_t (&read)[2]);
     void BindBuffer(uint32_t stages, uint32_t slot, const void* data, uint32_t size);
     void SetConstantBuffer(ShaderStage stage, uint32_t slot, uint32_t offset, uint32_t size);
@@ -547,14 +586,20 @@ private:
     void ResizeSwap();
     bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
     bool EnsureOutTargets();
-    bool EnsureHdrShaders();
     void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
                     ID3D11RenderTargetView* rtv);
-    void DrawFront(const xenos::TextureFetch& t, ID3D11RenderTargetView* rtv);
+    const Pic* HookedFrame(const xenos::TextureFetch& t);
+    void DrawFront(const xenos::TextureFetch& t, const Pic* shown, ID3D11RenderTargetView* rtv);
     void RenderUi(ID3D11RenderTargetView* rtv);
-    void PresentHdr(const xenos::TextureFetch& t);
+    void PresentHdr(const xenos::TextureFetch& t, const Pic* shown);
     void ShowFrame(const xenos::TextureFetch& t);
     void ApplySettings();
+
+    // a game's passes and pictures
+    const PassShaders& EnsurePassShaders(const PassInfo& p);
+    bool DrawPass(const PassInfo& p, ID3D11RenderTargetView* rtv, uint32_t w, uint32_t h);
+    Picture* Lend(TargetBase& t, bool stencil) override;
+    void ResetHooks();
 
     // F3 capture under XEX_CAPTURE_DIR, else captures beside the exe: the next frame's draws listed, each target
     // saved as the frame leaves it
@@ -600,13 +645,24 @@ private:
     ComPtr<ID3D11RenderTargetView> out_rtv_[2];
     ComPtr<ID3D11ShaderResourceView> out_srv_[2];
     uint32_t out_w_ = 0, out_h_ = 0;
-    ComPtr<ID3D11VertexShader> hdr_vs_;
-    ComPtr<ID3D11PixelShader> hdr_ps_;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
     uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
     uint32_t msaa_set_ = 0;  // app::Settings::msaa they came from
     uint32_t max_size_ = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+
+    RenderHooks* hooks_ = nullptr;
+    HookedConstants hooked_constants_;
+    std::vector<std::unique_ptr<Pic>> pictures_;  // MakePicture's
+    std::deque<Pic> lent_;                        // until the present
+    std::unordered_map<uint64_t, PassShaders> pass_shaders_;  // by PassSourceHash
+    // the draw Drawn is about, for PixelHlsl and Redraw; none once a pass ran over what it set
+    struct LastDraw {
+        const State* state = nullptr;
+        const ShaderOptions* ps_opt = nullptr;
+        const TargetBase* bound = nullptr;
+        uint32_t count = 0;
+    } last_draw_;
 
     Ring data_;    // indices and vertex bytes
     Ring consts_;  // constant buffers
@@ -643,6 +699,8 @@ private:
     ComPtr<ID3D11VertexShader> pass_vs_;
     ComPtr<ID3D11PixelShader> pass_ps_[size_t(Pass::Count)];
     ComPtr<ID3D11SamplerState> linear_;
+    ComPtr<ID3D11SamplerState> point_;
+    ComPtr<ID3D11BlendState> pass_blend_[std::size(kPassSrc)];  // by PassBlend
     ComPtr<ID3D11RasterizerState> pass_raster_;
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];  // none, then clear_depth's: written always
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
@@ -738,6 +796,11 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     ctx_->IASetInputLayout(nullptr);
     ctx_->VSSetShaderResources(kDxbcVertexSlot, 1, vertices_view_.GetAddressOf());
     Unbind();
+    hooks_ = g_render_hooks.get();
+    if (hooks_) {
+        hooks_->Settings();
+        hooks_->Reset(*this);
+    }
     LOGR("D3D11: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
     return true;
@@ -851,6 +914,14 @@ void D3D11Backend::CreateFrames() {
     ls.AddressU = ls.AddressV = ls.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     ls.MaxLOD = D3D11_FLOAT32_MAX;
     dev_->CreateSamplerState(&ls, &linear_);
+    ls.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    dev_->CreateSamplerState(&ls, &point_);
+    for (size_t i = 0; i < std::size(kPassSrc); i++) {
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0] = {i != 0, kPassSrc[i], kPassDest[i], D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ONE,
+                              D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+        dev_->CreateBlendState(&bd, &pass_blend_[i]);
+    }
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
@@ -917,9 +988,16 @@ void D3D11Backend::Unmap() {
 
 // Targets
 
+// the format a colour target's texels are read in, raw where the hooks left the console's
+DXGI_FORMAT ReadFormat(const Target& t) {
+    return t.fmt == ColorFormat(t.surface.format) ? ColorReadFormat(t.surface.format) : t.fmt;
+}
+
 Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height) {
     if (width == 0) return nullptr;
-    uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, 0);
+    uint64_t key = 0;
+    if (hooks_ && !hooks_->TargetKey(sf, depth, key)) return nullptr;
+    uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, key);
     Target& t = targets_[map_key];
     if (t.tex && t.height >= height) return &t;
     Target old = std::move(t);
@@ -927,10 +1005,14 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     t.depth = depth;
     t.surface = sf;
     t.samples = HostSamples(sf.samples);
+    t.key = key;
+    t.tag = old.tag;
     t.width = width;
     t.height = std::max(height, old.height);
-    t.scale = EdgeScale(scale_, t.width, t.height);
+    t.scale = scale_;
     t.fmt = depth ? kDepthFormat : ColorFormat(sf.format);
+    if (hooks_) hooks_->MakeTarget(sf, depth, t.width, t.height, t.scale, t.samples, t.fmt);
+    t.scale = EdgeScale(t.scale, t.width, t.height);
     t.w = uint32_t(std::ceil(t.width * t.scale));
     t.h = uint32_t(std::ceil(t.height * t.scale));
     D3D11_TEXTURE2D_DESC d{};
@@ -938,7 +1020,8 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     d.Height = std::max(t.h, 1u);
     d.MipLevels = 1;
     d.ArraySize = 1;
-    d.Format = depth ? DXGI_FORMAT_R32G8X24_TYPELESS : ColorResourceFormat(sf.format);
+    DXGI_FORMAT resource = t.fmt == ColorFormat(sf.format) ? ColorResourceFormat(sf.format) : t.fmt;
+    d.Format = depth ? DXGI_FORMAT_R32G8X24_TYPELESS : resource;
     d.SampleDesc.Count = t.samples;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE | (depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET);
     if (FAILED(dev_->CreateTexture2D(&d, nullptr, &t.tex))) {
@@ -948,6 +1031,8 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
         return nullptr;
     }
     MakeTargetViews(t);
+    ReleasePicture(old.copy);
+    ReleasePicture(old.stencil);
     if (depth) {
         ctx_->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0, 0);
     } else {
@@ -965,23 +1050,28 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
 
 void D3D11Backend::MakeTargetViews(Target& t) {
     bool ms = t.samples > 1;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-    sv.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-    sv.Texture2D.MipLevels = 1;
     if (t.depth) {
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
         dv.Format = kDepthFormat;
         dv.ViewDimension = ms ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
         dev_->CreateDepthStencilView(t.tex.Get(), &dv, &t.dsv);
-        sv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     } else {
         D3D11_RENDER_TARGET_VIEW_DESC rv{};
         rv.Format = t.fmt;
         rv.ViewDimension = ms ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
         dev_->CreateRenderTargetView(t.tex.Get(), &rv, &t.rtv);
-        sv.Format = ColorReadFormat(t.surface.format);
     }
-    dev_->CreateShaderResourceView(t.tex.Get(), &sv, &t.srv);
+    t.srv = MakeTargetSrv(t, t.depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ReadFormat(t));
+}
+
+ComPtr<ID3D11ShaderResourceView> D3D11Backend::MakeTargetSrv(const Target& t, DXGI_FORMAT fmt) {
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = fmt;
+    sv.ViewDimension = t.samples > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    dev_->CreateShaderResourceView(t.tex.Get(), &sv, &srv);
+    return srv;
 }
 
 // want samples, fewer until the GPU has them for every target format; 0 is 1
@@ -1010,22 +1100,23 @@ void D3D11Backend::DropTargets() {
 }
 
 Target* D3D11Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
-    uint32_t info = ColorInfo(s, i);
-    Edram sf{Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
+    Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
-        auto made = targets_.find(TargetMapKey(sf.base, kColor2_10_10_10Float, sf.samples, false, width, 0));
-        if (made != targets_.end() && made->second.tex) sf.format = kColor2_10_10_10Float;
+        Edram held = sf;
+        held.format = kColor2_10_10_10Float;
+        uint64_t key = 0;
+        bool keyed = !hooks_ || hooks_->TargetKey(held, false, key);
+        auto made = targets_.find(TargetMapKey(held.base, held.format, held.samples, false, width, key));
+        if (keyed && made != targets_.end() && made->second.tex) sf = held;
     }
     return EnsureTarget(sf, false, width, height);
 }
 
 Target* D3D11Backend::DepthTarget(const State& s, uint32_t height) {
-    uint32_t info = s.Reg(kRbDepthInfo);
-    Edram sf{Bits(info, 0, 12), Bits(info, 16, 1), SurfaceSamples(s), SurfacePitch(s)};
-    return EnsureTarget(sf, true, TargetWidth(s), height);
+    return EnsureTarget(DepthSurface(s), true, TargetWidth(s), height);
 }
 
 // EDRAM tiles hold 80 x 16 samples of 32 bits, 40 x 16 of 64
@@ -1061,10 +1152,11 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
             ctx_->ClearDepthStencilView(t.dsv.Get(), f, 1 - z, stencil);
         }
     } else if (flags & kClearColors) {
+        float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
         if (rect) {
-            ctx_->ClearView(t.rtv.Get(), color, rect, 1);
+            ctx_->ClearView(t.rtv.Get(), held, rect, 1);
         } else {
-            ctx_->ClearRenderTargetView(t.rtv.Get(), color);
+            ctx_->ClearRenderTargetView(t.rtv.Get(), held);
         }
     }
 }
@@ -1140,15 +1232,20 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, const Fe
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc,
                                        layouts);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
-    g_perf.shaders++;
-    if (FindHlsl(hlsl, profile, v->dxbc, ShaderTarget::Dxbc)) return v.get();
-    if (Async()) {
-        v->building = true;
-        Post([variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); });
-    } else {
-        BuildVariant(*v, hlsl, profile);
-    }
+    Build(*v, std::move(hlsl), profile);
     return v.get();
+}
+
+// from the cache, else on a build thread when async
+void D3D11Backend::Build(Variant& v, std::string hlsl, const wchar_t* profile) {
+    g_perf.shaders++;
+    if (FindHlsl(hlsl, profile, v.dxbc, ShaderTarget::Dxbc)) return;
+    if (Async()) {
+        v.building = true;
+        Post([variant = &v, hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); });
+    } else {
+        BuildVariant(v, hlsl, profile);
+    }
 }
 
 ID3D11VertexShader* D3D11Backend::VertexShader(const Variant& v) {
@@ -1299,8 +1396,11 @@ void D3D11Backend::RunPass(Pass p, ID3D11RenderTargetView* rtv, ID3D11ShaderReso
 // Textures
 
 // the resolve a fetch reads in place of guest memory, null for none
-Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const TextureBinding& b) {
-    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
+Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage,
+                                     uint32_t slot) {
+    uint64_t key = 0;
+    if (hooks_) hooks_->Sample(t.base, stage, slot, key);
+    auto resolved = resolved_.find(ResolvedKey(t.base, key));
     if (resolved == resolved_.end()) return nullptr;
     Resolved* r = &resolved->second;
     // an address taking turns between sizes is read at the size the fetch asks for
@@ -1318,12 +1418,24 @@ Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const Texture
     return fits && !blocks ? r : nullptr;
 }
 
+// what the hooks' Sampled makes of each texture the stage binds
+void D3D11Backend::TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]) {
+    for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
+        uint32_t fetch[6];
+        ReadFetch(s, info.textures[i].fetch, fetch);
+        xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        bool resolve = FindResolved(t, info.textures[i], stage, i) != nullptr;
+        Texture* tex = resolve ? nullptr : FrameTexture(fetch, t);
+        hooks_->Sampled(t, resolve, tex ? tex->flags : 0, flags[i]);
+    }
+}
+
 // the view a fetch reads, null where the host holds no texture or not of the dimension the fetch reads, which reads
 // zero; resolve, when given, the resolve it reads
 ID3D11ShaderResourceView* D3D11Backend::TextureView(const TextureBinding& b, const uint32_t fetch[6],
-                                                    const Resolved** resolve) {
+                                                    ShaderStage stage, uint32_t slot, const Resolved** resolve) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
-    if (Resolved* r = FindResolved(t, b)) {
+    if (Resolved* r = FindResolved(t, b, stage, slot)) {
         if (resolve) *resolve = r;
         return r->srv.Get();
     }
@@ -1529,6 +1641,7 @@ void D3D11Backend::UploadTexture(Texture& tex, const xenos::TextureFetch& t) {
     uint32_t faces = volume ? 1 : std::max(t.depth, 1u);
     std::vector<uint8_t> rows;
     std::vector<uint8_t> planes;
+    tex.flags = 0;
     g_perf.tex_uploads++;
     const uint8_t* memory = Guest(0);
     for (uint32_t face = 0; face < faces; face++) {
@@ -1537,6 +1650,7 @@ void D3D11Backend::UploadTexture(Texture& tex, const xenos::TextureFetch& t) {
             uint32_t pitch = 0;
             if (!volume) {
                 xenos::LoadLevel(memory, t, levels[l], face, rows, pitch);
+                if (hooks_) hooks_->Decoded(t, face, l, rows, pitch, tex.flags);
                 ctx_->UpdateSubresource(tex.res.Get(), sub, nullptr, rows.data(), pitch, 0);
                 g_perf.tex_bytes += rows.size();
                 continue;
@@ -1546,6 +1660,7 @@ void D3D11Backend::UploadTexture(Texture& tex, const xenos::TextureFetch& t) {
             size_t plane = 0;
             for (uint32_t z = 0; z < depth; z++) {
                 xenos::LoadLevel(memory, t, levels[l], z, rows, pitch);
+                if (hooks_) hooks_->Decoded(t, z, l, rows, pitch, tex.flags);
                 plane = rows.size();
                 planes.insert(planes.end(), rows.begin(), rows.end());
             }
@@ -1604,7 +1719,7 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
         uint32_t fetch[6];
         ReadFetch(s, b.fetch, fetch);
         const Resolved* resolve = nullptr;
-        views[i] = TextureView(b, fetch, &resolve);
+        views[i] = TextureView(b, fetch, stage, i, &resolve);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
         swizzles[i] = Swizzle(t);
         if (resolve && resolve->faces == 1) {
@@ -1664,6 +1779,7 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
         if (!t) continue;
         ApplySpanClear(*t);
         if (!b.rt) b.rt = t;
+        b.color[i] = t;
         rtv[i] = t->rtv.Get();
         count = i + 1;
     }
@@ -1900,10 +2016,12 @@ void D3D11Backend::BindFloats(ShaderStage stage, const uint8_t* be, const uint64
 }
 
 // float, bool and loop constants come big endian from the title's banks: swapped as they go up
-void D3D11Backend::BindConstants(const State& s, const DrawConstants& c) {
+// blend: colour 0's RB_BLENDCONTROL
+void D3D11Backend::BindConstants(const State& s, DrawConstants& c, const Target* rt, uint32_t blend) {
     static const uint64_t kNone[2] = {};
-    BindFloats(ShaderStage::Vertex, s.consts, s.vs->info.constants);
-    BindFloats(ShaderStage::Pixel, s.consts + kConstBytes, s.ps ? s.ps->info.constants : kNone);
+    const uint8_t* floats = hooks_ ? hooked_constants_.Edit(*hooks_, s, c, rt, blend) : s.consts;
+    BindFloats(ShaderStage::Vertex, floats, s.vs->info.constants);
+    BindFloats(ShaderStage::Pixel, floats + kConstBytes, s.ps ? s.ps->info.constants : kNone);
     uint32_t flow[sizeof(FlowConstants) / 4];
     for (uint32_t i = 0; i < 8; i++) flow[i] = Be32(s.bools + i * 4);
     for (uint32_t i = 0; i < 32; i++) flow[8 + i] = Be32(s.loops + i * 4);
@@ -1914,14 +2032,22 @@ void D3D11Backend::BindConstants(const State& s, const DrawConstants& c) {
 // the draw state set since is set again by the next draw
 void D3D11Backend::Unbind() { binds_ = {}; }
 
-void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
+void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     auto skip = [&](const char* why) {
-        if (cap_) CapSkip(cap_, cap_i_++, s, a, why);
+        if (cap_) CapSkip(cap_, cap_i_++, s, given, why);
     };
     if (!s.vs || !s.consts || !s.fetch) return skip("no shader or constants");
-    if (!a.count) return skip("no vertices");
+    if (!given.count) return skip("no vertices");
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
+    DrawEnd draw_end{hooks_};
+    DrawArgs edited;
+    if (hooks_) {
+        hooks_->BeginDraw(s);
+        edited = given;
+        if (!hooks_->Geometry(s, edited)) return skip("the game's hooks");
+    }
+    const DrawArgs& a = hooks_ ? edited : given;
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     ShaderOptions ps_opt;
@@ -1929,6 +2055,11 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
+    if (hooks_) {
+        PickVariants(s, vs_opt, ps_opt);
+        TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
+        if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
+    }
     FillFetchLayouts(a, s.vs->info, draw_layouts_);
     Variant* vs = EnsureVariant(s.vs, vs_opt, draw_layouts_);
     // no pixel shader: a depth only draw
@@ -1947,12 +2078,17 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     StateKey k;
     Bound bound;
     if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
+    if (hooks_ && hooks_->Bound(*this, s, TargetsOf(bound)) && !BindTargets(s, ps_info, k, bound)) {
+        return skip("no target written");
+    }
     // saving the last target drew passes over what this draw set
     if (cap_ && bound.rt && CapStep(bound.rt)) BindTargets(s, ps_info, k, bound);
     FillKeyStates(s, bound.scale, k);
     // a point and a rectangle face either way
     if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!bound.ds) k.depth_control = 0;
+    uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
+    if (hooks_) EditStates(*hooks_, s, k, stencil_ref);
     // the draw's uploads fit before either ring starts over
     Reserve(data_, kDrawData);
     Reserve(consts_, kDrawConsts);
@@ -1976,7 +2112,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
     c.depth_ps = draw_resolves_.depth;
-    BindConstants(s, c);
+    BindConstants(s, c, bound.rt, k.blend[0]);
     g_perf.draws++;
 
     float factor[4];
@@ -1986,13 +2122,14 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     bool factor_changed = Latch(binds_.blend_factor, factor);
     if (Latch(binds_.blend, blend) || factor_changed) ctx_->OMSetBlendState(blend, factor, 0xFFFFFFFF);
     ID3D11DepthStencilState* depth = DepthState(k);
-    uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
     bool ref_changed = Latch(binds_.stencil_ref, stencil_ref);
     if (Latch(binds_.depth, depth) || ref_changed) ctx_->OMSetDepthStencilState(depth, stencil_ref);
     ID3D11RasterizerState* raster = RasterState(k);
     if (Latch(binds_.raster, raster)) ctx_->RSSetState(raster);
-    D3D11_VIEWPORT vp{0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale), 0, 1};
+    float view[4] = {0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale)};
     RECT sc = HostRect(GuestScissor(s, bound.w, bound.h), bound.scale);
+    if (hooks_) hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
+    D3D11_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
     if (Latch(binds_.viewport, vp)) ctx_->RSSetViewports(1, &vp);
     if (Latch(binds_.scissor, sc)) ctx_->RSSetScissorRects(1, &sc);
     if (Latch(binds_.vs, vso)) ctx_->VSSetShader(vso, nullptr, 0);
@@ -2028,7 +2165,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
             uint32_t fetch[6];
             ReadFetch(s, ps_info.textures[i].fetch, fetch);
             xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
-            bool resolve = FindResolved(t, ps_info.textures[i]) != nullptr;
+            bool resolve = FindResolved(t, ps_info.textures[i], ShaderStage::Pixel, i) != nullptr;
             std::fprintf(cap_, "     tex %u at %08X format %u %ux%u%s\n", i, t.base, uint32_t(t.format), t.width,
                          t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
@@ -2038,13 +2175,17 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
             uint32_t fetch[6];
             ReadFetch(s, vs->info.textures[i].fetch, fetch);
             xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
-            bool resolve = FindResolved(t, vs->info.textures[i]) != nullptr;
+            bool resolve = FindResolved(t, vs->info.textures[i], ShaderStage::Vertex, i) != nullptr;
             std::fprintf(cap_, "     vtex %u fetch %u at %08X format %u %ux%u%s\n", i, vs->info.textures[i].fetch,
                          t.base, uint32_t(t.format), t.width, t.height, resolve ? " resolve" : "");
             CapFetch(cap_, fetch, t);
             if (!resolve) CapTexture(cap_dir_, t);
         }
     }
+    if (!hooks_) return;
+    last_draw_ = {&s, &ps_opt, bound.rt ? bound.rt : bound.ds, count};
+    hooks_->Drawn(*this, s);
+    last_draw_ = {};
 }
 
 // null for a draw without a stream
@@ -2108,6 +2249,7 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
     uint32_t height = TargetHeight(s);
     uint32_t width = TargetWidth(s);
     Rect r = GuestScissor(s, width, height);
+    if (hooks_) rect = hooks_->Clear(s, rect);
     if (rect) {
         r = {std::max(r.x1, rect->x1), std::max(r.y1, rect->y1), std::min(r.x2, rect->x2), std::min(r.y2, rect->y2)};
     }
@@ -2138,6 +2280,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     if (src) ApplySpanClear(*src);
     const xenos::FormatInfo& fi = xenos::Info(xenos::TexFormat(r.dst_format));
+    bool copies = src && (!hooks_ || hooks_->Resolving(*this, s, *src, r));
     if (src && cap_) {
         std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
                      src->surface.base, r.dst_base, r.dst_format);
@@ -2149,19 +2292,21 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         std::snprintf(name, sizeof(name), "%04u_resolve_%08X", cap_i_++, r.dst_base);
         CapSave(*src, name);
     }
-    if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && r.dst_level < r.dst_levels) {
+    if (copies && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && r.dst_level < r.dst_levels) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
         DXGI_FORMAT host = fi.host;
         float ints[4] = {};
         IntegerResolve(r, host, ints);
         if (RawResolve(s, r, src->depth, src->surface.format)) host = ColorFormat(src->surface.format);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), host, w, h, src->scale, r.dst_faces, r.dst_levels);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, src->scale, r.dst_faces,
+                                       r.dst_levels);
         dst.copied = -1;
         if (dst.tex) CopyResolve(*src, dst, r);
+        if (dst.tex && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);
         if (read != cpu_reads_.end()) ReadBackResolve(read->second, dst);
-    } else if (src) {
+    } else if (copies) {
         static bool logged = false;
         if (!std::exchange(logged, true)) LOGR("D3D11: resolve to format %u left out", r.dst_format);
     }
@@ -2269,9 +2414,12 @@ void D3D11Backend::Copy(const CopyArgs& c) {
         return;
     }
     if (dst.mip_min || src.base == dst.base) return;
-    auto from = resolved_.find(ResolvedKey(src.base, 0));
+    std::vector<uint64_t> keys;  // the source's resolves, one per target key
+    for (auto& [key, r] : resolved_) {
+        if (uint32_t(key) == src.base && !src.mip_min && r.tex) keys.push_back(key >> 32);
+    }
     const xenos::FormatInfo& fi = xenos::Info(dst.format);
-    if (src.mip_min || from == resolved_.end() || !from->second.tex || fi.convert == xenos::Convert::Unsupported) {
+    if (keys.empty() || fi.convert == xenos::Convert::Unsupported) {
         DropResolved(dst.base);
         return;
     }
@@ -2281,9 +2429,12 @@ void D3D11Backend::Copy(const CopyArgs& c) {
     if (sr.x2 <= sr.x1 || sr.y2 <= sr.y1) sr = {0, 0, int32_t(src.width), int32_t(src.height)};
     Rect dr = c.dst_rect;
     if (dr.x2 <= dr.x1 || dr.y2 <= dr.y1) dr = {0, 0, int32_t(dst.width), int32_t(dst.height)};
-    Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height, from->second.scale);
-    out.copied = int32_t(dst.format);
-    if (out.tex) CopyResolved(resolved_[ResolvedKey(src.base, 0)], out, sr, dr);
+    for (uint64_t key : keys) {
+        Resolved& in = resolved_[ResolvedKey(src.base, key)];
+        Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, in.scale);
+        out.copied = int32_t(dst.format);
+        if (out.tex) CopyResolved(in, out, sr, dr);
+    }
 }
 
 // from's rect over to's, filtered as D3DX's linear and box filters do
@@ -2493,17 +2644,6 @@ bool D3D11Backend::EnsureOutTargets() {
     return true;
 }
 
-bool D3D11Backend::EnsureHdrShaders() {
-    if (hdr_ps_) return true;
-    std::vector<uint8_t> code;
-    if (!CompileHlsl(std::string("#define vs main\n") + kHdr10Hlsl, L"vs_5_0", code, ShaderTarget::Dxbc) ||
-        FAILED(dev_->CreateVertexShader(code.data(), code.size(), nullptr, &hdr_vs_))) {
-        return false;
-    }
-    if (!CompileHlsl(std::string("#define hdr10 main\n") + kHdr10Hlsl, L"ps_5_0", code, ShaderTarget::Dxbc)) return false;
-    return SUCCEEDED(dev_->CreatePixelShader(code.data(), code.size(), nullptr, &hdr_ps_));
-}
-
 // the frame over the window at FrameAspect, bars around it
 void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
                               ID3D11RenderTargetView* rtv) {
@@ -2533,8 +2673,17 @@ void D3D11Backend::RenderUi(ID3D11RenderTargetView* rtv) {
     Unbind();
 }
 
-// the title's front buffer into rtv
-void D3D11Backend::DrawFront(const xenos::TextureFetch& t, ID3D11RenderTargetView* rtv) {
+// what the hooks show in place of the title's front buffer, null for nothing
+const Pic* D3D11Backend::HookedFrame(const xenos::TextureFetch& t) {
+    return hooks_ ? static_cast<const Pic*>(hooks_->Frame(*this, FindResolve(t.base))) : nullptr;
+}
+
+// the title's front buffer, or what is shown in its place, into rtv
+void D3D11Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, ID3D11RenderTargetView* rtv) {
+    if (shown) {
+        BlitToSwap(shown->srv.Get(), Swizzle(t), shown->w, shown->h, rtv);
+        return;
+    }
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end() && resolved->second.srv) {
         Resolved& r = resolved->second;
@@ -2553,49 +2702,37 @@ void D3D11Backend::DrawFront(const xenos::TextureFetch& t, ID3D11RenderTargetVie
     }
 }
 
+constexpr PassInfo kHdr10Pass{.hlsl = kHdr10Hlsl, .ps = "hdr10"};
+
 // HDR10: the frame and the overlay into their own targets, then both into the back buffer
-void D3D11Backend::PresentHdr(const xenos::TextureFetch& t) {
+void D3D11Backend::PresentHdr(const xenos::TextureFetch& t, const Pic* shown) {
     float black[4] = {0, 0, 0, 1};
     float clear[4] = {0, 0, 0, 0};
     ctx_->ClearRenderTargetView(out_rtv_[0].Get(), black);
     ctx_->ClearRenderTargetView(out_rtv_[1].Get(), clear);
-    DrawFront(t, out_rtv_[0].Get());
+    DrawFront(t, shown, out_rtv_[0].Get());
     RenderUi(out_rtv_[1].Get());
-    float p[8] = {hdr_.paper, hdr_.peak};
-    Reserve(consts_, kDrawConsts);
-    Alloc a = Upload(consts_, sizeof(p), kCbAlign);
-    if (a.cpu) std::memcpy(a.cpu, p, sizeof(p));
-    Unmap();
-    UINT first = a.offset / 16;
-    UINT count = kCbAlign / 16;
-    ctx_->OMSetRenderTargets(1, bb_rtv_.GetAddressOf(), nullptr);
-    ctx_->PSSetConstantBuffers1(1, 1, consts_.buffer.GetAddressOf(), &first, &count);
-    ID3D11ShaderResourceView* views[2] = {out_srv_[0].Get(), out_srv_[1].Get()};
-    ctx_->PSSetShaderResources(0, 2, views);
-    ctx_->VSSetShader(hdr_vs_.Get(), nullptr, 0);
-    ctx_->PSSetShader(hdr_ps_.Get(), nullptr, 0);
-    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx_->RSSetState(pass_raster_.Get());
-    D3D11_VIEWPORT vp{0, 0, float(swap_w_), float(swap_h_), 0, 1};
-    RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
-    ctx_->RSSetViewports(1, &vp);
-    ctx_->RSSetScissorRects(1, &sc);
-    ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-    ctx_->OMSetDepthStencilState(pass_depth_[0].Get(), 0);
-    ctx_->Draw(3, 0);
-    ID3D11ShaderResourceView* none[2] = {};
-    ctx_->PSSetShaderResources(0, 2, none);
-    Unbind();
+    float c[8] = {hdr_.paper, hdr_.peak};
+    PassInfo p = kHdr10Pass;
+    p.constants = c;
+    p.bytes = sizeof(c);
+    Pic in[2];
+    for (int i = 0; i < 2; i++) {
+        in[i].srv = out_srv_[i];
+        p.in[i] = &in[i];
+    }
+    DrawPass(p, bb_rtv_.Get(), swap_w_, swap_h_);
 }
 
 // the frame and the UI into the back buffer, then shown
 void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
+    const Pic* shown = HookedFrame(t);
     float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
-    if (hdr_out_ && EnsureOutTargets() && EnsureHdrShaders()) {
-        PresentHdr(t);
+    if (hdr_out_ && EnsureOutTargets() && EnsurePassShaders(kHdr10Pass).ps) {
+        PresentHdr(t, shown);
     } else {
-        DrawFront(t, bb_rtv_.Get());
+        DrawFront(t, shown, bb_rtv_.Get());
         RenderUi(bb_rtv_.Get());
     }
     bool vsync = app::Get().vsync;
@@ -2629,6 +2766,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     }
     presents_++;
     frame_++;
+    lent_.clear();
     HashAhead();
     frame_textures_.clear();
     WaitFrame(uint32_t(frame_ % kFrames));
@@ -2651,16 +2789,230 @@ void D3D11Backend::Present(const uint32_t front[6]) {
 // a render scale or MSAA setting changed: every target made again
 void D3D11Backend::ApplySettings() {
     float scale = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
+    bool remade = false;
     if (scale != scale_) {
         DropTargets();
         scale_ = scale;
+        remade = true;
         LOGR("D3D11: render scale %.3f", scale_);
     }
     if (app::Get().msaa != msaa_set_) {
         DropTargets();
         msaa_set_ = app::Get().msaa;
         msaa_ = Samples(msaa_set_);
+        remade = true;
     }
+    if (!hooks_) return;
+    if (hooks_->Settings()) {
+        DropTargets();
+        remade = true;
+    }
+    if (remade) ResetHooks();
+}
+
+// Render hooks
+
+void D3D11Backend::HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) {
+    if (!hooks_) return;
+    if (cap_) std::fprintf(cap_, "%04u hook command %u\n", cap_i_++, id);
+    hooks_->Command(*this, s, id, p, n);
+}
+
+void D3D11Backend::ResetHooks() {
+    pictures_.clear();
+    hooks_->Reset(*this);
+}
+
+Picture* D3D11Backend::MakePicture(uint32_t w, uint32_t h, DXGI_FORMAT fmt, const void* pixels, uint32_t pitch) {
+    auto p = std::make_unique<Pic>();
+    p->w = w;
+    p->h = h;
+    p->fmt = fmt;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w;
+    d.Height = h;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = fmt;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{pixels, pitch, 0};
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(dev_->CreateTexture2D(&d, pixels ? &init : nullptr, &tex)) ||
+        FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &p->srv)) ||
+        FAILED(dev_->CreateRenderTargetView(tex.Get(), nullptr, &p->rtv))) {
+        return nullptr;
+    }
+    float black[4] = {};
+    if (!pixels) ctx_->ClearRenderTargetView(p->rtv.Get(), black);
+    pictures_.push_back(std::move(p));
+    return pictures_.back().get();
+}
+
+void D3D11Backend::ReleasePicture(Picture* p) {
+    std::erase_if(pictures_, [&](const auto& own) { return own.get() == p; });
+}
+
+Picture* D3D11Backend::Lend(TargetBase& base, bool stencil) {
+    Target& t = static_cast<Target&>(base);
+    ApplySpanClear(t);
+    ID3D11ShaderResourceView* srv = t.srv.Get();
+    if (stencil) {
+        if (!t.stencil_srv) t.stencil_srv = MakeTargetSrv(t, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
+        srv = t.stencil_srv.Get();
+    } else if (!t.depth && ReadFormat(t) != t.fmt) {
+        if (!t.linear_srv) t.linear_srv = MakeTargetSrv(t, t.fmt);
+        srv = t.linear_srv.Get();
+    }
+    if (!srv) return nullptr;
+    Pic& p = lent_.emplace_back();
+    p.w = t.w;
+    p.h = t.h;
+    p.fmt = t.depth ? DXGI_FORMAT_R32_FLOAT : t.fmt;
+    p.srv = srv;
+    return &p;
+}
+
+Picture* D3D11Backend::FindResolve(uint32_t address, uint64_t key) {
+    auto it = resolved_.find(ResolvedKey(address, key));
+    if (it == resolved_.end() || !it->second.srv || it->second.faces > 1) return nullptr;
+    const Resolved& r = it->second;
+    Pic& p = lent_.emplace_back();
+    p.w = uint32_t(std::ceil(r.width * r.scale));
+    p.h = uint32_t(std::ceil(r.height * r.scale));
+    p.fmt = r.format;
+    p.srv = r.srv;
+    p.rtv = r.rtv[0];
+    return &p;
+}
+
+// compiled once
+const PassShaders& D3D11Backend::EnsurePassShaders(const PassInfo& p) {
+    auto [it, added] = pass_shaders_.try_emplace(PassSourceHash(p));
+    PassShaders& s = it->second;
+    if (!added) return s;
+    std::vector<uint8_t> vs;
+    std::vector<uint8_t> ps;
+    bool compiled = CompileHlsl(PassSource(p.hlsl, p.vs), L"vs_5_0", vs, ShaderTarget::Dxbc) &&
+                    CompileHlsl(PassSource(p.hlsl, p.ps), L"ps_5_0", ps, ShaderTarget::Dxbc);
+    if (!compiled || FAILED(dev_->CreateVertexShader(vs.data(), vs.size(), nullptr, &s.vs)) ||
+        FAILED(dev_->CreatePixelShader(ps.data(), ps.size(), nullptr, &s.ps))) {
+        s = {};
+    }
+    return s;
+}
+
+bool D3D11Backend::DrawPass(const PassInfo& p, ID3D11RenderTargetView* rtv, uint32_t w, uint32_t h) {
+    constexpr uint32_t kInputs = uint32_t(std::size(PassInfo{}.in));
+    const PassShaders& shaders = EnsurePassShaders(p);
+    if (!shaders.ps || !rtv) return false;
+    Reserve(consts_, kDrawConsts);
+    Alloc a = Upload(consts_, kPassBytes, kCbAlign);
+    if (a.cpu && p.bytes) std::memcpy(a.cpu, p.constants, std::min(p.bytes, kPassBytes));
+    Unmap();
+    UINT first = a.offset / 16;
+    UINT count = kPassBytes / 16;
+    ID3D11ShaderResourceView* views[kInputs] = {};
+    for (uint32_t i = 0; i < kInputs; i++) {
+        if (p.in[i]) views[i] = static_cast<const Pic*>(p.in[i])->srv.Get();
+    }
+    ID3D11SamplerState* samplers[2] = {linear_.Get(), point_.Get()};
+    D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
+    RECT sc{0, 0, LONG(w), LONG(h)};
+    if (p.rect[2]) sc = {p.rect[0], p.rect[1], p.rect[2], p.rect[3]};
+    // the target first: a source still bound as one would be dropped from the shader
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx_->VSSetConstantBuffers1(1, 1, consts_.buffer.GetAddressOf(), &first, &count);
+    ctx_->PSSetConstantBuffers1(1, 1, consts_.buffer.GetAddressOf(), &first, &count);
+    ctx_->VSSetShader(shaders.vs.Get(), nullptr, 0);
+    ctx_->PSSetShader(shaders.ps.Get(), nullptr, 0);
+    ctx_->PSSetShaderResources(0, kInputs, views);
+    ctx_->PSSetSamplers(0, 2, samplers);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->RSSetState(pass_raster_.Get());
+    ctx_->RSSetViewports(1, &vp);
+    ctx_->RSSetScissorRects(1, &sc);
+    ctx_->OMSetBlendState(pass_blend_[size_t(p.blend)].Get(), nullptr, 0xFFFFFFFF);
+    ctx_->OMSetDepthStencilState(pass_depth_[0].Get(), 0);
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* none[kInputs] = {};
+    ctx_->PSSetShaderResources(0, kInputs, none);
+    Unbind();
+    last_draw_ = {};
+    return true;
+}
+
+bool D3D11Backend::RunPass(const PassInfo& p, Picture& out) {
+    return DrawPass(p, static_cast<Pic&>(out).rtv.Get(), out.w, out.h);
+}
+
+bool D3D11Backend::RunPass(const PassInfo& p, TargetBase& out) {
+    Target& t = static_cast<Target&>(out);
+    ApplySpanClear(t);
+    return DrawPass(p, t.rtv.Get(), t.w, t.h);
+}
+
+std::string D3D11Backend::PixelHlsl() {
+    const Shader* ps = last_draw_.state ? last_draw_.state->ps : nullptr;
+    if (!ps) return {};
+    ShaderInfo info;
+    return TranslateShader(ShaderStage::Pixel, ps->code.data(), ps->code.size(), *last_draw_.ps_opt, info,
+                           ShaderTarget::Dxbc);
+}
+
+bool D3D11Backend::Redraw(const std::string& pixel_hlsl, Picture& out) {
+    Pic& to = static_cast<Pic&>(out);
+    const LastDraw& d = last_draw_;
+    if (!d.bound || !to.rtv || to.w != d.bound->w || to.h != d.bound->h) return false;
+    // kept with the title's shader, as a build thread may still be on it once this renderer went
+    const Shader* owner = d.state->ps ? d.state->ps : d.state->vs;
+    auto& v = Host(owner).variants[Hash64(pixel_hlsl.data(), pixel_hlsl.size(), owner->hash)];
+    if (!v) {
+        v = std::make_unique<Variant>();
+        Build(*v, pixel_hlsl, L"ps_5_0");
+    }
+    if (v->building.load(std::memory_order_acquire) || v->dxbc.empty()) return false;
+    ID3D11PixelShader* ps = PixelShader(*v);
+    if (!ps) return false;
+    ctx_->OMSetRenderTargets(1, to.rtv.GetAddressOf(), nullptr);
+    ctx_->PSSetShader(ps, nullptr, 0);
+    ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    ctx_->OMSetDepthStencilState(pass_depth_[0].Get(), 0);
+    ctx_->DrawIndexed(d.count, 0, 0);
+    Unbind();
+    return true;
+}
+
+bool D3D11Backend::ReadTexel(Picture& picture, uint32_t x, uint32_t y, void* texel) {
+    Pic& p = static_cast<Pic&>(picture);
+    if (!p.rtv || x >= p.w || y >= p.h) return false;
+    ComPtr<ID3D11Texture2D>& copy = p.texel[p.next];
+    bool got = p.pending[p.next];
+    if (got) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx_->Map(copy.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) return false;
+        std::memcpy(texel, m.pData, PictureTexelBytes(p.fmt));
+        ctx_->Unmap(copy.Get(), 0);
+        p.pending[p.next] = false;
+    }
+    if (!copy) {
+        D3D11_TEXTURE2D_DESC d{1, 1, 1, 1, p.fmt, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &copy))) return got;
+    }
+    ComPtr<ID3D11Resource> from;
+    p.rtv->GetResource(&from);
+    D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+    ctx_->CopySubresourceRegion(copy.Get(), 0, 0, 0, 0, from.Get(), 0, &box);
+    p.pending[p.next] = true;
+    p.next = (p.next + 1) % kFrames;
+    return got;
+}
+
+void D3D11Backend::Capture(TargetBase& t, const char* tag) {
+    if (!cap_) return;
+    last_draw_ = {};
+    char name[48];
+    std::snprintf(name, sizeof(name), "%04u_%s_%u", cap_i_++, tag, t.surface.base);
+    CapSave(static_cast<Target&>(t), name);
 }
 
 // Capture

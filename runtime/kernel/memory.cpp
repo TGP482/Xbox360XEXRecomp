@@ -9,7 +9,6 @@
 
 #include "core/log.h"
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -17,10 +16,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace mem {
 
@@ -45,7 +40,6 @@ uint8_t* Base() { return g_base; }
 
 bool InPhysical(uint32_t va) { return va >= kPhysical64k; }
 
-#ifdef _WIN32
 // the last size bytes of the 4 KB window at w: it shows physical memory one page up, its last page wrapping to page 0;
 // a view at a page offset needs a placeholder
 static bool MapWindowEnd(uint8_t* w, uint64_t size, HANDLE ram) {
@@ -100,35 +94,8 @@ static uint8_t* Reserve() {
     }
     return nullptr;
 }
-#else
-static bool CommitPhysical(uint32_t, uint32_t) { return true; }
 
-static uint8_t* Reserve() {
-    void* p = mmap(reinterpret_cast<void*>(0x100000000ull - kEdge), kSpace + 2 * kEdge, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    auto* b = static_cast<uint8_t*>(p) + kEdge;
-    int fd = memfd_create("ram", 0);
-    if (fd < 0 || ftruncate(fd, kPhysicalSize)) return nullptr;
-    // address, size, physical offset: the 4 KB window one page up, its last page wrapping to page 0, and its last
-    // 64 KB again below the space
-    const int64_t views[][3] = {{kPhysical64k, kPhysicalSize, 0},
-                                {kPhysical16m, kPhysicalSize, 0},
-                                {kPhysical4k, kPhysicalSize - kPage, kPage},
-                                {kPhysical4k + kPhysicalSize - kPage, kPage, 0},
-                                {-int64_t(kEdge), kEdge - kPage, kPhysicalSize - kEdge + kPage},
-                                {-int64_t(kPage), kPage, 0}};
-    for (const auto& v : views) {
-        void* at = mmap(b + v[0], size_t(v[1]), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, off_t(v[2]));
-        if (at == MAP_FAILED) return nullptr;
-    }
-    return b;
-}
-#endif
-
-#ifdef _WIN32
 static LONG CALLBACK OnWatchedWrite(EXCEPTION_POINTERS* e);
-#endif
 
 bool Init() {
     g_base = Reserve();
@@ -136,9 +103,7 @@ bool Init() {
         LOGE("memory: could not reserve the 4 GB guest space");
         return false;
     }
-#ifdef _WIN32
     AddVectoredExceptionHandler(1, OnWatchedWrite);
-#endif
     LOGR("memory: guest space at %p", static_cast<void*>(g_base));
     return true;
 }
@@ -152,11 +117,7 @@ bool Commit(uint32_t va, uint32_t size) {
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-#ifdef _WIN32
     bool ok = VirtualAlloc(g_base + first, size_t(end - first), MEM_COMMIT, PAGE_READWRITE) != nullptr;
-#else
-    bool ok = mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE) == 0;
-#endif
     if (!ok) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
@@ -170,12 +131,7 @@ void Decommit(uint32_t va, uint32_t size) {
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-#ifdef _WIN32
     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
-#else
-    madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
-    mprotect(g_base + first, size_t(end - first), PROT_NONE);
-#endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
 }
 
@@ -608,7 +564,6 @@ uint64_t WriteSum(uint32_t pa, uint32_t size) {
     return sum;
 }
 
-#ifdef _WIN32
 // the 4 KB window's last 64 KB show again below the space
 static void ProtectEdge(uint32_t page, uint32_t count, DWORD protect) {
     DWORD old;
@@ -734,11 +689,6 @@ bool Hold(uint32_t pa, uint32_t size, uint64_t until) {
     }
     return false;
 }
-#else
-bool Watch(uint32_t, uint32_t) { return false; }
-void Unwatch(uint32_t, uint32_t) {}
-bool Hold(uint32_t, uint32_t, uint64_t) { return false; }
-#endif
 
 Stats Query() {
     std::lock_guard<std::recursive_mutex> lock(g_lock);

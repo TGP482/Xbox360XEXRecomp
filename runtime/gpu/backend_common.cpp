@@ -10,6 +10,7 @@
 
 #include "gpu/backend.h"
 #include "gpu/compiler.h"
+#include "gpu/target.h"
 #include "core/log.h"
 
 namespace gpu {
@@ -130,6 +131,16 @@ DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t) {
         return s == xenos::Sign::Signed;
     });
     return is_signed && fi.host_signed != DXGI_FORMAT_UNKNOWN ? fi.host_signed : fi.host;
+}
+
+Edram ColorSurface(const State& s, uint32_t i) {
+    uint32_t info = ColorInfo(s, i);
+    return {Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
+}
+
+Edram DepthSurface(const State& s) {
+    uint32_t info = s.Reg(kRbDepthInfo);
+    return {Bits(info, 0, 12), Bits(info, 16, 1), SurfaceSamples(s), SurfacePitch(s)};
 }
 
 // which of the stage's fetches are flat (FlatFetch) or deep (DeepFetch), and the components each reads as gamma

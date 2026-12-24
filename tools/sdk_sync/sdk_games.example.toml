@@ -2,7 +2,6 @@
 # path: the game repo, relative to this file or absolute
 # images: the XEXs it recompiles, checked in its assets folder
 # names: words that mark a change as game specific
-# harness: optional command printed after a downstream sync, run from the game repo
 
 [[game]]
 name = "FarCryInstinctsPredator-Recompiled"

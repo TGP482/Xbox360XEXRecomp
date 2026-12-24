@@ -10,6 +10,8 @@
 // samplers into set 1 (vertex) or 2 (pixel)
 namespace gpu {
 
+struct State;  // gpu/state.h
+
 enum class ShaderStage : uint8_t { Vertex, Pixel };
 // what a renderer's compiler makes of the HLSL: DXIL for Direct3D 12, DXBC for Direct3D 11, SPIR-V for Vulkan
 enum class ShaderTarget : uint8_t { Dxil, Dxbc, Spirv };
@@ -81,7 +83,7 @@ struct ShaderOptions {
     uint8_t export_map[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     int8_t vpos_reg = -1;  // pixel: register the shader reads VPOS and VFACE from, -1 none
     bool alpha_test = false;
-    uint8_t tex_flags[32] = {};  // per ShaderInfo::textures entry, an extension's (Extension::Sampled)
+    uint8_t tex_flags[32] = {};  // per ShaderInfo::textures entry, the hooks' (RenderHooks::Sampled)
     bool flat[32] = {};  // per ShaderInfo::textures entry: a 3D or stacked fetch whose texture is 2D, sampled as 2D
     bool deep[32] = {};  // per ShaderInfo::textures entry: a 2D fetch whose texture is 3D, sampled as 3D
     uint8_t gamma[32] = {};  // per ShaderInfo::textures entry: the fetched components its texture holds as gamma, a bit each
@@ -89,7 +91,8 @@ struct ShaderOptions {
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
     bool barycentrics = false;  // pixel, DXIL or SPIR-V at ps_6_1: inputs and gradients from the triangle's vertices
-    uint8_t unused[2] = {};  // size a multiple of 8, as titles write options as bytes
+    uint8_t variant = 0;  // ShaderHooks::VertexVariant's or PixelVariant's
+    uint8_t unused = 0;  // size a multiple of 8, as titles write options as bytes
 };
 
 // a vertex fetch's VertexFetchConstant format and swizzle, known when the shader is built
@@ -116,7 +119,7 @@ struct CompareSite {
     bool flipped = false;  // lit where a fetched value is above value, not at or below it
 };
 
-// what a renderer extension adds to every translated shader
+// what a game's render hooks add to every translated shader
 struct ShaderHooks {
     virtual ~ShaderHooks() = default;
     // the Draw cbuffer's line for DrawConstants::ext
@@ -131,6 +134,11 @@ struct ShaderHooks {
     virtual std::string Position() const { return {}; }
     // the colours in oC[0..3] before the alpha test
     virtual std::string Output() const { return {}; }
+    // which version of its shaders a draw takes, 0 the console's; Vertex and Pixel write the others from its HLSL
+    virtual uint8_t VertexVariant(const State&) const { return 0; }
+    virtual uint8_t PixelVariant(const State&) const { return 0; }
+    virtual std::string Vertex(std::string hlsl, uint8_t /*variant*/) const { return hlsl; }
+    virtual std::string Pixel(std::string hlsl, uint8_t /*variant*/) const { return hlsl; }
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
 
@@ -164,7 +172,7 @@ struct DrawConstants {
     float alpha_ref;
     float vpos_scale;  // title pixels per host pixel
     uint32_t vtx_fmt;  // PA_CL_VTE_CNTL bits 8 to 10: xy and z already divided by w, w given as w (clear: 1/w)
-    float ext[4];      // a renderer extension's, declared by ShaderHooks::Constants
+    float ext[4];      // the render hooks', declared by ShaderHooks::Constants
     float clip[6][4];  // the user clip planes PA_CL_CLIP_CNTL enables, 0 for the others
     int32_t base_vertex;  // added to each index before the shader sees it, as on the console
     float input_shift;    // host pixels a pixel shader reads its inputs up and left of its centre

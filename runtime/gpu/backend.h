@@ -69,6 +69,8 @@ public:
     // job runs on the renderer after the commands before it, with the fences passed by then; it may read the title's
     // fenced buffers, so a fence wait waits for it
     virtual void Run(std::function<void(Backend&, uint64_t)> job) { job(*this, 0); }
+    // n values at p for RenderHooks::Command, in order with the draws
+    virtual void HookCommand(const State&, uint32_t /*id*/, const float* /*p*/, uint32_t /*n*/) {}
     // the GPU was removed, hung or reset: nothing drawn shows again; any thread
     virtual bool Lost() { return false; }
 };
@@ -76,13 +78,11 @@ public:
 std::unique_ptr<Backend> CreateBackend();  // Direct3D 12
 std::unique_ptr<Backend> CreateD3D11Backend();
 std::unique_ptr<Backend> CreateVulkanBackend();
-// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
-app::Renderer Renderer(app::Renderer setting);
 // the GPU has what the renderer needs; checked once, any thread
 bool Supported(app::Renderer r);
 // each renderer's checks and result, at a run's start
 void LogSupport();
-// Renderer(setting)'s backend, null for one this build lacks
+// setting's backend, null for one this build lacks
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);
 // records on the title's thread and runs the renderer on a render thread (threaded.cpp); a present that finds the
 // setting naming another renderer swaps to it, and one that fails to start or loses the GPU gives way to the first of

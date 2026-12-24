@@ -1,4 +1,3 @@
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,9 +6,6 @@
 #endif
 #include <windows.h>
 #undef CreateSymbolicLink  // windows.h's would rename kernel::CreateSymbolicLink
-#else
-#include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -124,11 +120,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     return true;
 }
 
-#ifdef _WIN32
 constexpr char kExeSuffix[] = ".exe";
-#else
-constexpr char kExeSuffix[] = "";
-#endif
 
 std::filesystem::path ExecutablePath(const char* exe) { return app::ExeDir() / (std::string(exe) + kExeSuffix); }
 
@@ -142,15 +134,9 @@ void Relaunch(const char* exe) {
     if (ExecutableExists(exe)) {
         path = ExecutablePath(exe);
     } else {
-#ifdef _WIN32
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
         path = self;
-#else
-        char self[4096] = {};
-        ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-        path = std::string(self, n > 0 ? size_t(n) : 0);
-#endif
     }
     g_relaunching = true;
     xam::CloseSockets();

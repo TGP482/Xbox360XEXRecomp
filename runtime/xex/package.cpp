@@ -10,6 +10,10 @@ namespace xex {
 namespace {
 
 // package header
+constexpr uint32_t kLicenses = 0x22C;
+constexpr uint32_t kLicenseCount = 16;
+constexpr uint32_t kLicenseSize = 0x10;
+constexpr uint32_t kLicenseBits = 0x8;  // after the console or profile it is for
 constexpr uint32_t kContentId = 0x32C;
 constexpr uint32_t kContentIdBytes = 20;
 constexpr uint32_t kHeaderSize = 0x340;
@@ -97,6 +101,8 @@ bool ReadPackageInfo(const std::filesystem::path& path, PackageInfo& info) {
         info.content_id += "0123456789ABCDEF"[h[kContentId + i] >> 4];
         info.content_id += "0123456789ABCDEF"[h[kContentId + i] & 15];
     }
+    info.license = 0;
+    for (uint32_t i = 0; i < kLicenseCount; i++) info.license |= Be32(h + kLicenses + i * kLicenseSize + kLicenseBits);
     info.display_name.clear();
     for (uint32_t i = 0; i < kDisplayNameBytes; i += 2) {
         uint16_t c = Be16(h + kDisplayName + i);
@@ -117,6 +123,20 @@ std::vector<std::filesystem::path> PackagesIn(const std::filesystem::path& dir) 
     }
     std::sort(packages.begin(), packages.end());
     return packages;
+}
+
+std::vector<std::filesystem::path> ArcadeGamesIn(const std::filesystem::path& dir) {
+    std::vector<std::filesystem::path> found = PackagesIn(dir);
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        std::vector<std::filesystem::path> kept = PackagesIn(e.path() / "000D0000");
+        found.insert(found.end(), kept.begin(), kept.end());
+    }
+    std::erase_if(found, [](const std::filesystem::path& path) {
+        PackageInfo info;
+        return !ReadPackageInfo(path, info) || info.content_type != kArcadeTitle;
+    });
+    return found;
 }
 
 bool Package::Load(const std::vector<uint8_t>& file, std::string& error) {

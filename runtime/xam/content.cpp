@@ -36,6 +36,8 @@ constexpr uint32_t kDispositionMask = 0xF;
 constexpr uint32_t kCreated = 1;
 constexpr uint32_t kOpened = 2;
 
+uint32_t g_license = 1;  // the title's licence bits, 1 the full version
+
 std::string Hex(uint64_t v, int digits) {
     char buf[20];
     std::snprintf(buf, sizeof(buf), "%0*llX", digits, (unsigned long long)v);
@@ -278,6 +280,12 @@ XAM_EXPORT(0x260, XamContentSetThumbnail) { return Complete(a[4], kErrorSuccess)
 // (device, overlapped): the hard disk is always there
 XAM_EXPORT(0x265, XamContentGetDeviceState) { return Complete(a[1], kErrorSuccess); }
 
+// (mask out, overlapped): an arcade title asks whether it is the trial or the full version
+XAM_EXPORT(0x266, XamContentGetLicenseMask) {
+    W32(a[0], g_license);
+    return Complete(a[1], kErrorSuccess);
+}
+
 // (user, XCONTENT_DATA, is creator out, XUID out, overlapped)
 XAM_EXPORT(0x262, XamContentGetCreator) {
     if (a[2]) W32(a[2], 1);
@@ -326,6 +334,16 @@ void InstallContent(const std::string& dir) {
         fs::path folder = kernel::FreeFolder(host, info.display_name, info.content_id);
         fs::rename(part, folder, ec);
         LOGR("content: %s installed in %s", info.display_name.c_str(), folder.string().c_str());
+    }
+}
+
+void ReadLicense(const std::string& dir) {
+    for (const fs::path& path : xex::ArcadeGamesIn(dir)) {
+        xex::PackageInfo info;
+        if (!xex::ReadPackageInfo(path, info) || info.title_id != kernel::LoadedImage().title_id) continue;
+        kernel::g_license = info.license;
+        LOGR("content: %s has licence %X", path.filename().string().c_str(), info.license);
+        return;
     }
 }
 

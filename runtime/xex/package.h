@@ -25,6 +25,7 @@ struct Package {
 // a package's content type
 constexpr uint32_t kMarketplaceContent = 0x2;  // downloadable content
 constexpr uint32_t kInstallerContent = 0xB0000;  // as title updates come
+constexpr uint32_t kArcadeTitle = 0xD0000;  // an Xbox Live Arcade game
 
 // the header fields read without loading the package
 struct PackageInfo {
@@ -32,11 +33,14 @@ struct PackageInfo {
     uint32_t title_id = 0;
     std::string content_id;    // hex, the file name it is installed under
     std::string display_name;  // in the first language
+    uint32_t license = 0;      // the bits its licences give, 1 the full version; none on a trial
 };
 
 bool IsPackage(const uint8_t* p, size_t size);  // by its magic
 bool ReadPackageInfo(const std::filesystem::path& path, PackageInfo& info);
 std::vector<std::filesystem::path> PackagesIn(const std::filesystem::path& dir);  // sorted by name
+// the arcade games in dir, and in the folders a console keeps them in: <title id>\000D0000
+std::vector<std::filesystem::path> ArcadeGamesIn(const std::filesystem::path& dir);
 
 // the update's patch for xex_name (default.xex takes default.xexp) applied to img
 bool ApplyUpdate(const Package& update, const std::string& xex_name, Image& img, std::string& error);

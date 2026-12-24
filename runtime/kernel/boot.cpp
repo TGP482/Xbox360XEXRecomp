@@ -111,6 +111,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     if (!update.empty()) MountUpdate(package, data_dir);
     g_updated = !update.empty();
     xam::InstallContent(game_dir);
+    xam::ReadLicense(game_dir);
     SetTlsTemplate(img.tls.raw_data, img.tls.raw_size, img.tls.data_size);
 
     ThreadStart start;

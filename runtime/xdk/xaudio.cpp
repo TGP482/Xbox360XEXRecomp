@@ -630,11 +630,17 @@ float* Destination(Voice* dest, std::vector<float>& master, uint32_t& channels) 
     return dest->mix.data();
 }
 
+// the submixes a voice goes to run on while it is started, with samples or without
+void KeepRunning(Voice& v) {
+    for (Output& o : v.outputs)
+        if (o.dest) o.dest->left = 1 + (o.dest->chain ? o.dest->chain->tail : 0);
+}
+
 // the voice's frame to where it goes; map entries past its or the destination's channels are dropped
 void Route(Voice& v, const std::vector<float>& in, std::vector<float>& master) {
     uint32_t in_channels = uint32_t(in.size() / kFrame);
+    KeepRunning(v);
     for (Output& o : v.outputs) {
-        if (o.dest) o.dest->left = 1 + (o.dest->chain ? o.dest->chain->tail : 0);
         uint32_t channels = 0;
         float* dst = Destination(o.dest, master, channels);
         for (MapEntry& m : o.map) {
@@ -687,7 +693,10 @@ std::vector<Rendered> RenderSources() {
     sound::BeginFrame();
     for (Voice* v : g_order) {
         if (!v->source) continue;
-        if (v->started) NextFrame(*v);
+        if (v->started) {
+            NextFrame(*v);
+            KeepRunning(*v);
+        }
         bool plays = v->started && !v->drained && !v->packets.empty();
         // effects run on without packets
         if (plays || (v->started && v->chain) || sound::HasEffects(v->handle))

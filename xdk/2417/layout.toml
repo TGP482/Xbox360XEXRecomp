@@ -79,6 +79,8 @@ VertexInfo_Elements = 0x28
 XAudio_SourcePcm8 = 2
 XAudio_SourceFloat = 0
 XAudio_SourceXma = 3
+# 8276B028 leaves a level's start where it was, whether the voice plays or not
+XAudio_LevelsGlideIn = 1
 
 # voices as guest objects: vtable slots read from the wrappers 8275C730 to 8275CD50, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

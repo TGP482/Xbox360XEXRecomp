@@ -129,6 +129,8 @@ constexpr uint32_t kBufferPacketContext = 0x1C;
 constexpr uint32_t kLoopForever = 0xFFFFFFFF;
 constexpr uint32_t kMaxLoops = 0xFF;
 constexpr uint32_t kSubmixStage = 0x0A;
+// new levels of a voice that does not play glide in with its next sound, in the first build only
+XDK_VALUE kLevelsGlideIn = XDK_XAudio_LevelsGlideIn;
 // GetVoiceState
 constexpr uint8_t kStateVoice = 0x20;     // always
 constexpr uint8_t kStatePlaying = 0x01;
@@ -645,7 +647,7 @@ void Route(Voice& v, const std::vector<float>& in, std::vector<float>& master) {
     }
 }
 
-// a voice that gives no frame has its new levels at once
+// a started voice that gives no frame has its new levels at once
 void Settle(Voice& v) {
     for (Output& o : v.outputs)
         for (MapEntry& m : o.map) m.level.now = m.level.to;
@@ -690,7 +692,7 @@ std::vector<Rendered> RenderSources() {
         // effects run on without packets
         if (plays || (v->started && v->chain) || sound::HasEffects(v->handle))
             list.push_back({v->handle, v->chain, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)});
-        else Settle(*v);
+        else if (v->started) Settle(*v);
         if (plays) {
             RenderSource(*v, list.back().samples.data());
             v->level.now = v->level.to;
@@ -1175,6 +1177,7 @@ uint64_t SetVoiceOutputVolume(PPCContext&, const Args& a) {
     return WithVoice(a[0], [&](Voice& v) {
         uint32_t n = R8(vol);
         uint32_t e = R32(vol + 4);
+        bool glides = v.started || kLevelsGlideIn == 1;
         for (uint32_t i = 0; i < n && e; i++) {
             uint32_t out = R8(e + i * 8);
             uint32_t channels = R32(e + i * 8 + 4);
@@ -1184,7 +1187,10 @@ uint64_t SetVoiceOutputVolume(PPCContext&, const Args& a) {
             uint32_t ce = R32(channels + 4);
             for (uint32_t k = 0; k < m && ce; k++) {
                 uint32_t idx = R8(ce + k * 8);
-                if (idx < map.size()) map[idx].level.to = GF(ce + k * 8 + 4);
+                if (idx >= map.size()) continue;
+                Level& level = map[idx].level;
+                level.to = GF(ce + k * 8 + 4);
+                if (!glides) level.now = level.to;
             }
         }
         return kOk;

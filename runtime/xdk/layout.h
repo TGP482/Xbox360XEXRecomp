@@ -309,6 +309,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XAudio_PacketContext
 #define XDK_XAudio_PacketContext 0xFFFFFFFFu
 #endif
+#ifndef XDK_XAudio_LevelsGlideIn
+#define XDK_XAudio_LevelsGlideIn 0xFFFFFFFFu
+#endif
 #ifndef XDK_Device_ClipPlanes
 #define XDK_Device_ClipPlanes 0xFFFFFFFFu
 #endif

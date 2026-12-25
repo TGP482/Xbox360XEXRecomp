@@ -148,18 +148,19 @@ bool SameMode(const Mode& a, const Mode& b) { return a.width == b.width && a.hei
 
 std::string ModeText(const Mode& m) { return std::to_string(m.width) + "x" + std::to_string(m.height); }
 
-// the display rows' settings, which wait for Apply on the panel
+// the settings that wait for Apply on the panel
 struct DisplayChoice {
     std::string monitor;
     DisplayMode mode;
     uint32_t width;
     uint32_t height;
+    Renderer renderer;
     bool operator==(const DisplayChoice&) const = default;
 };
 
 DisplayChoice CurrentDisplay() {
     const Settings& s = Get();
-    return {s.monitor, s.display_mode, s.width, s.height};
+    return {s.monitor, s.display_mode, s.width, s.height, s.renderer};
 }
 
 // where the monitor is in the list, or the primary if it's unplugged
@@ -237,12 +238,6 @@ void StepResolution(DisplayChoice& d, int step) {
     d.height = native ? 0 : m.height;
 }
 
-std::string DisplayText(RowId id, const DisplayChoice& d) {
-    if (id == RowId::Monitor) return MonitorText(ChosenMonitor(d));
-    if (id == RowId::DisplayMode) return kDisplayModeNames[std::min(uint32_t(d.mode), 2u)];
-    return ModeText(ShownMode(d));
-}
-
 // the setting an ON / OFF row flips, nullptr for any other row
 bool* ToggleFlag(Settings& s, RowId id) {
     switch (id) {
@@ -260,18 +255,24 @@ bool RendererChoice() {
     return std::count_if(std::begin(kRenderers), std::end(kRenderers), gpu::Supported) > 1;
 }
 
-// the setting's renderer in kRenderers, the one the game swaps to at its next frame
-int RendererIndex(const Settings& s) {
-    auto at = std::find(std::begin(kRenderers), std::end(kRenderers), s.renderer);
-    return int(at - std::begin(kRenderers));
+int RendererIndex(Renderer r) {
+    return int(std::find(std::begin(kRenderers), std::end(kRenderers), r) - std::begin(kRenderers));
 }
 
-void StepRenderer(Settings& s, int step) {
-    int i = RendererIndex(s);
+// once applied the game swaps to it at its next frame
+void StepRenderer(Renderer& r, int step) {
+    int i = RendererIndex(r);
     do {
         i = Wrap(i, step, int(std::size(kRenderers)));
     } while (!gpu::Supported(kRenderers[i]));
-    s.renderer = kRenderers[i];
+    r = kRenderers[i];
+}
+
+std::string DisplayText(RowId id, const DisplayChoice& d) {
+    if (id == RowId::Monitor) return MonitorText(ChosenMonitor(d));
+    if (id == RowId::DisplayMode) return kDisplayModeNames[std::min(uint32_t(d.mode), 2u)];
+    if (id == RowId::Renderer) return kRendererNames[RendererIndex(d.renderer)];
+    return ModeText(ShownMode(d));
 }
 
 void StepLanguage(Settings& s, int step) {
@@ -310,7 +311,6 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::ColourBlind: s.colour_blind = uint32_t(Wrap(int(s.colour_blind), step, 4)); break;
         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
-        case RowId::Renderer: StepRenderer(s, step); break;
         case RowId::Language: StepLanguage(s, step); break;
         case RowId::Microphone: StepMicrophone(s, step); break;
         case RowId::Player1:
@@ -358,7 +358,6 @@ std::string Text(RowId id, Settings& s) {
         case RowId::ColourBlind: return kColourBlindNames[std::min(s.colour_blind, 3u)];
         case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
-        case RowId::Renderer: return kRendererNames[RendererIndex(s)];
         case RowId::Language: return LanguageText(s.language);
         case RowId::Microphone: return s.microphone.empty() ? "SYSTEM DEFAULT" : s.microphone;
         case RowId::Player1:
@@ -373,33 +372,39 @@ std::string Text(RowId id, Settings& s) {
 
 // Changes
 
-// the monitor, display mode and resolution wait for Apply, as Windows' display settings do; closing drops them
+// closing the panel drops them
 std::atomic<bool> g_display_held{false};
 DisplayChoice g_held;
 
-bool DisplayRow(RowId id) { return id == RowId::Monitor || id == RowId::DisplayMode || id == RowId::Resolution; }
+bool WaitsForApply(RowId id) {
+    bool display = id == RowId::Monitor || id == RowId::DisplayMode || id == RowId::Resolution;
+    return display || id == RowId::Renderer;
+}
 
 void HoldDisplay(RowId id, int step) {
     if (!g_display_held) g_held = CurrentDisplay();
     if (id == RowId::Monitor) StepMonitor(g_held, step);
     else if (id == RowId::DisplayMode) g_held.mode = DisplayMode(Wrap(int(g_held.mode), step, 3));
+    else if (id == RowId::Renderer) StepRenderer(g_held.renderer, step);
     else StepResolution(g_held, step);
     g_display_held = !(g_held == CurrentDisplay());
 }
 
 void ApplyHeld() {
     Settings& s = Get();
+    s.renderer = g_held.renderer;
+    bool display = !(g_held == CurrentDisplay());
     s.monitor = g_held.monitor;
     s.display_mode = g_held.mode;
     s.width = g_held.width;
     s.height = g_held.height;
     g_display_held = false;
-    ApplyDisplay();
+    if (display) ApplyDisplay();
     Save();
 }
 
 void ChangeRow(RowId id, int step) {
-    if (DisplayRow(id)) {
+    if (WaitsForApply(id)) {
         HoldDisplay(id, step);
         return;
     }
@@ -483,8 +488,8 @@ void DrawRows() {
             Section(r.label);
             continue;
         }
-        bool held = g_display_held && DisplayRow(r.id);
-        std::string value = DisplayRow(r.id) ? DisplayText(r.id, held ? g_held : CurrentDisplay()) : Text(r.id, Get());
+        std::string value = Text(r.id, Get());
+        if (WaitsForApply(r.id)) value = DisplayText(r.id, g_display_held ? g_held : CurrentDisplay());
         bool greyed = Greyed(r.id);
         ImGui::BeginDisabled(greyed);
         int step = OptionRow(r.label, value.c_str());

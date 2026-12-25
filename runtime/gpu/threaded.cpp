@@ -70,7 +70,7 @@ struct Change {
     uint8_t bytes[kBlock];
 };
 
-// draws, clears and signals go to the render thread this many at a time; every other command at once
+// draws, clears and queries go to the render thread this many at a time; every other command at once
 constexpr size_t kWakeBatch = 32;
 constexpr size_t kRunBatch = 32;  // commands the render thread takes per lock
 constexpr size_t kBatchDraws = 512;  // draws in a row it takes past that for a renderer recording them side by side
@@ -756,9 +756,9 @@ private:
     }
 
     // a lock and a wake per draw cost the title more than the render thread waits for a batch; whatever the title
-    // may wait on next (present, resolve, copy, job) goes at once, a query's result only when polled again
+    // may wait on next (present, resolve, copy, fence, job) goes at once, a query's result only when polled again
     uint64_t Push(std::unique_ptr<Command> c) {
-        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::Signal, Op::BeginQuery, Op::EndQuery, Op::Poll, Op::Hook};
+        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::BeginQuery, Op::EndQuery, Op::Poll, Op::Hook};
         bool now = std::find(std::begin(kBatched), std::end(kBatched), c->op) == std::end(kBatched);
         uint64_t seq = c->seq = ++recorded_;
         pending_.push_back(std::move(c));

@@ -35,7 +35,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // raise when the translator's output changes for the same microcode
-constexpr uint64_t kCacheVersion = 2;
+constexpr uint64_t kCacheVersion = 3;
 constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // the second source hash, so a key collision is a miss
 // by ShaderTarget: 'DXIL', 'DXBC', 'SPRV'
 constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};

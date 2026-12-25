@@ -29,6 +29,31 @@ void ForEachShader(const std::function<void(Shader&, const std::string& hlsl)>& 
     }
 }
 
+void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out) {
+    out.clear();
+    if (!a.streams) return;
+    // the host's own fetch of a tessellated triangle's indices has no layout
+    size_t count = vs.fetches.size() - (vs.control_points ? 1 : 0);
+    for (size_t k = 0; k < count; k++) {
+        const StreamFetch& sf = a.streams[k];
+        out.push_back({sf.fetch.format | sf.endian << 8, sf.fetch.swizzle});
+    }
+}
+
+void TrimPair(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt) {
+    // the hooks' own versions may read anything
+    if (vs_opt.variant || ps_opt.variant) return;
+    // bits 0 to 5 enable the user planes, 16 turns clipping off
+    uint32_t clip = s.Reg(kPaClClipCntl);
+    bool planes = (clip & 0x3F) && !(clip >> 16 & 1);
+    int vpos = s.link.vpos_reg;
+    int inputs = s.ps ? s.ps->info.inputs : 0;
+    // VPOS takes the register past the title's interpolators
+    if (vpos >= 0 && inputs == vpos + 1) inputs--;
+    ps_opt.trim = uint8_t((inputs + 1) | (vpos >= 0 ? kTrimSprite : 0));
+    vs_opt.trim = uint8_t(ps_opt.trim | (planes ? kTrimClip : 0));
+}
+
 Shader* Backend::CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) {
     std::string hlsl;
     Shader* s = NewShader(stage, code, dwords, hlsl);

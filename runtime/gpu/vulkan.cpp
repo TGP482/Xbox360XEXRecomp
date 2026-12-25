@@ -610,7 +610,7 @@ struct PipelineKey {
 };
 
 // cache\pipeline_records_vulkan.bin: the header, then per pipeline its record and the shaders' SPIR-V
-constexpr uint32_t kPipelineRecordsMagic = 0x32525056;
+constexpr uint32_t kPipelineRecordsMagic = 0x33525056;
 struct PipelineRecord {
     PipelineKey key;
     uint32_t vs_size = 0;
@@ -954,8 +954,8 @@ private:
     uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
 
     // shaders and pipelines
-    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
-    Variant* FindVariant(Shader* s, const ShaderOptions& opt);
+    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts = {});
+    Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
     VkShaderModule Module(Variant& v);
     VkShaderModule Module(const void* code, size_t size) const;
@@ -1073,7 +1073,7 @@ private:
     void CapSave(Image& src, VkImageView view, uint32_t samples, bool depth, uint32_t w, uint32_t h,
                  const std::string& name);
     void CapSave(Target& t, const std::string& name);
-    void CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v);
+    void CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v, const FetchLayouts& layouts = {});
     FILE* cap_ = nullptr;
     std::vector<std::pair<uint32_t, uint32_t>> cap_counted_;  // each draw's step and query
     std::unordered_set<const Variant*> cap_shaders_;  // variants whose HLSL this capture wrote
@@ -1219,8 +1219,10 @@ private:
     struct LastVariant {
         Shader* shader = nullptr;
         ShaderOptions opt;
+        FetchLayouts layouts;
         Variant* variant = nullptr;
     } last_variants_[2];
+    FetchLayouts fetch_layouts_;  // the draw's, kept from draw to draw for its memory
     // the last pipeline, found again without a hash
     PipelineKey last_key_;
     VkPipeline last_pipeline_ = VK_NULL_HANDLE;
@@ -2609,23 +2611,25 @@ void VulkanBackend::Adopt(Shader& s, const std::string&) {
     if (!host) host = std::make_unique<SpirvShader>();
 }
 
-Variant* VulkanBackend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
+Variant* VulkanBackend::EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts) {
     LastVariant& last = last_variants_[s->stage == ShaderStage::Vertex ? 0 : 1];
-    if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0) {
-        last.variant = FindVariant(s, opt);
+    if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0 || last.layouts != layouts) {
+        last.variant = FindVariant(s, opt, layouts);
         last.shader = s;
         last.opt = opt;
+        last.layouts = layouts;
     }
     if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
     return last.variant->spirv.empty() ? nullptr : last.variant;
 }
 
-Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt) {
-    uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
+Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts) {
+    uint64_t key = Hash64(layouts.data(), layouts.size() * sizeof(FetchLayout), Hash64(&opt, sizeof(opt), s->hash));
     auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
-    std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Spirv);
+    std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Spirv,
+                                       layouts);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_6_0" : (opt.barycentrics ? L"ps_6_1" : L"ps_6_0");
     Build(*v, std::move(hlsl), profile);
     return v.get();
@@ -3737,7 +3741,9 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
-    Variant* vs = EnsureVariant(s.vs, vs_opt);
+    TrimPair(s, vs_opt, ps_opt);
+    FillFetchLayouts(a, s.vs->info, fetch_layouts_);
+    Variant* vs = EnsureVariant(s.vs, vs_opt, fetch_layouts_);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
     if (!vs || (s.ps && !ps)) return skip("shader still building or failed");
@@ -3845,7 +3851,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
         CapState(cap_, s);
         CapCode(cap_, cap_dir_, "vs", *s.vs);
         if (s.ps) CapCode(cap_, cap_dir_, "ps", *s.ps);
-        CapShader(s.vs, vs_opt, vs);
+        CapShader(s.vs, vs_opt, vs, fetch_layouts_);
         if (s.ps) CapShader(s.ps, ps_opt, ps);
         CapConstants(cap_, "vs", s.consts, vs->info);
         CapConstants(cap_, "ps", s.consts + kConstBytes, ps_info);
@@ -4770,10 +4776,12 @@ void VulkanBackend::CapSave(Image& src, VkImageView view, uint32_t samples, bool
 }
 
 // a shader's HLSL as the draw used it, once per capture in the shaders folder, named by its variant in draws.txt
-void VulkanBackend::CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v) {
+void VulkanBackend::CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v,
+                              const FetchLayouts& layouts) {
     if (!cap_shaders_.insert(v).second) return;
     ShaderInfo info;
-    std::string hlsl = TranslateShader(sh->stage, sh->code.data(), sh->code.size(), opt, info, ShaderTarget::Spirv);
+    std::string hlsl = TranslateShader(sh->stage, sh->code.data(), sh->code.size(), opt, info, ShaderTarget::Spirv,
+                                       layouts);
     std::filesystem::path dir = cap_dir_ / "shaders";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

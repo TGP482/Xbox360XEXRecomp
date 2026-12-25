@@ -62,6 +62,7 @@ struct ShaderInfo {
     std::vector<VertexFetch> fetches;
     uint32_t taps = 0;  // pixel: textures entries fetched more than once, a bit each
     uint32_t exports = 0;  // vertex: interpolators written, pixel: colour targets
+    uint8_t inputs = 16;   // pixel: interpolators 0 up to this one may be read before anything writes them
     bool writes_depth = false;
     bool writes_point_size = false;  // vertex: exports a point diameter
     bool kills = false;
@@ -92,7 +93,14 @@ struct ShaderOptions {
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
     bool barycentrics = false;  // pixel, DXIL or SPIR-V at ps_6_1: inputs and gradients from the triangle's vertices
     uint8_t variant = 0;  // ShaderHooks::VertexVariant's or PixelVariant's
-    uint8_t unused = 0;  // size a multiple of 8, as titles write options as bytes
+    uint8_t trim = 0;  // TrimPair's, 0 keeps the whole interface; the size stays a multiple of 8, written as bytes
+};
+
+// what a vertex shader hands its pixel shader, the same in both: every bit of it costs on each vertex and triangle
+enum : uint8_t {
+    kTrimInputs = 0x1F,  // the interpolators kept plus one
+    kTrimSprite = 0x20,  // keeps the sprite coordinates
+    kTrimClip = 0x40,    // vertex: keeps the clip distances
 };
 
 // a vertex fetch's VertexFetchConstant format and swizzle, known when the shader is built

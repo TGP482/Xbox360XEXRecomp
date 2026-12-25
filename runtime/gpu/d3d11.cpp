@@ -2060,6 +2060,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
+    TrimPair(s, vs_opt, ps_opt);
     FillFetchLayouts(a, s.vs->info, draw_layouts_);
     Variant* vs = EnsureVariant(s.vs, vs_opt, draw_layouts_);
     // no pixel shader: a depth only draw

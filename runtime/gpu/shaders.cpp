@@ -490,6 +490,11 @@ float4 VertexFetch(uint k, float index) {
     uint4 d = g_vfetch[k];
 )";
 
+// same as xmul, in the form Vulkan drivers turn into one instruction. compiler.cpp's KeepRounding goes with it
+const char* kKnownMultiply = R"(float xmul(float a, float b) { return select(b == 0, 0, a) * select(a == 0, 0, b); }
+float4 xmul(float4 a, float4 b) { return select(b == 0, (float4)0, a) * select(a == 0, (float4)0, b); }
+)";
+
 // constant formats leave the compiler only their own path; its indices must stay inside v
 const char* kKnownLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s & 3] : (s == 5 ? 1.0 : 0.0); }
 
@@ -1526,6 +1531,10 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
 std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
+    if (Spirv() && Pixel()) {
+        size_t multiply = s.find("float xmul(");
+        s.replace(multiply, s.find("float xdot4(") - multiply, kKnownMultiply);
+    }
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
     if (!Pixel()) stage += std::string(layouts_.empty() ? kAnyLayout : kKnownLayout) + kVertexFetchBody;
     // DXBC has no register spaces: the vertex bytes take a texture slot; SPIR-V's sit in set 0 with the constants

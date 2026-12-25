@@ -6,6 +6,7 @@
 #include "gpu/backend_common.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
+#include "gpu/gamma.h"
 #include "gpu/hooks_common.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
@@ -684,6 +685,15 @@ Texture2DMS<float4> img : register(t0);
 Texture2D<float4> img : register(t0);
 SamplerState ls : register(s0);
 #endif
+#if FILTER
+// the title's gamma ramp, read between its 256 entries
+Texture2D<float4> ramp : register(t1);
+float3 Ramp(float3 c) {
+    float3 u = (saturate(c) * 255 + 0.5) / 256;
+    return float3(ramp.SampleLevel(ls, float2(u.r, 0.5), 0).r, ramp.SampleLevel(ls, float2(u.g, 0.5), 0).g,
+                  ramp.SampleLevel(ls, float2(u.b, 0.5), 0).b);
+}
+#endif
 float4 resolve(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
@@ -708,6 +718,7 @@ float4 resolve(O i) : SV_Target {
     if (ints.z != 0) c = round(clamp(c, ints.x, ints.y)) * ints.z;
     c = Swizzle(c);
 #if FILTER
+    if (swz.z != 0) c.rgb = Ramp(c.rgb);
     // a colour matrix on the frame's linear colour, FrameColour's rows
     float3x3 m = float3x3(mix[0].xyz, mix[1].xyz, mix[2].xyz);
     if (mix[0].w > 0) c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
@@ -734,7 +745,7 @@ float4 blit(O i) : SV_Target {
 struct PassConstants {
     float rect[4] = {};
     float opts[4] = {};
-    uint32_t swizzle[4] = {kIdentitySwizzle};
+    uint32_t swizzle[4] = {kIdentitySwizzle};  // [2]: through the gamma ramp, the shown frame only
     float colour[4] = {};
     float ints[4] = {};  // an integer resolve's range and exponent adjust (IntegerResolve)
     float mix[12] = {};  // FrameColour's rows, the shown frame only
@@ -838,6 +849,7 @@ public:
     void ReadExports(uint32_t base) override;
     void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override;
     void Present(const uint32_t front[6]) override;
+    void SetGamma(const uint16_t* ramp) override { gamma_.Set(ramp); }
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
@@ -1043,6 +1055,7 @@ private:
     void PickSwapFormat();
     bool EnsureOutTargets();
     bool Acquire(uint32_t& index);
+    bool EnsureGammaLut();
     void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst);
     const Pic* HookedFrame(const xenos::TextureFetch& t);
     void DrawFront(const xenos::TextureFetch& t, const Pic* shown, Image& dst);
@@ -1135,6 +1148,8 @@ private:
     HdrDisplay hdr_;
     bool hdr_want_ = false;
     Image out_[2];
+    GammaRamp gamma_;
+    Image gamma_lut_;
     uint32_t swap_w_ = 0;
     uint32_t swap_h_ = 0;
     bool vsync_ = true;
@@ -1350,6 +1365,7 @@ VulkanBackend::~VulkanBackend() {
         vkDestroySampler(device_, point_, nullptr);
         for (Image& d : dummy_) DestroyImage(d);
         for (Image& o : out_) DestroyImage(o);
+        DestroyImage(gamma_lut_);
         vkDestroySemaphore(device_, timeline_, nullptr);
         vkDestroyQueryPool(device_, query_pool_, nullptr);
         vkDestroyPipelineCache(device_, cache_, nullptr);
@@ -2906,7 +2922,8 @@ void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat d
     VkRect2D sc = Rect2D(scissor);
     vkCmdSetScissor(Cmd(), 0, 1, &sc);
     VkDescriptorBufferInfo buffer{cb.buffer, cb.offset, sizeof(c)};
-    VkDescriptorImageInfo view{VK_NULL_HANDLE, src, kReadOnly};
+    VkDescriptorImageInfo views[2] = {{VK_NULL_HANDLE, src, kReadOnly},
+                                      {VK_NULL_HANDLE, gamma_lut_.image ? gamma_lut_.view : dummy_[0].view, kReadOnly}};
     VkDescriptorImageInfo sampler{linear_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     VkWriteDescriptorSet w[3] = {};
     for (VkWriteDescriptorSet& x : w) {
@@ -2918,7 +2935,8 @@ void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat d
     w[0].pBufferInfo = &buffer;
     w[1].dstBinding = kSpirvPassTexture;
     w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    w[1].pImageInfo = &view;
+    w[1].descriptorCount = 2;
+    w[1].pImageInfo = views;
     w[2].dstBinding = kSpirvPassSampler;
     w[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     w[2].pImageInfo = &sampler;
@@ -4282,6 +4300,19 @@ bool VulkanBackend::EnsureOutTargets() {
     return true;
 }
 
+// the title's ramp as a texture, false before it sets one
+bool VulkanBackend::EnsureGammaLut() {
+    if (!gamma_.changed) return gamma_lut_.image;
+    if (gamma_lut_.image) Retire(gamma_lut_);
+    if (!CreateImage(ImageDesc{VK_FORMAT_R16G16B16A16_UNORM, kGammaEntries, 1}, gamma_lut_)) return false;
+    uint32_t bytes = sizeof(gamma_.texels);
+    UploadTransition(gamma_lut_, kCopyDest);
+    UploadLevel(gamma_lut_, 0, 0, reinterpret_cast<const uint8_t*>(gamma_.texels.data()), bytes, bytes, 1);
+    UploadTransition(gamma_lut_, kReadOnly);
+    gamma_.changed = false;
+    return true;
+}
+
 // the frame over dst at FrameAspect, bars around it
 void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst) {
     float aspect = app::FrameAspect();
@@ -4292,6 +4323,7 @@ void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, ui
     c.rect[3] = float(h);
     c.opts[0] = 1;
     c.swizzle[0] = swizzle;
+    c.swizzle[2] = EnsureGammaLut();
     FrameColour(c.mix);
     VkViewport vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};

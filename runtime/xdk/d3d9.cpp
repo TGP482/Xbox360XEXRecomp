@@ -203,7 +203,10 @@ uint16_t DisplayCurve(uint16_t v) {
     return uint16_t(q * 0xFFFF / 0x3FF);
 }
 
+std::array<uint16_t, kRampEntries> g_ramp;  // as the title set it
+
 void SendRamp(gpu::Backend* backend, std::array<uint16_t, kRampEntries> ramp) {
+    g_ramp = ramp;
     for (uint16_t& v : ramp) v = DisplayCurve(v);
     backend->SetGamma(ramp.data());
 }
@@ -2158,6 +2161,15 @@ HLE_FUNC(D3DDevice_SetGammaRamp) {
     for (uint32_t i = 0; i < kRampEntries; i++) ramp[i] = R16(a[2] + i * 2);
     std::lock_guard lock(g_lock);
     SendRamp(Backend(), ramp);
+    return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_GetGammaRamp
+// (device, ramp): the library keeps the ramp in the device, which SetGammaRamp above does not write
+HLE_FUNC(D3DDevice_GetGammaRamp) {
+    std::lock_guard lock(g_lock);
+    for (uint32_t i = 0; i < kRampEntries; i++) W16(a[1] + i * 2, g_ramp[i]);
     return 0;
 }
 #endif

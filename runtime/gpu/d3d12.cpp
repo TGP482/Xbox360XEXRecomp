@@ -1,6 +1,7 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
+#include "gpu/gamma.h"
 #include "gpu/hooks_common.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
@@ -649,6 +650,15 @@ Texture2DMS<float4> img : register(t0);
 Texture2D<float4> img : register(t0);
 SamplerState ls : register(s0);
 #endif
+#if FILTER
+// the title's gamma ramp, read between its 256 entries
+Texture2D<float4> ramp : register(t1);
+float3 Ramp(float3 c) {
+    float3 u = (saturate(c) * 255 + 0.5) / 256;
+    return float3(ramp.SampleLevel(ls, float2(u.r, 0.5), 0).r, ramp.SampleLevel(ls, float2(u.g, 0.5), 0).g,
+                  ramp.SampleLevel(ls, float2(u.b, 0.5), 0).b);
+}
+#endif
 float4 ps(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
@@ -672,6 +682,7 @@ float4 ps(O i) : SV_Target {
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
     if (ints.z != 0) c = round(clamp(c, ints.x, ints.y)) * ints.z;
 #if FILTER
+    if (ints.w != 0) c.rgb = Ramp(c.rgb);
     // a colour matrix on the frame's linear colour, FrameColour's rows
     float3x3 m = float3x3(mix[0].xyz, mix[1].xyz, mix[2].xyz);
     if (mix[0].w > 0) c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
@@ -856,6 +867,7 @@ public:
     void ReadExports(uint32_t base) override;
     void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override;
     void Present(const uint32_t front[6]) override;
+    void SetGamma(const uint16_t* ramp) override { gamma_.Set(ramp); }
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
@@ -996,6 +1008,7 @@ private:
     void ResizeSwap();
     bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
     bool EnsureOutTargets();
+    ID3D12Resource* GammaLut();
     void BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping, uint32_t w,
                     uint32_t h, DXGI_FORMAT rtv);
     const Pic* HookedFrame(const xenos::TextureFetch& t);
@@ -1085,6 +1098,8 @@ private:
     ComPtr<ID3D12Resource> out_[kOutTargets];
     D3D12_RESOURCE_STATES out_state_[kOutTargets] = {};
     uint32_t out_w_ = 0, out_h_ = 0;
+    GammaRamp gamma_;
+    ComPtr<ID3D12Resource> gamma_lut_;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
     uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
@@ -4338,6 +4353,24 @@ bool D3D12Backend::EnsureOutTargets() {
     return true;
 }
 
+// the title's ramp as a texture, null before it sets one
+ID3D12Resource* D3D12Backend::GammaLut() {
+    if (!gamma_.changed) return gamma_lut_.Get();
+    if (gamma_lut_) Release(std::move(gamma_lut_));
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d = TextureDesc(DXGI_FORMAT_R16G16B16A16_UNORM, kGammaEntries, 1);
+    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COPY_DEST;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&gamma_lut_)))) {
+        return nullptr;
+    }
+    const uint8_t* texels = reinterpret_cast<const uint8_t*>(gamma_.texels.data());
+    uint32_t bytes = sizeof(gamma_.texels);
+    UploadRows(gamma_lut_.Get(), 0, std::vector<uint8_t>(texels, texels + bytes), bytes);
+    Transition(gamma_lut_.Get(), st, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    gamma_.changed = false;
+    return gamma_lut_.Get();
+}
+
 // the frame over the window at FrameAspect, bars around it
 void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping,
                               uint32_t w, uint32_t h, DXGI_FORMAT rtv) {
@@ -4346,8 +4379,10 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
     float aspect = app::FrameAspect();
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
     float vh = vw / aspect;
+    ID3D12Resource* lut = GammaLut();
     uint32_t views = AllocViews(kPsTextures);
     NullViews(views + 1, kPsTextures - 1);
+    if (lut) dev_->CreateShaderResourceView(lut, nullptr, ViewCpu(views + 1));
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.Format = fmt;
     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -4356,6 +4391,7 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
     Transition(src, state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     dev_->CreateShaderResourceView(src, &v, ViewCpu(views));
     float cb[24] = {0, 0, float(w), float(h), 1};
+    cb[11] = lut ? 1.0f : 0.0f;
     FrameColour(cb + 12);
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_VIEWPORT vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};

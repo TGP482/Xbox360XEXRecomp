@@ -120,6 +120,7 @@ void Load() {
     s.height = t["height"].value_or(s.height);
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
+    s.fps_counter = t["fps_counter"].value_or(s.fps_counter);
     s.colour_blind = std::min(t["colour_blind"].value_or(s.colour_blind), 3u);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.hdr_output = t["hdr_output"].value_or(s.hdr_output);
@@ -157,6 +158,7 @@ toml::table Table() {
                   {"height", int64_t(s.height)},
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
+                  {"fps_counter", s.fps_counter},
                   {"colour_blind", int64_t(s.colour_blind)},
                   {"vsync", s.vsync},
                   {"hdr_output", s.hdr_output},
@@ -174,9 +176,10 @@ toml::table Table() {
                   {"pause_on_focus_loss", s.pause_on_focus_loss},
                   {"language", int64_t(s.language)}};
     for (int i = 0; i < kPorts; i++) t.insert(PlayerKey(i), PortName(s.players[i]));
+    // a game setting under a runtime key is the one kept
     for (const Option& o : kGame.options) {
-        if (o.flag) t.insert(o.key, *o.flag);
-        else t.insert(o.key, int64_t(*o.value));
+        if (o.flag) t.insert_or_assign(o.key, *o.flag);
+        else t.insert_or_assign(o.key, int64_t(*o.value));
     }
     if (kGame.save) kGame.save(&t);
     return t;

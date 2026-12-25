@@ -41,6 +41,7 @@ struct Settings {
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    bool fps_counter = false;        // drawn by the F10 panel, games with their own menu draw theirs
     uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
     bool hdr_output = true;          // HDR10 on a display with Windows HDR on
@@ -183,7 +184,7 @@ struct GameInfo {
     bool (*frame_colour)(float m[9]);
     // the title draws half a pixel up and left, as Direct3D 9 on a PC wants, so its screen passes end on pixel edges
     bool half_pixel_offset;
-    // the refresh rate cap is the rate the title asks Direct3D for, its speed isn't proven above it
+    // locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting: its speed isn't proven above it
     bool title_frame_rate;
 };
 extern const GameInfo kGame;
@@ -191,7 +192,6 @@ const Release* FoundRelease();  // the release FindGame found, null for the game
 
 // sleeps out the rest of the frame for the fps cap; the rate the title asks Direct3D for, 0 when not known
 void Pace(uint32_t title_rate = 0);
-uint32_t TitleRate();  // that rate, 0 without GameInfo::title_frame_rate
 // each Swap: waits while the window is in the background or minimized, with the guest's clocks and sound stopped
 void WaitWhileUnfocused();
 

@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -303,8 +304,11 @@ Mode CachedOutput() {
 }
 
 float RenderScale(uint32_t guest_height) {
-    float h = CachedOutput().height * (Get().render_percent / 100.0f);
-    return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
+    float h = CachedOutput().height * Get().render_percent / 100.0f;
+    if (!guest_height) return 1.0f;
+    float scale = std::max(h / guest_height, 0.1f);
+    // rounded up, a target would gain a row nothing draws
+    return scale * guest_height > h ? std::nextafter(scale, 0.0f) : scale;
 }
 
 const std::vector<uint32_t>& Languages() {

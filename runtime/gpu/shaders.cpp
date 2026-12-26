@@ -1718,7 +1718,16 @@ VOut main(uint id : SV_VertexID) {
     // pixel up and left, onto their edge
     if (g_snap_centres && pos.w == 1) {
         float2 at = (pos.xy * float2(1, -1) + 1) / g_point_ndc;
-        pos.xy -= step(abs(frac(at) - 0.5), 1.0 / 256) * float2(0.5, -0.5) * g_point_ndc;
+        float2 to = at - step(abs(frac(at) - 0.5), 1.0 / 256) * 0.5;
+        // a pass that ends within half a title pixel of its viewport fills it, down to the last host pixel
+        float2 mid = (g_ndc_offset.xy * float2(1, -1) + 1) / g_point_ndc - 0.5;
+        float2 reach = abs(g_ndc_scale.xy) / g_point_ndc;
+        float2 first = mid - reach;
+        float2 last = mid + reach;
+        float2 last_host = ceil(last / g_vpos_scale - 1.0 / 1024) * g_vpos_scale;
+        to = lerp(to, min(to, first), step(abs(to - first), 0.5));
+        to = lerp(to, max(to, last_host), step(abs(to - last), 0.5));
+        pos.xy += (to - at) * float2(1, -1) * g_point_ndc;
     }
 )" + std::string(Sprite() ? "    v.sprite = 0;\n" : "") + R"(    if (g_points) {
         float2 size = )" + std::string(info_.writes_point_size ? "clamp(o_pts.x, g_point_limit.x, g_point_limit.y)"

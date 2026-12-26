@@ -64,18 +64,6 @@ void SetupGuestBlocks(Thread& t, uint32_t stack_size) {
     W32(t.kthread + kKthreadId, t.id);
 }
 
-void InitContext(Thread& t, PPCContext& ctx) {
-    std::memset(&ctx, 0, sizeof(ctx));
-    uint32_t sp = t.stack_top - kInitialFrame;
-    W32(sp, 0);  // the first frame's back chain ends the walk
-    ctx.r[1] = sp;
-    ctx.r[13] = t.pcr;
-    ctx.table = dispatch::Table();
-    ctx.imports = dispatch::Imports();
-    t.ctx = &ctx;
-    ppc_fpscr_changed(ctx);
-}
-
 void Register(const ThreadRef& t) {
     std::lock_guard<std::mutex> lock(g_threads_lock);
     g_threads.push_back(t);
@@ -195,6 +183,17 @@ uint64_t RunStart(PPCContext& ctx, const ThreadStart& s) {
 
 }  // namespace
 
+void InitContext(Thread& t, PPCContext& ctx, uint32_t sp) {
+    std::memset(&ctx, 0, sizeof(ctx));
+    W32(sp, 0);  // the first frame's back chain ends the walk
+    ctx.r[1] = sp;
+    ctx.r[13] = t.pcr;
+    ctx.table = dispatch::Table();
+    ctx.imports = dispatch::Imports();
+    t.ctx = &ctx;
+    ppc_fpscr_changed(ctx);
+}
+
 Thread* Current() { return t_current.get(); }
 ThreadRef CurrentRef() { return t_current; }
 uint32_t CurrentProcessor() { return t_current ? t_current->processor.load() : 0; }
@@ -229,7 +228,7 @@ void StartThread(ThreadRef t) {
         PlaceOnCore(*t);
         ApplyPriority(*t);
         PPCContext ctx;
-        InitContext(*t, ctx);
+        InitContext(*t, ctx, t->stack_top - kInitialFrame);
         {
             std::unique_lock<std::mutex> lock(t->apc_lock);
             t->resume_cv.wait(lock, [&] { return t->suspend.load() <= 0; });
@@ -254,7 +253,7 @@ void StartHostThread(const char* name, std::function<void(PPCContext&)> fn) {
         NameHostThread(n.c_str());
         KeepHost(*t);
         PPCContext ctx;
-        InitContext(*t, ctx);
+        InitContext(*t, ctx, t->stack_top - kInitialFrame);
         fn(ctx);
         t_current.reset();
     });

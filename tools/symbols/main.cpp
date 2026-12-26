@@ -119,16 +119,40 @@ struct Image {
         return 0;
     }
 
+    // the end of the code after a .pdata function: the next one, or the section's end
+    uint32_t GapEnd(size_t i) const {
+        const xex::Section& s = *x.SectionAt(functions[i].va);
+        uint32_t end = std::min(s.va + s.size, x.base + uint32_t(x.memory.size()));
+        return i + 1 < functions.size() ? std::min(end, functions[i + 1].va) : end;
+    }
+
+    // where calls and jumps from other functions land
+    std::set<uint32_t> Entries() const {
+        std::set<uint32_t> entries;
+        for (size_t i = 0; i < functions.size(); i++) {
+            uint32_t begin = functions[i].va;
+            uint32_t end = GapEnd(i);
+            for (uint32_t va = begin; va < end; va += 4) {
+                if (Word(va) >> 26 != kBranch) continue;
+                uint32_t to = BranchTarget(va, Word(va));
+                if (to < begin || to >= end) entries.insert(to);
+            }
+        }
+        return entries;
+    }
+
     // the code between two .pdata functions, or after the section's last
     void AddLeaves() {
+        std::set<uint32_t> entries = Entries();
         std::vector<Function> leaves;
         for (size_t i = 0; i < functions.size(); i++) {
-            const xex::Section& s = *x.SectionAt(functions[i].va);
-            uint32_t end = std::min(s.va + s.size, x.base + uint32_t(x.memory.size()));
-            if (i + 1 < functions.size()) end = std::min(end, functions[i + 1].va);
+            uint32_t end = GapEnd(i);
             for (uint32_t va = functions[i].End(); va < end;) {
                 bool code = Word(va) >> 26;  // zero in padding and import records
-                uint32_t words = code ? LeafWords(va, end) : 1;
+                auto entry = entries.upper_bound(va);
+                uint32_t next = entry == entries.end() ? end : std::min(end, *entry);
+                uint32_t words = code ? LeafWords(va, next) : 1;
+                if (!words && next < end) words = (next - va) / 4;  // ends in a call that never returns
                 if (!words) break;
                 if (code) leaves.push_back({va, words, true});
                 va += words * 4;

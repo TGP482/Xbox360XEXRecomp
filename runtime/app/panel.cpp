@@ -803,7 +803,8 @@ void DrawTabs() {
             const ImVec4& open = g_colors.selected_text.w > 0 ? g_colors.selected_text : g_colors.heading;
             ImGui::PushStyleColor(ImGuiCol_Text, i == g_page ? open : g_colors.text);
             ImGuiTabItemFlags select = step && i == g_page ? ImGuiTabItemFlags_SetSelected : 0;
-            if (ImGui::BeginTabItem(PageTitle(i), nullptr, select)) {
+            std::string title = Translate(PageTitle(i));
+            if (ImGui::BeginTabItem(title.c_str(), nullptr, select)) {
                 if (!step) g_page = i;
                 ImGui::EndTabItem();
             }
@@ -818,6 +819,11 @@ void DrawTabs() {
 void RestorePage() {
     if (const Tab* tab = GameTab()) tab->restore();
     else RestoreDefaults();
+}
+
+std::string RestoreQuestion() {
+    std::string text = Translate("Reset * to default?");
+    return text.replace(text.find('*'), 1, Translate(PageTitle(g_page)));
 }
 
 // what the popup asks before a reset
@@ -840,10 +846,10 @@ void DrawConfirm(const Question& question) {
     ImVec2 size(em * 10, 0);
     float spare = ImGui::CalcTextSize(question.text.c_str()).x - size.x * 2 - ImGui::GetStyle().ItemSpacing.x;
     if (spare > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::floor(spare / 2));  // centres the two
-    bool reset = ImGui::Button("Reset", size);
+    bool reset = ImGui::Button(Translate("Reset").c_str(), size);
     if (!question.lasting) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
-    bool cancel = ImGui::Button("Cancel", size) || Pressed(input::kB);
+    bool cancel = ImGui::Button(Translate("Cancel").c_str(), size) || Pressed(input::kB);
     if (question.lasting) ImGui::SetItemDefaultFocus();
     if (reset) question.reset();
     if (reset || cancel) g_confirming = false;
@@ -853,14 +859,15 @@ void DrawConfirm(const Question& question) {
 
 // with the button that does the same while the controller is used
 bool FooterButton(const char* label, const char* button, float width) {
-    std::string text = g_controller ? std::string(label) + " (" + button + ")" : label;
+    std::string text = Translate(label);
+    if (g_controller) text += std::string(" (") + button + ")";
     return ImGui::Button((text + "###" + label).c_str(), ImVec2(width, 0));
 }
 
 // B, X and A press them too. On anything but an option A is that item's own press
 void DrawButtons() {
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(g_hint);
+    ImGui::TextUnformatted(Translate(g_hint).c_str());
     ImGui::SameLine();
     const Tab* tab = GameTab();
     bool settings = !tab || tab->restore;
@@ -965,7 +972,7 @@ void DrawSettings() {
     // a controller has its own buttons for the tabs and the footer
     bool rows_only = g_controller;
     DrawShoulders();
-    DrawTitle("SETTINGS");
+    DrawTitle(Translate("SETTINGS").c_str());
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
     DrawTabs();
     ImGui::PopItemFlag();
@@ -976,7 +983,7 @@ void DrawSettings() {
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
     DrawButtons();
     ImGui::PopItemFlag();
-    DrawConfirm({std::string("Reset ") + PageTitle(g_page) + " to default?", RestorePage, false});
+    DrawConfirm({RestoreQuestion(), RestorePage, false});
 }
 
 // false while another of the console's screens is up; the settings make way
@@ -1046,8 +1053,8 @@ void DrawAchievement(const xam::Achievement& a) {
 
     bool hidden = a.secret && !a.unlocked;
     const std::string& earned = a.unlocked || a.locked_description.empty() ? a.description : a.locked_description;
-    std::string name = hidden ? "SECRET ACHIEVEMENT" : a.name;
-    std::string about = hidden ? "Unlock it to see what it is." : earned;
+    std::string name = hidden ? Translate("SECRET ACHIEVEMENT") : a.name;
+    std::string about = hidden ? Translate("Unlock it to see what it is.") : earned;
     float left = at.x + height + em * 0.5f;
     float wrap = right - em * kScoreEms - left;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a.unlocked ? 1.0f : ImGui::GetStyle().DisabledAlpha);
@@ -1092,7 +1099,8 @@ size_t DrawTotals(const std::vector<xam::Achievement>& list) {
     float right = at.x + ImGui::GetContentRegionAvail().x;
     ImU32 colour = ImGui::GetColorU32(g_colors.heading);
     DrawTextLeftOf(right, at.y, std::to_string(score) + " / " + std::to_string(total) + " G", colour);
-    ImGui::TextColored(g_colors.heading, "%zu OF %zu UNLOCKED", unlocked, list.size());
+    std::string counted = std::to_string(unlocked) + " OF " + std::to_string(list.size()) + " UNLOCKED";
+    ImGui::TextColored(g_colors.heading, "%s", Translate(counted).c_str());
     ImGui::Separator();
     return unlocked;
 }
@@ -1116,7 +1124,7 @@ void DrawAchievements() {
     static std::vector<xam::Achievement> list;
     if (g_focus_first) list = xam::Achievements(BootLanguage());  // just opened or reset
     bool rows_only = g_controller;
-    DrawTitle("ACHIEVEMENTS");
+    DrawTitle(Translate("ACHIEVEMENTS").c_str());
     size_t unlocked = DrawTotals(list);
     BeginRows(rows_only);
     DrawGroup("UNLOCKED", list, true);
@@ -1125,7 +1133,7 @@ void DrawAchievements() {
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
     DrawListButtons(unlocked > 0);
     ImGui::PopItemFlag();
-    DrawConfirm({"Lock all achievements again? This can't be undone.", LockAll, true});
+    DrawConfirm({Translate("Lock all achievements again? This can't be undone."), LockAll, true});
 }
 
 // The keyboard, with the Xbox's layout and buttons: for the profile's name and any text the title asks for
@@ -1514,7 +1522,7 @@ void DrawKeyboard() {
     g_focus_first = false;
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // MoveKey does it
     ReadTyping();
-    if (g_screen == Screen::Profile) DrawTitle("PROFILE NAME");
+    if (g_screen == Screen::Profile) DrawTitle(Translate("PROFILE NAME").c_str());
     else DrawAsked(size.x);
     DrawTyped(size.x);
     ImGui::Dummy(ImVec2(0, std::round(ImGui::GetFontSize() * 0.2f)));
@@ -1637,7 +1645,7 @@ void DrawPopup() {
     DrawPicture(draw, g_popup, ImVec2(at.x + inset, at.y + inset), side);
     float x = at.x + height + gap;
     float y = std::round(at.y + (height - text_h) * 0.5f);
-    draw.AddText(font, small, ImVec2(x, y), heading, "ACHIEVEMENT UNLOCKED");
+    draw.AddText(font, small, ImVec2(x, y), heading, Translate("ACHIEVEMENT UNLOCKED").c_str());
     draw.AddText(font, small, ImVec2(x + wrap - measure(small, score).x, y), heading, score.c_str());
     draw.AddText(font, em, ImVec2(x, y + small), text, g_popup.name.c_str());
     draw.AddText(font, about, ImVec2(x, y + small + em), text, g_popup.description.c_str(), nullptr, wrap);
@@ -1712,7 +1720,7 @@ RowBox MeasureRow() {
 void RowLabel(const RowBox& box, const char* label) {
     ImGui::SetCursorPos(ImVec2(box.row_x + ImGui::GetStyle().ItemInnerSpacing.x, box.row_y));
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
+    ImGui::TextUnformatted(Translate(label).c_str());
 }
 
 void EndRow(const RowBox& box) {
@@ -1737,7 +1745,7 @@ void Section(const char* title) {
     float em = ImGui::GetFontSize();
     ImGui::Dummy(ImVec2(0, std::round(em * 0.5f)));
     ImGui::PushStyleColor(ImGuiCol_Text, g_colors.heading);
-    ImGui::TextUnformatted(title);
+    ImGui::TextUnformatted(Translate(title).c_str());
     ImGui::PopStyleColor();
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0, std::round(em * 0.2f)));
@@ -1757,7 +1765,7 @@ int OptionRow(const char* label, const char* value) {
     ImGui::PushStyleColor(ImGuiCol_Text, text);
     RowLabel(box, label);
     ImGui::PopStyleColor();
-    if (int clicked = ValueBlock(box, value, text, focused)) step = clicked;
+    if (int clicked = ValueBlock(box, Translate(value).c_str(), text, focused)) step = clicked;
     ImGui::PopID();
     EndRow(box);
     return step;

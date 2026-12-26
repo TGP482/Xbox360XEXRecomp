@@ -223,6 +223,7 @@ ThreadRef CurrentRef();
 void SetTlsTemplate(uint32_t raw_data, uint32_t raw_size, uint32_t data_size);  // the image's TLS directory
 ThreadRef CreateThread(const ThreadStart& start);
 void StartThread(ThreadRef t);
+void InitContext(Thread& t, PPCContext& ctx, uint32_t sp);  // zeroed registers for code t runs on the guest stack at sp
 void StartHostThread(const char* name, std::function<void(PPCContext&)> fn);
 void RunDpcs(PPCContext& ctx);
 [[noreturn]] void ExitThread(uint32_t code);

@@ -148,7 +148,7 @@ Signatures only store the length and hashes of each function, never any library 
 
 ### Xbox 360 Support
 - **XEX Loading** - Reads retail `.xex` files as they are on the disc, so they don't need to be decrypted or unpacked first.
-- **Kernel and XAM** - Implements the threads, files, memory, crypto, saves and profiles that games use.
+- **Kernel and XAM** - Implements the threads, fibers, files, memory, crypto, saves and profiles that games use.
 - **Direct3D 9** - Implements the Xbox 360's version of Direct3D 9. The game's shaders are translated to HLSL, and drawing runs on its own thread.
 - **Custom Rendering** - Your port can add its own passes, render targets and shader changes on every renderer through `gpu::RenderHooks`.
 - **XAudio and XAudio2** - Implements both of the Xbox 360's audio engines, with XMA decoded through FFmpeg.

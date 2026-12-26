@@ -1,5 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
 
 #include <imgui.h>
 
@@ -59,6 +62,15 @@ struct Rows {
     void (*restore)();  // on Defaults, may be null
 };
 void AddRows(const Rows& rows);
+
+// The panel's text in the language the game booted with, where GameInfo::languages has French, German, Italian or
+// Spanish. Rows, headings, tabs and hints go through it by themselves
+struct Phrase {
+    std::string_view english;
+    std::string_view text[4];  // French, German, Italian, Spanish, in UTF-8
+};
+void AddPhrases(std::span<const Phrase> phrases);  // a game's own, from GameInfo::init; it keeps them
+std::string Translate(std::string_view english);   // the longest phrases known at each word, the rest as it is
 
 // What a tab draws with
 

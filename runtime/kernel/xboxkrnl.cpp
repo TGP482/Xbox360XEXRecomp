@@ -718,6 +718,15 @@ KERNEL_EXPORT(0x81, KeQueryBasePriorityThread) {
     return t ? uint32_t(t->priority) : 0;
 }
 
+// (size, debugger): a fiber's stack, its top
+KERNEL_EXPORT(0xBB, MmCreateKernelStack) { return mem::AllocStack(a[0]); }
+
+// (top, limit)
+KERNEL_EXPORT(0xBC, MmDeleteKernelStack) {
+    mem::FreeStack(a[0]);
+    return 0;
+}
+
 // (thread, disable): the host never boosts a thread, so none was ever disabled
 KERNEL_EXPORT(0x9C, KeSetDisableBoostThread) { return 0; }
 

@@ -633,6 +633,7 @@ struct Query {
     uint64_t fence = 0;  // submission the result is resolved in, 0 while recording
     bool open = false;
     float per_title = 1;  // host samples counted for each of the title's
+    uint64_t counted = 0;  // of the parts before the last submit
 };
 
 const char* kResolveHlsl = R"(
@@ -913,6 +914,10 @@ private:
     void Begin();
     void Submit(bool wait);
     void Kick();
+    void StopQuery(uint32_t q);
+    bool ReadQuery(uint32_t q, uint64_t& count);
+    void PauseQueries();
+    void ResumeQueries();
     void WaitFence(uint64_t value);
     uint64_t RingRoom(uint64_t size, uint64_t align);
     Alloc Upload(uint64_t size, uint64_t align);
@@ -1642,6 +1647,7 @@ void D3D12Backend::Rebind() {
 }
 
 void D3D12Backend::Submit(bool wait) {
+    if (wait) PauseQueries();
     L().cl->Close();
     ID3D12CommandList* lists[] = {L().cl.Get()};
     latency::Executed();
@@ -1657,10 +1663,12 @@ void D3D12Backend::Submit(bool wait) {
     Recycle(f.texels);
     L().cl->Reset(f.alloc.Get(), nullptr);
     Begin();
+    ResumeQueries();
 }
 
 // what the render thread recorded so far goes to the GPU, recording goes on in the same frame
 void D3D12Backend::Kick() {
+    if (open_queries_) return Submit(true);
     L().cl->Close();
     ID3D12CommandList* lists[] = {L().cl.Get()};
     latency::Executed();
@@ -5145,10 +5153,44 @@ void D3D12Backend::EndQuery(uint32_t q) {
     if (!queries_[q].open) return;
     queries_[q].open = false;
     open_queries_--;
-    L().cl->EndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
-    L().cl->ResolveQueryData(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q, 1, query_read_.Get(), q * 8ull);
+    StopQuery(q);
     // resolved in the next submission
     queries_[q].fence = fence_value_ + 1;
+}
+
+void D3D12Backend::StopQuery(uint32_t q) {
+    L().cl->EndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+    L().cl->ResolveQueryData(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q, 1, query_read_.Get(), q * 8ull);
+}
+
+bool D3D12Backend::ReadQuery(uint32_t q, uint64_t& count) {
+    D3D12_RANGE range{q * 8ull, q * 8ull + 8};
+    uint64_t* p = nullptr;
+    if (FAILED(query_read_->Map(0, &range, reinterpret_cast<void**>(&p)))) {
+        lost_ = FAILED(dev_->GetDeviceRemovedReason());
+        return false;
+    }
+    count = p[q];
+    D3D12_RANGE none{0, 0};
+    query_read_->Unmap(0, &none);
+    return true;
+}
+
+// a query has to end in the command list it began in, else the list is refused and the GPU is lost. One open over a
+// submit that waits is counted in parts
+void D3D12Backend::PauseQueries() {
+    for (uint32_t q = 0; open_queries_ && q < kQueryCount; q++) {
+        if (queries_[q].open) StopQuery(q);
+    }
+}
+
+void D3D12Backend::ResumeQueries() {
+    for (uint32_t q = 0; open_queries_ && q < kQueryCount; q++) {
+        if (!queries_[q].open) continue;
+        uint64_t part = 0;
+        if (ReadQuery(q, part)) queries_[q].counted += part;
+        L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+    }
 }
 
 bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
@@ -5158,13 +5200,10 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     // a result of the frame still being recorded: the GPU gets that much, the title polls again as on the console
     if (query.fence > fence_value_) Kick();
     if (fence_->GetCompletedValue() < query.fence) return false;
-    D3D12_RANGE range{q * 8ull, q * 8ull + 8};
-    uint64_t* p = nullptr;
-    if (FAILED(query_read_->Map(0, &range, reinterpret_cast<void**>(&p)))) return false;
+    uint64_t count = 0;
+    if (!ReadQuery(q, count)) return false;
     // as the title's own samples, a part of one still counted
-    samples = uint32_t(std::min<double>(std::ceil(double(p[q]) / query.per_title), UINT32_MAX));
-    D3D12_RANGE none{0, 0};
-    query_read_->Unmap(0, &none);
+    samples = uint32_t(std::min<double>(std::ceil(double(query.counted + count) / query.per_title), UINT32_MAX));
     return true;
 }
 

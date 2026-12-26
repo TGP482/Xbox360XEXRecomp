@@ -936,7 +936,8 @@ private:
     // the renderer's result of a poll, kept for the title unless the query began again since
     void Answer(const Command& c) {
         uint32_t samples = 0;
-        bool done = inner_->QueryResult(c.query, samples);
+        // a lost GPU never answers, and a title waiting for it would never present, where the next renderer starts
+        bool done = inner_->QueryResult(c.query, samples) || inner_->Lost();
         uint32_t slot = c.query % kQuerySlots;
         std::lock_guard lock(queue_lock_);
         if (ended_[slot] != c.ended) return;

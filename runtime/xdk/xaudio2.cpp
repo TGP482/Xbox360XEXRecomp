@@ -64,7 +64,7 @@ constexpr uint32_t kCommitAll = 0;  // CommitChanges'
 constexpr uint32_t kDebugEngine = 0x1;  // XAudio2Create's only flag
 
 // voice creation flags
-constexpr uint32_t kNoPitch = 0x2;
+constexpr uint32_t kNoPitch = 0x6;  // XAUDIO2_VOICE_NOPITCH and NOSRC, the same to the library
 constexpr uint32_t kUseFilter = 0x8;
 constexpr uint32_t kPlayTails = 0x20;  // Stop's
 constexpr uint32_t kMusic = 0x10;  // the voice the library registers as the title's music
@@ -2064,11 +2064,13 @@ void NextRead(Pass& pass, Voice& v, float* frame) {
 // single precision, as the library's
 double StepOf(const Voice& v) { return float(v.rate) / float(OutputRate(v)) * v.ratio; }
 
-// input frames the next pass takes: none lies ahead of a voice at its destination's rate
+// input frames the next pass takes: none lies ahead of a voice at its destination's rate, and one without pitch
+// takes the nearest whole number, which sets its real speed
 uint32_t InputFrames(const Voice& v) {
     double step = StepOf(v);
     uint32_t frames = FramesAt(OutputRate(v));
     if (step == 1) return frames;
+    if (v.flags & kNoPitch) return uint32_t(float(frames * step) + 0.5);
     return uint32_t((v.line.primed ? v.line.at : 1) + float(frames * step));
 }
 
@@ -2098,8 +2100,14 @@ void RenderSource(Pass& pass, Voice& v, std::vector<float>& out) {
         uint32_t most = std::max(InputFrames(v), uint32_t(kPassFrames * v.rate * v.max_ratio / kRate) + 1);
         v.unit.copied = std::min(most, uint32_t(v.unit.ring.size() / v.channels));
     }
+    uint32_t ahead = InputFrames(v);
     uint32_t taken = 0;
+    bool whole = v.flags & kNoPitch;
     auto next = [&](float* frame) {
+        if (whole && taken == ahead) {
+            std::copy_n(v.line.from.data(), v.channels, frame);  // the last place can fall past them
+            return;
+        }
         taken++;
         v.xma ? NextRead(pass, v, frame) : NextInput(pass, v, frame);
     };
@@ -2107,8 +2115,13 @@ void RenderSource(Pass& pass, Voice& v, std::vector<float>& out) {
         for (uint32_t s = 0; s < frames; s++) next(&out[size_t(s) * v.channels]);
         v.line.from.assign(out.end() - v.channels, out.end());
         v.line.primed = false;
+    } else if (whole) {
+        // each pass starts over from the last frame of the one before
+        v.line.primed = false;
+        Resample(v, step, v.channels, frames, out.data(), next);
+        while (taken < ahead) next(v.line.to.data());
+        v.line.from = v.line.to;
     } else {
-        uint32_t ahead = InputFrames(v);
         Resample(v, step, v.channels, frames, out.data(), next);
         // the library takes the input the next pass begins with, and loses a frame where its own rounding asks for more
         while (v.line.at >= 1 || taken < ahead) {

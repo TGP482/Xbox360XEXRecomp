@@ -369,9 +369,8 @@ XAM_EXPORT(0x1A6, XamLoaderSetLaunchData) {
 
 XAM_EXPORT(0x1A7, XamLoaderGetLaunchDataSize) {
     std::lock_guard<std::mutex> lock(g_launch_lock);
-    if (LaunchData().empty()) return kErrorNotFound;
     W32(a[0], uint32_t(LaunchData().size()));
-    return kErrorSuccess;
+    return LaunchData().empty() ? kErrorNotFound : kErrorSuccess;
 }
 
 XAM_EXPORT(0x1A8, XamLoaderGetLaunchData) {

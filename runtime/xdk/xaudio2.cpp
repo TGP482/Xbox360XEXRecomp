@@ -257,8 +257,6 @@ struct Send {
     std::vector<float> mixed;   // with the volumes, as the last change of any of them that is in force had them all
     std::vector<float> levels;  // mixed as it was last heard, empty before
     bool changed = false;       // mixed did since the last pass
-    bool turned = false;        // so did a volume in it
-    bool first = false;         // made before the engine's first pass
 };
 
 // a submitted XAUDIO2_BUFFER, in frames from the start of its audio
@@ -361,7 +359,6 @@ struct Engine {
     uint32_t refs = 1;
     bool started = true;  // the library's Initialize starts it
     Voice* master = nullptr;
-    bool ran = false;           // it had a pass
     std::vector<Voice*> order;  // as they were made, a submix as it got its last sends
     std::vector<uint32_t> callbacks;
     std::vector<Deferred> deferred;
@@ -761,7 +758,6 @@ bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
     if (!sends) {
         Send& s = out.emplace_back();
         s.id = ++g_sends;
-        s.first = !v.engine->ran;
         return true;
     }
     uint32_t n = R32(sends + kSendsCount);
@@ -772,7 +768,6 @@ bool ReadSends(Voice& v, uint32_t sends, std::vector<Send>& out) {
         if (!to || to == &v || to->kind == Kind::Source || to->engine != v.engine) return false;
         Send s;
         s.id = ++g_sends;
-        s.first = !v.engine->ran;
         s.voice = to == v.engine->master ? 0 : to->object;
         s.use_filter = (R32(d + kSendFlags) & kSendUseFilter) != 0;
         out.push_back(std::move(s));
@@ -887,11 +882,6 @@ const std::vector<float>& Levels(const Voice& v, Send& s, const Voice& to) {
 void SetMixed(Voice& v, Send& s, uint32_t opset, bool in_pass) {
     Voice* to = Destination(v, s);
     if (!to) return;
-    if (kEarly && opset == kCommitNow && s.first) {
-        // the early library's change of a volume waits for the pass, and a matrix set after it for the next change
-        if (in_pass && s.turned) return;
-        s.turned = !in_pass;
-    }
     auto apply = [id = s.id, m = MixedLevels(v, s, *to), f = s.filter](Voice& w) {
         auto t = std::find_if(w.sends.begin(), w.sends.end(), [&](const Send& k) { return k.id == id; });
         if (t == w.sends.end()) return;
@@ -2217,7 +2207,6 @@ void RunSource(Pass& pass, Voice& v) {
 void ProcessEngine(Pass& pass, uint32_t engine) {
     Engine* e = FindEngine(engine);
     if (!e) return;
-    e->ran = true;
     std::vector<std::shared_ptr<Voice>> sources;
     for (Voice* v : e->order) {
         // what reaches a submix after it ran, from a later stage, is not heard
@@ -2226,7 +2215,6 @@ void ProcessEngine(Pass& pass, uint32_t engine) {
         v->runs = v->started;
         v->told_ratio = v->ratio;
         v->told_filter = v->filter;
-        for (Send& s : v->sends) s.turned = false;
         if (v->kind == Kind::Source) sources.insert(sources.begin(), g_voices[v->object]);
     }
     for (const auto& v : sources) EndFlushed(pass, *v);

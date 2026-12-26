@@ -234,6 +234,9 @@ gpu::Backend* Backend() {
 uint32_t Semantic(uint32_t v) { return v & 0xFF; }
 uint32_t SemanticReg(uint32_t v) { return v >> 8 & 0xF; }
 
+// a container's first word: the library wrote a declaration into the vertex shader's fetches (D3DVertexShader_Bind)
+constexpr uint32_t kShaderBound = 0x40;
+
 struct ShaderEntry {
     gpu::Shader* shader = nullptr;
     std::vector<uint32_t> elements;  // vertex: per fetch, address 0 to 11, usage 12 to 15, usage index 16 to 19
@@ -241,6 +244,7 @@ struct ShaderEntry {
     int8_t vpos = -1;                // pixel: the register given VPOS
     uint32_t serial = 0;             // tells apart entries made at the same object
     uint32_t code = 0;               // the object's microcode it was read from
+    bool bound = false;              // vertex: its fetches read as written, whatever declaration is set
     // vertex: the pixel shader last linked with it, by serial, and the link
     uint32_t linked_serial = UINT32_MAX;
     gpu::ShaderOptions link;
@@ -318,14 +322,24 @@ void CreateShader(uint32_t container, uint32_t object, bool vertex) {
     g_shaders[object] = std::move(e);
 }
 
+bool BoundShader(uint32_t object, bool vertex) { return vertex && R32(object + kVsContainer) & kShaderBound; }
+
+// the object still holds what the entry was read from
+bool SameObject(const ShaderEntry& e, uint32_t object, bool vertex) {
+    return e.code == R32(object + (vertex ? kVsCode : kPsCode)) && e.bound == BoundShader(object, vertex);
+}
+
 // a shader object however the title made it, read again once it holds other microcode
 ShaderEntry* ObjectShader(uint32_t object, bool vertex) {
     uint32_t code = R32(object + (vertex ? kVsCode : kPsCode));
     auto it = g_shaders.find(object);
-    if (it != g_shaders.end() && it->second.code == code) return it->second.shader ? &it->second : nullptr;
+    if (it != g_shaders.end() && SameObject(it->second, object, vertex)) {
+        return it->second.shader ? &it->second : nullptr;
+    }
     ShaderEntry e;
     e.serial = ++g_shader_serial;
     e.code = code;
+    e.bound = BoundShader(object, vertex);
     uint32_t container = object + (vertex ? kVsContainer : kPsContainer);
     if (!ReadContainer(container, code, vertex, e)) {
         LOGR("d3d: %s shader object %08X not understood", vertex ? "vertex" : "pixel", object);
@@ -340,7 +354,7 @@ bool ShadersKnown(uint32_t dev) {
     auto known = [](uint32_t object, bool vertex) {
         if (!object) return true;
         auto it = g_shaders.find(object);
-        return it != g_shaders.end() && it->second.code == R32(object + (vertex ? kVsCode : kPsCode));
+        return it != g_shaders.end() && SameObject(it->second, object, vertex);
     };
     return known(R32(dev + kDevVertexShader), true) && known(R32(dev + kDevPixelShader), false);
 }
@@ -572,8 +586,8 @@ bool TableStream(uint32_t dev, uint32_t stream, gpu::StreamFetch& sf) {
     return true;
 }
 
-// a fetch no declaration element names reads as its instruction says, from the fetch constant it names, as the GPU
-// does (titles that place their own shaders set no declaration); up_data stands in for that constant
+// a fetch no declaration element names, or a bound shader's, reads as its instruction says, from the fetch constant
+// it names, as the GPU does; up_data stands in for that constant
 void InstructionStream(uint32_t dev, const gpu::VertexFetch& vf, uint32_t up_data, uint32_t up_bytes, bool up,
                        gpu::StreamFetch& sf) {
     constexpr uint32_t kIdentitySwizzle = 0x688;  // x y z w
@@ -597,7 +611,7 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
              std::vector<gpu::StreamFetch>& out) {
     auto bytes = [](uint32_t address) { return static_cast<const uint8_t*>(HostPtr(address)); };
     const gpu::ShaderInfo& info = g_backend->Info(vs.shader);
-    uint32_t decl = R32(dev + kDevDecl);
+    uint32_t decl = vs.bound ? 0 : R32(dev + kDevDecl);
     if (decl && !SameDecl(vs, decl)) MatchDecl(vs, info, decl);
     out.assign(info.fetches.size(), {});
     for (size_t k = 0; k < info.fetches.size(); k++) {

@@ -42,7 +42,7 @@ bool g_apply_posted = false;  // a display apply is waiting in the queue or runn
 
 // crash dump in CrashDumps beside the exe
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
-    // the dump holds no guest memory: the guest registers and return addresses go to the log
+    // the dump holds no guest memory: it goes into a folder beside it, the registers and return addresses to the log
     if (kernel::Thread* t = kernel::Current(); e && t && t->ctx) {
         auto* r = e->ExceptionRecord;
         LOGE("exception %08lX at %p on guest thread %X", r->ExceptionCode, r->ExceptionAddress, t->id);
@@ -69,6 +69,8 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
                       e ? &info : nullptr, nullptr, nullptr);
     CloseHandle(f);
     logx::Flush();
+    // last, as its locks may be the crashed thread's
+    if (kernel::Thread* t = kernel::Current(); e && t && t->ctx) kernel::WriteState((dir / name).replace_extension());
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

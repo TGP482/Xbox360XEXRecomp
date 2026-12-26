@@ -35,6 +35,7 @@ constexpr uint32_t kStatusNoMemory = 0xC0000017;
 constexpr uint32_t kStatusConflictingAddresses = 0xC0000018;
 constexpr uint32_t kStatusNotCommitted = 0xC000002D;
 constexpr uint32_t kStatusMemoryNotAllocated = 0xC00000A0;
+constexpr uint32_t kPageReadWrite = 4;
 
 uint8_t* Base() { return g_base; }
 
@@ -270,18 +271,18 @@ static bool g_ranges_ready = false;
 struct Reservation {
     uint32_t size;
     uint32_t protect;
-    std::vector<uint8_t> commit;  // per page
+    std::vector<uint16_t> commit;  // per page: its protection, 0 while not committed
 };
 static std::map<uint32_t, Reservation> g_reserved;
-static uint64_t g_committed_pages = 0;  // set commit flags over every reservation
+static uint64_t g_committed_pages = 0;  // over every reservation
 
-// r's commit flags for the pages from first to end set to on, with g_committed_pages in step
-static void MarkCommitted(Reservation& r, uint32_t start, uint32_t first, uint32_t end, uint8_t on) {
+// r's pages from first to end set to a protection, 0 not committed, with g_committed_pages in step
+static void MarkCommitted(Reservation& r, uint32_t start, uint32_t first, uint32_t end, uint32_t protect) {
     for (uint32_t p = first; p < end; p += kPage) {
-        uint8_t& c = r.commit[(p - start) / kPage];
-        g_committed_pages += on;
-        g_committed_pages -= c;
-        c = on;
+        uint16_t& c = r.commit[(p - start) / kPage];
+        g_committed_pages += protect != 0;
+        g_committed_pages -= c != 0;
+        c = uint16_t(protect);
     }
 }
 
@@ -307,9 +308,8 @@ void ReserveImage(uint32_t base, uint32_t size) {
     EnsureRanges();
     uint32_t b = base & ~(kLargePage - 1);
     uint32_t e = (base + size + kLargePage - 1) & ~(kLargePage - 1);
-    // 4 is PAGE_READWRITE
-    Reservation& r = g_reserved[b] = Reservation{e - b, 4, std::vector<uint8_t>((e - b) / kPage, 0)};
-    MarkCommitted(r, b, b, e, 1);
+    Reservation& r = g_reserved[b] = Reservation{e - b, kPageReadWrite, std::vector<uint16_t>((e - b) / kPage, 0)};
+    MarkCommitted(r, b, b, e, kPageReadWrite);
     Commit(b, e - b);
 }
 
@@ -348,13 +348,13 @@ static uint32_t ReserveVirtual(uint32_t& base, uint32_t& size, uint32_t type, ui
         if (!a) return kStatusNoMemory;
         space.Forget(a);
     }
-    g_reserved[a] = Reservation{sz, protect, std::vector<uint8_t>(sz / kPage, 0)};
+    g_reserved[a] = Reservation{sz, protect, std::vector<uint16_t>(sz / kPage, 0)};
     base = a;
     size = sz;
     return 0;
 }
 
-static uint32_t CommitVirtual(uint32_t& base, uint32_t& size) {
+static uint32_t CommitVirtual(uint32_t& base, uint32_t& size, uint32_t protect) {
     uint32_t start;
     Reservation* r = FindReservation(base, &start);
     if (!r) return kStatusNotCommitted;
@@ -363,7 +363,7 @@ static uint32_t CommitVirtual(uint32_t& base, uint32_t& size) {
     uint32_t end = (base + size + page - 1) & ~(page - 1);
     if (end > start + r->size) return kStatusConflictingAddresses;
     if (!Commit(first, end - first)) return kStatusNoMemory;
-    MarkCommitted(*r, start, first, end, 1);
+    MarkCommitted(*r, start, first, end, protect ? protect : kPageReadWrite);
     base = first;
     size = end - first;
     return 0;
@@ -378,7 +378,7 @@ uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t
     if (reserve && base >= kLargeEnd) return kStatusInvalidParameter;
     if (reserve)
         if (uint32_t status = ReserveVirtual(base, size, type, protect)) return status;
-    if (commit) return CommitVirtual(base, size);
+    if (commit) return CommitVirtual(base, size, protect);
     return 0;
 }
 
@@ -408,6 +408,25 @@ uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
     return 0;
 }
 
+uint32_t ProtectVirtual(uint32_t& base, uint32_t& size, uint32_t protect, uint32_t& old) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    uint32_t start;
+    Reservation* r = FindReservation(base, &start);
+    if (!r) return kStatusConflictingAddresses;
+    uint32_t page = PageSize(base);
+    uint32_t first = base & ~(page - 1);
+    uint32_t end = (base + size + page - 1) & ~(page - 1);
+    if (!size || !protect) return kStatusInvalidParameter;
+    if (end > start + r->size) return kStatusConflictingAddresses;
+    for (uint32_t p = first; p < end; p += kPage)
+        if (!r->commit[(p - start) / kPage]) return kStatusNotCommitted;
+    old = r->commit[(first - start) / kPage];
+    MarkCommitted(*r, start, first, end, protect);
+    base = first;
+    size = end - first;
+    return 0;
+}
+
 static uint32_t SpaceEnd(uint32_t addr) { return addr >= kLargeBase ? kLargeEnd : kVirtualEnd; }
 
 bool QueryVirtual(uint32_t addr, RegionInfo& out) {
@@ -425,7 +444,7 @@ bool QueryVirtual(uint32_t addr, RegionInfo& out) {
         return addr < kLargeEnd;
     }
     uint32_t page = (addr - start) / kPage;
-    uint8_t c = r->commit[page];
+    uint16_t c = r->commit[page];
     uint32_t n = page;
     while (n < r->commit.size() && r->commit[n] == c) n++;
     out.base = start + page * kPage;
@@ -433,18 +452,17 @@ bool QueryVirtual(uint32_t addr, RegionInfo& out) {
     out.alloc_protect = r->protect;
     out.size = (n - page) * kPage;
     out.state = c ? kMemCommit : kMemReserve;
-    out.protect = c ? r->protect : 0;
+    out.protect = c;
     out.type = 0x20000;  // MEM_PRIVATE
     return true;
 }
 
 uint32_t QueryProtect(uint32_t va) {
-    constexpr uint32_t kReadWrite = 4;
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (!IsCommitted(va)) return 0;
     uint32_t start;
     const Reservation* r = FindReservation(va, &start);
-    return r ? r->protect : kReadWrite;
+    return r ? r->commit[(va - start) / kPage] : kPageReadWrite;
 }
 
 // the page size a physical allocation's protect flags ask for, and the window that page size shows in

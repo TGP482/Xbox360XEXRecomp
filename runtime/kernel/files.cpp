@@ -930,7 +930,8 @@ void ListDirectory(File& f, const std::string& pattern) {
         std::error_code ec;
         for (auto& e : fs::directory_iterator(f.host, ec)) {
             std::string name = e.path().filename().string();
-            if (name != kContentInfo && WildMatch(pattern, name)) f.entries.push_back(e);
+            if (name == kContentInfo || name == kContentThumbnail) continue;
+            if (WildMatch(pattern, name)) f.entries.push_back(e);
         }
         std::sort(f.entries.begin(), f.entries.end());
     }

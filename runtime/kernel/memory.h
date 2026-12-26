@@ -48,6 +48,8 @@ void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run);
 // virtual space, NTSTATUS results
 uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t protect);
 uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type);
+// kept for the queries, no access is stopped by it
+uint32_t ProtectVirtual(uint32_t& base, uint32_t& size, uint32_t protect, uint32_t& old);
 struct RegionInfo {
     uint32_t base;
     uint32_t alloc_base;

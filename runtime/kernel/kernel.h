@@ -245,6 +245,7 @@ void MountDiscOverlay(const std::string& folder, const std::string& host);  // g
 void MountFolder(const std::string& console, const std::string& host);  // a console folder kept in a host folder
 void CloseFilesIn(const std::string& host);  // closes the guest's host files under a folder
 inline constexpr char kContentInfo[] = ".content";  // a content package's names in its folder, left out of listings
+inline constexpr char kContentThumbnail[] = ".thumbnail";  // and its picture, as the title set it
 bool DeleteSymbolicLink(const std::string& link);
 std::string QuerySymbolicLink(const std::string& link);
 std::string ResolvePath(const std::string& console_path, uint32_t root_handle);  // host path or empty

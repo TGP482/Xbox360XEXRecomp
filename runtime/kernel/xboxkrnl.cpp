@@ -295,6 +295,19 @@ KERNEL_EXPORT(0xDC, NtFreeVirtualMemory) {
     return kSuccess;
 }
 
+// (base in out, size in out, protect, old protect out, debug)
+KERNEL_EXPORT(0xE1, NtProtectVirtualMemory) {
+    uint32_t base = R32(a[0]);
+    uint32_t size = R32(a[1]);
+    uint32_t old = 0;
+    uint32_t status = mem::ProtectVirtual(base, size, a[2], old);
+    if (status) return status;
+    W32(a[0], base);
+    W32(a[1], size);
+    W32(a[3], old);
+    return kSuccess;
+}
+
 // (address, MEMORY_BASIC_INFORMATION out)
 KERNEL_EXPORT(0xEE, NtQueryVirtualMemory) {
     mem::RegionInfo ri;

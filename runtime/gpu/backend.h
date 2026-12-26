@@ -5,12 +5,16 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "app/app.h"
 #include "gpu/shader_object.h"
 #include "gpu/state.h"
 
 namespace gpu {
+
+// opened once, by any thread
+using Gate = std::atomic<bool>;
 
 constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap at this
 
@@ -69,6 +73,15 @@ public:
     // job runs on the renderer after the commands before it, with the fences passed by then; it may read the title's
     // fenced buffers, so a fence wait waits for it
     virtual void Run(std::function<void(Backend&, uint64_t)> job) { job(*this, 0); }
+    // Run, but the render thread waits for the gate first, as the GPU waits for the title's CPU
+    virtual void RunAfter(std::shared_ptr<Gate> gate, std::function<void(Backend&, uint64_t)> job) {
+        gate->wait(false);
+        Run(std::move(job));
+    }
+    // the next fence can't pass yet, a gate before it is shut
+    virtual bool FencesShut() { return false; }
+    // waits for the gates the next present would wait behind; the caller holds no lock an opener needs
+    virtual void WaitForGates() {}
     // n values at p for RenderHooks::Command, in order with the draws
     virtual void HookCommand(const State&, uint32_t /*id*/, const float* /*p*/, uint32_t /*n*/) {}
     // the GPU was removed, hung or reset: nothing drawn shows again; any thread

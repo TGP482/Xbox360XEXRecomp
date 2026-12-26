@@ -19,8 +19,10 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -182,6 +184,9 @@ void RequireLayout() {
 #endif
 #if HAS_D3DDevice_GpuLoadShaderConstantF4 || HAS_D3DDevice_GpuBeginShaderConstantF4
     XDK_REQUIRE("d3d9", XDK_KEY(Device_ConstantsDirty));
+#endif
+#if HAS_D3DDevice_InsertAsyncCommandBufferCall
+    XDK_REQUIRE("d3d9", XDK_KEY(AsyncCall_State));
 #endif
 #if HAS_D3DDevice_QueryBufferSpace
     XDK_REQUIRE("d3d9", XDK_KEY(Device_TilingFlags), XDK_KEY(Device_TilingOn), XDK_KEY(Device_RingBase),
@@ -1429,11 +1434,9 @@ bool VerticesEnded(uint32_t dev) {
     return it != g_pending.end() && R32(dev + kDevRingWrite) != it->second.ring_at;
 }
 
-// a command buffer's list on the render thread, in order, after the BeginVertices draws its recording left; the
-// title goes on as the GPU's commands would run behind it
-void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
-    std::lock_guard lock(g_lock);
-    FlushVertices(dev);
+// what a command buffer recorded for the bits of select, after the BeginVertices draws its recording left; null for
+// nothing. Under g_lock
+std::shared_ptr<Commands> TakeRecorded(uint32_t buffer, uint32_t select) {
     std::vector<uint32_t> recording;
     for (auto& [d, p] : g_pending) {
         if (p.buffer == buffer) recording.push_back(d);
@@ -1442,49 +1445,63 @@ void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
     auto it = g_buffers.find(buffer);
     if (it == g_buffers.end() || it->second.Now().size() == 0) {
         if (gpu::g_calls) gpu::g_calls.Add("run command buffer %08X, nothing recorded into it", buffer);
-        return;
+        return nullptr;
     }
     std::shared_ptr<Commands> list = it->second.lists[it->second.at];
-    size_t size = list->size();
     if (gpu::g_calls) {
-        gpu::g_calls.Add("run command buffer %08X, %zu calls", buffer, size);
-        for (size_t i = 0; i < size; i++) {
+        gpu::g_calls.Add("run command buffer %08X, %zu calls", buffer, list->size());
+        for (size_t i = 0; i < list->size(); i++) {
             if (Selected((*list)[i].predicate, select)) gpu::g_calls.AddPart(Describe((*list)[i]));
         }
     }
+    return list;
+}
+
+// a list's first size commands on the render thread, in order
+void RunList(gpu::Backend& renderer, Commands& list, size_t size, const RunTiling& tiling, uint64_t fences) {
+    // a run of draws goes as one batch, which the renderer may record on several threads
+    for (size_t i = 0; i < size;) {
+        size_t end = i;
+        auto selected = [&](const Recorded& r) { return Selected(r.predicate, tiling.select); };
+        if (!selected(list[i])) {
+            i++;
+            continue;
+        }
+        while (end < size && list[end].op == RecordedOp::Draw && selected(list[end])) end++;
+        if (end == i) {
+            RunRecorded(&renderer, list[i++], tiling, fences);
+            continue;
+        }
+        auto get = [&, first = i](size_t k, const gpu::State*& s, const gpu::DrawArgs*& a) {
+            constexpr size_t kReadAhead = 4;
+            Recorded& r = list[first + k];
+            if (first + k + kReadAhead < end) {
+                PrefetchSlot(list[first + k + kReadAhead], r.state.kept_regs, kNoBlocks);
+            }
+            ReadyState(r, tiling, fences);
+            s = &r.state;
+            a = &r.draw;
+        };
+        auto finish = [&, first = i](size_t k) {
+            Recorded& r = list[first + k];
+            ApplyLoads(r.loads, tiling.select, r.bank_bytes.data());
+        };
+        renderer.DrawBatch(end - i, get, finish);
+        i = end;
+    }
+}
+
+// the title goes on as the GPU's commands would run behind it
+void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
+    std::lock_guard lock(g_lock);
+    FlushVertices(dev);
+    std::shared_ptr<Commands> list = TakeRecorded(buffer, select);
+    if (!list) return;
+    size_t size = list->size();
     RunTiling tiling = TilingNow();
     tiling.select = select;
-    Backend()->Run([list, size, tiling, select](gpu::Backend& renderer, uint64_t fences) {
-        // a run of draws goes as one batch, which the renderer may record on several threads
-        for (size_t i = 0; i < size;) {
-            size_t end = i;
-            auto selected = [&](const Recorded& r) { return Selected(r.predicate, select); };
-            if (!selected((*list)[i])) {
-                i++;
-                continue;
-            }
-            while (end < size && (*list)[end].op == RecordedOp::Draw && selected((*list)[end])) end++;
-            if (end == i) {
-                RunRecorded(&renderer, (*list)[i++], tiling, fences);
-                continue;
-            }
-            auto get = [&, first = i](size_t k, const gpu::State*& s, const gpu::DrawArgs*& a) {
-                constexpr size_t kReadAhead = 4;
-                Recorded& r = (*list)[first + k];
-                if (first + k + kReadAhead < end) {
-                    PrefetchSlot((*list)[first + k + kReadAhead], r.state.kept_regs, kNoBlocks);
-                }
-                ReadyState(r, tiling, fences);
-                s = &r.state;
-                a = &r.draw;
-            };
-            auto finish = [&, first = i](size_t k) {
-                Recorded& r = (*list)[first + k];
-                ApplyLoads(r.loads, select, r.bank_bytes.data());
-            };
-            renderer.DrawBatch(end - i, get, finish);
-            i = end;
-        }
+    Backend()->Run([list, size, tiling](gpu::Backend& renderer, uint64_t fences) {
+        RunList(renderer, *list, size, tiling, fences);
     });
 }
 
@@ -2241,6 +2258,7 @@ HLE_FUNC(D3DDevice_Swap) {
     app::SplashFirstFrame();
     app::HandoverSwap();
     DropCorners();
+    if (g_backend) g_backend->WaitForGates();
     {
         std::lock_guard lock(g_lock);
         // another thread may swap while the title writes them
@@ -2312,8 +2330,102 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
 // (device, command buffer, predication bits): what it recorded for those bits or for every run goes now; the library's
 // packets for it go nowhere
 HLE_FUNC(D3DDevice_RunCommandBuffer) {
+#ifdef SUB_D3DDevice_InsertAsyncCommandBufferCall
+    if ((R32(a[1]) & 0xF) == 10) {  // the resource type of an asynchronous call
+        CallGuest(ctx, SYM(D3DDevice_InsertAsyncCommandBufferCall), {a[0], a[1], a[2], 0});
+        return 0;
+    }
+#endif
     Replay(a[0], a[1], a[2]);
     return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_InsertAsyncCommandBufferCall
+// Asynchronous command buffer calls: the title puts one among the device's commands before its command buffers are
+// recorded. The GPU waits there until a recording thread gives them, here the render thread does.
+PPC_EXTERN_FUNC(GUEST_ORIG(D3DAsyncCommandBufferCall_FixupAndSignal));
+PPC_EXTERN_FUNC(GUEST_ORIG(D3DAsyncCommandBufferCall_Reset));
+
+namespace {
+
+constexpr uint32_t kResourceFence = 8;
+constexpr uint32_t kCallInserted = 0x20;
+constexpr uint32_t kCallGiven = 0x40;
+
+struct AsyncCall {
+    struct Buffer {
+        std::shared_ptr<Commands> list;
+        size_t size;
+        std::optional<uint32_t> select;  // the insert's when not given
+    };
+    std::shared_ptr<gpu::Gate> given = std::make_shared<gpu::Gate>(false);
+    std::vector<Buffer> buffers;  // left alone once given
+};
+std::unordered_map<uint32_t, std::shared_ptr<AsyncCall>> g_async;  // by the title's call, under g_lock
+
+std::shared_ptr<AsyncCall>& AsyncCallOf(uint32_t call) {
+    std::shared_ptr<AsyncCall>& c = g_async[call];
+    if (!c) c = std::make_shared<AsyncCall>();
+    return c;
+}
+
+}  // namespace
+
+// (device, call, predication bits, flags)
+HLE_FUNC(D3DDevice_InsertAsyncCommandBufferCall) {
+    uint32_t dev = a[0];
+    uint32_t call = a[1];
+    uint32_t select = a[2];
+    std::lock_guard lock(g_lock);
+    FlushVertices(dev);
+    // the commands before it kicked, so their fence passes without this call or one after it
+    CallGuest(ctx, SYM(D3D_MakeSpace), {dev});
+    W32(call + kResourceFence, R32(dev + kDevFence));
+    std::atomic_ref<uint32_t> state(*static_cast<uint32_t*>(HostPtr(call + XDK_AsyncCall_State)));
+    uint32_t before = __builtin_bswap32(state.fetch_or(__builtin_bswap32(kCallInserted)));
+    // the call's fence to its buffers and what they use, which giving them does when it comes second
+    if (before & kCallGiven) CallGuest(ctx, SYM(D3D_FenceAsyncCommandBuffers), {dev, call, 0, 0});
+    std::shared_ptr<AsyncCall> c = AsyncCallOf(call);
+    Backend()->RunAfter(c->given, [c, select, tiling = TilingNow()](gpu::Backend& renderer, uint64_t fences) {
+        for (AsyncCall::Buffer& b : c->buffers) {
+            RunTiling run = tiling;
+            run.select = b.select.value_or(select);
+            RunList(renderer, *b.list, b.size, run, fences);
+        }
+    });
+    return 0;
+}
+
+// (call, command buffers, predication bits each, count, flags): bit 0 leaves the bits to the insert
+PPC_FUNC(GUEST(D3DAsyncCommandBufferCall_FixupAndSignal)) {
+    constexpr uint32_t kInsertSelects = 1;
+    uint32_t call = uint32_t(ctx.r[3]);
+    uint32_t buffers = uint32_t(ctx.r[4]);
+    uint32_t selects = ctx.r[7] & kInsertSelects ? 0 : uint32_t(ctx.r[5]);
+    uint32_t count = buffers ? uint32_t(ctx.r[6]) : 0;
+    GUEST_ORIG(D3DAsyncCommandBufferCall_FixupAndSignal)(ctx, base);
+    std::lock_guard lock(g_lock);
+    std::shared_ptr<AsyncCall>& c = AsyncCallOf(call);
+    if (*c->given) c = std::make_shared<AsyncCall>();  // given again, for the inserts from now on
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t buffer = R32(buffers + i * 4);
+        if (!buffer) continue;
+        std::optional<uint32_t> select;
+        if (selects) select = R32(selects + i * 4);
+        std::shared_ptr<Commands> list = TakeRecorded(buffer, select.value_or(~0u));
+        if (list) c->buffers.push_back({list, list->size(), select});
+    }
+    *c->given = true;
+    c->given->notify_all();
+}
+
+// (call, ...): waits for its last run, then it takes other buffers
+PPC_FUNC(GUEST(D3DAsyncCommandBufferCall_Reset)) {
+    uint32_t call = uint32_t(ctx.r[3]);
+    GUEST_ORIG(D3DAsyncCommandBufferCall_Reset)(ctx, base);
+    std::lock_guard lock(g_lock);
+    g_async.erase(call);
 }
 #endif
 
@@ -2443,6 +2555,10 @@ HLE_FUNC(D3D_WaitForGpu) {
     thread_local uint32_t passed = UINT32_MAX;
     uint32_t signals = g_signals.load(std::memory_order_acquire);
     if (signals == passed) return 1;
+    if (g_backend && g_backend->FencesShut()) {
+        std::this_thread::yield();
+        return 1;
+    }
     std::lock_guard lock(g_lock);
     bool more = g_backend && g_backend->PassNextSignal();
     if (!more) passed = signals;

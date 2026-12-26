@@ -104,6 +104,7 @@ struct Command {
     uint32_t* where = nullptr;  // Signal
     uint32_t value = 0;
     std::function<void(Backend&, uint64_t)> job;
+    std::shared_ptr<Gate> gate;  // Job: opens before it runs, null for none
 };
 
 const uint8_t* Bank(const State& s, uint32_t b) {
@@ -387,6 +388,10 @@ public:
         {
             std::lock_guard lock(queue_lock_);
             stop_ = true;
+            for (Gated& g : gates_) {
+                *g.gate = true;
+                g.gate->notify_all();
+            }
         }
         g_render_running = false;
         ready_.notify_all();
@@ -472,6 +477,8 @@ public:
     }
     void ReadExports(uint32_t base) override {
         if (!exports_.count(base)) return;
+        // the caller's lock would keep the gate's opener out; the exports are read at a later call
+        if (GateShut()) return;
         if (g_calls) g_calls.Add("cpu waits for the memory exports at %08X", base);
         exports_.clear();
         Run([base](Backend& b, uint64_t) { b.ReadExports(base); });
@@ -489,8 +496,10 @@ public:
         {
             std::unique_lock lock(queue_lock_);
             queued_presents_++;
+            last_present_ = recorded_;
             presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
         }
+        if (GateShut()) return;  // a renderer leaves with nothing left to run
         if (inner_->Lost()) {
             Recover();
         } else if (app::Get().renderer != renderer_) {
@@ -571,8 +580,36 @@ public:
         c->job = std::move(job);
         Push(std::move(c));
     }
+    void RunAfter(std::shared_ptr<Gate> gate, std::function<void(Backend&, uint64_t)> job) override {
+        if (g_calls) g_calls.Add("run a job once its gate opens");
+        std::unique_ptr<Command> c = New(Op::Job);
+        c->job = std::move(job);
+        c->gate = gate;
+        {
+            std::lock_guard lock(queue_lock_);
+            gates_.push_back({recorded_ + 1, std::move(gate)});
+        }
+        Push(std::move(c));
+    }
+    bool FencesShut() override {
+        std::lock_guard lock(queue_lock_);
+        return SignalShut();
+    }
+    void WaitForGates() override {
+        bool leaves = inner_->Lost() || app::Get().renderer != renderer_;
+        for (;;) {
+            std::shared_ptr<Gate> gate;
+            {
+                std::lock_guard lock(queue_lock_);
+                const Gated* shut = FirstShut();
+                if (!shut || (!leaves && shut->seq > last_present_)) return;
+                gate = shut->gate;
+            }
+            gate->wait(false);
+        }
+    }
     void PassSignals() override {
-        while (PassNextSignal()) {
+        while (!FencesShut() && PassNextSignal()) {
         }
     }
     // draws queued before the signal copy what they read now, so the title never waits on the render thread behind
@@ -586,8 +623,8 @@ public:
         {
             std::lock_guard lock(queue_lock_);
             if (!signal_where_) return false;
-            auto is_signal = [](const std::unique_ptr<Command>& c) { return c->op == Op::Signal; };
-            auto signal = std::find_if(queue_.begin(), queue_.end(), is_signal);
+            if (SignalShut()) return true;
+            auto signal = std::find_if(queue_.begin(), queue_.end(), IsSignal);
             uint64_t job = 0;
             for (auto it = queue_.begin(); it != signal; ++it) {
                 Command& c = **it;
@@ -604,7 +641,7 @@ public:
             if (signal != queue_.end()) {
                 where = (*signal)->where;
                 value = (*signal)->value;
-                more = std::any_of(std::next(signal), queue_.end(), is_signal);
+                more = std::any_of(std::next(signal), queue_.end(), IsSignal);
                 free_.push_back(std::move(*signal));
                 queue_.erase(signal);
             }
@@ -624,6 +661,30 @@ public:
     }
 
 private:
+    struct Gated {
+        uint64_t seq;
+        std::shared_ptr<Gate> gate;
+    };
+
+    static bool IsSignal(const std::unique_ptr<Command>& c) { return c->op == Op::Signal; }
+
+    // the first job whose gate is shut, null for none; under queue_lock_
+    const Gated* FirstShut() {
+        while (!gates_.empty() && *gates_.front().gate) gates_.pop_front();
+        return gates_.empty() ? nullptr : &gates_.front();
+    }
+    bool GateShut() {
+        std::lock_guard lock(queue_lock_);
+        return FirstShut() != nullptr;
+    }
+    // under queue_lock_; with no signal queued the last one runs or ran, and the render thread may stand at the gate
+    bool SignalShut() {
+        const Gated* shut = FirstShut();
+        if (!shut) return false;
+        auto signal = std::find_if(queue_.begin(), queue_.end(), IsSignal);
+        return signal == queue_.end() || shut->seq < (*signal)->seq;
+    }
+
     void NoteDraw(const State& s, const DrawArgs& a) {
         if (!s.vs) return g_calls.Add("draw prim %u count %u without a vertex shader, left out", a.prim, a.count);
         ExportStream e = FindExportStream(s);
@@ -812,6 +873,8 @@ private:
                                     uint32_t(c.data.size() / sizeof(float)));
                 break;
             case Op::Job:
+                if (c.gate) c.gate->wait(false);
+                c.gate = nullptr;
                 c.job(*inner_, fences_.load(std::memory_order_acquire));
                 c.job = nullptr;  // what it holds is the title's again
                 break;
@@ -985,6 +1048,8 @@ private:
     uint64_t renderer_first_ = 0;  // queued_presents_ as inner_ started
     std::filesystem::path call_dir_;  // where g_calls writes
     uint64_t presents_ = 0;
+    uint64_t last_present_ = 0;  // its command
+    std::deque<Gated> gates_;    // the jobs waiting for one, in order
     uint32_t* signal_where_ = nullptr;  // the last Signal's
     uint32_t signal_value_ = 0;
     uint64_t reading_ = 0;  // the last command of the running batch that reads the title's buffers

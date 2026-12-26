@@ -305,6 +305,46 @@ void StepPlayer(Settings& s, int player, int step) {
     s.players[player].pad = pad;
 }
 
+bool Empty(const Port& p) { return !p.keyboard && p.pad < 0; }
+
+// a port's devices without those a choice takes
+Port Without(Port p, const Port& choice) {
+    if (choice.keyboard) p.keyboard = false;
+    if (choice.pad == p.pad) p.pad = -1;
+    return p;
+}
+
+// a choice takes its devices from the other players. One that leaves player 1 none hands over the chooser's old ones,
+// and is refused when there are none
+bool SetPlayer(Settings& s, int player, const Port& choice) {
+    Port next[kPorts];
+    for (int i = 0; i < kPorts; i++) next[i] = i == player ? choice : Without(s.players[i], choice);
+    if (Empty(next[0])) next[0] = Without(s.players[player], choice);
+    if (Empty(next[0])) return false;
+    std::copy(std::begin(next), std::end(next), s.players);
+    return true;
+}
+
+// with the keyboard among the devices. An unplugged controller is left out unless the player has it now
+void StepDevices(Settings& s, int player, int step) {
+    Port now = s.players[player];
+    std::vector<Port> list;
+    int index = 0;
+    for (bool keyboard : {true, false}) {
+        for (int pad : {0, 1, 2, 3, -1}) {
+            Port p{keyboard, pad};
+            if (player == 0 && Empty(p)) continue;
+            bool current = keyboard == now.keyboard && pad == now.pad;
+            if (current) index = int(list.size());
+            if (current || pad < 0 || input::PadConnected(pad)) list.push_back(p);
+        }
+    }
+    for (size_t tries = 1; tries < list.size(); tries++) {
+        index = Wrap(index, step, int(list.size()));
+        if (SetPlayer(s, player, list[size_t(index)])) return;
+    }
+}
+
 void Step(RowId id, int step, Settings& s) {
     if (bool* flag = ToggleFlag(s, id)) {
         *flag = !*flag;
@@ -322,7 +362,10 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::Player1:
         case RowId::Player2:
         case RowId::Player3:
-        case RowId::Player4: StepPlayer(s, PlayerOf(id), step); break;
+        case RowId::Player4:
+            if (kGame.keyboard) StepDevices(s, PlayerOf(id), step);
+            else StepPlayer(s, PlayerOf(id), step);
+            break;
         case RowId::AudioOutput:
             StepTable(kAudioOutputs, s.audio_output, step);
             audio::SetOutputMode(s.audio_output);
@@ -350,8 +393,10 @@ std::string LanguageText(uint32_t language) {
 }
 
 std::string PlayerText(const Port& p) {
-    if (p.pad < 0) return "NOT CONNECTED";
+    bool keyboard = kGame.keyboard && p.keyboard;
+    if (p.pad < 0) return keyboard ? "KEYBOARD" : "NOT CONNECTED";
     std::string name = "CONTROLLER " + std::to_string(p.pad + 1);
+    if (keyboard) return "KEYBOARD + " + name;
     return input::PadConnected(p.pad) ? name : name + " (UNPLUGGED)";
 }
 

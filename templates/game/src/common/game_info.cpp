@@ -26,4 +26,5 @@ const app::GameInfo app::kGame = {
     .rumble = nullptr,                    // changes a rumble before it is set
     .compiler_colours = {},               // first start compiler window, 0xFFRRGGBB as the F10 menu; 0 the default
     .title_frame_rate = true,             // locked to the game's own rate; drop it once its speed is proven above
+    .keyboard = false,                    // src feeds it the keyboard and mouse, INPUT DEVICES offers them
 };

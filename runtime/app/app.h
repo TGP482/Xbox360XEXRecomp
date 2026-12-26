@@ -186,6 +186,7 @@ struct GameInfo {
     bool half_pixel_offset;
     // locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting: its speed isn't proven above it
     bool title_frame_rate;
+    bool keyboard;  // the game's repo feeds it the keyboard and mouse, so INPUT DEVICES offers them
 };
 extern const GameInfo kGame;
 const Release* FoundRelease();  // the release FindGame found, null for the game this executable was made from

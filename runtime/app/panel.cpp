@@ -512,7 +512,7 @@ bool Greyed(RowId id) {
 // left out where the game colours the frame itself, keeps its own frame rate, has one language or no voice chat
 bool Hidden(RowId id) {
     if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
-    if (id == RowId::MaxFps) return kGame.title_frame_rate;
+    if (id == RowId::MaxFps) return FrameRateLocked();
     if (id == RowId::Language) return Languages().size() < 2;
     return (id == RowId::Microphone || id == RowId::PushToTalk) && !kGame.talk_key;
 }

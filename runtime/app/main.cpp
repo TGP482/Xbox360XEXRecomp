@@ -10,10 +10,8 @@
 #include <timeapi.h>
 
 #include <algorithm>
-#include <chrono>
 #include <csignal>
 #include <cwchar>
-#include <thread>
 
 #include <imgui.h>
 #include <backends/imgui_impl_win32.h>
@@ -239,47 +237,6 @@ std::recursive_mutex& UiLock() {
 
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
-
-namespace {
-
-// the game window's monitor's refresh rate, read again each second (a mode change, a move to another monitor); 0
-// when unreadable
-uint32_t RefreshRate() {
-    static uint32_t rate = 0;
-    static ULONGLONG next = 0;
-    if (ULONGLONG now = GetTickCount64(); now >= next) {
-        next = now + 1000;
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        DEVMODEW mode{};
-        mode.dmSize = sizeof(mode);
-        rate = GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) &&
-                       EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1
-                   ? mode.dmDisplayFrequency
-                   : 0;
-    }
-    return rate;
-}
-
-}  // namespace
-
-void Pace(uint32_t title_rate) {
-    using clock = std::chrono::steady_clock;
-    static clock::time_point next = clock::now();
-    uint32_t cap = Get().fps_cap;
-    if (cap == kFpsCapRefresh) cap = RefreshRate();
-    if (kGame.title_frame_rate && title_rate) cap = title_rate;
-    auto now = clock::now();
-    if (!cap) {
-        next = now;
-        return;
-    }
-    auto period = std::chrono::nanoseconds(1000000000ull / cap);
-    next += period;
-    if (next < now - period) next = now;
-    while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
-    while (clock::now() < next) std::this_thread::yield();
-}
 
 }  // namespace app
 

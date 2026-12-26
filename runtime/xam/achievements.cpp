@@ -32,6 +32,7 @@ constexpr uint32_t kEnglish = 1;
 constexpr uint32_t kListHeader = 14;
 // XACH entry: id, label, description, unachieved (string ids), image id, gamerscore, unused, flags, unused
 constexpr uint32_t kAchievementBytes = 0x24;
+constexpr uint32_t kShowWhileLocked = 0x8;  // of its flags
 // XSTR entry: id, length, then the UTF-8 text
 
 // args of the message: count, XUSER_ACHIEVEMENT array (user index, achievement id)
@@ -85,6 +86,7 @@ std::vector<Achievement> ReadList(const uint8_t* p, uint32_t size, const std::ma
         a.locked_description = text(Be16(e + 6));
         a.image = Be32(e + 8);
         a.gamerscore = Be16(e + 12);
+        a.secret = !(Be32(e + 16) & kShowWhileLocked);
         out.push_back(a);
     }
     return out;

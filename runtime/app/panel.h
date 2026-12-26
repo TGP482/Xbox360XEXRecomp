@@ -17,6 +17,7 @@ void Pad(int port, input::Pad& pad);  // the game gets no buttons while the pane
 
 bool IsOpen();
 void Toggle();
+bool ShowAchievements();  // the title's list in place of the settings: achievements = ShowAchievements
 
 // the 2005 Xbox 360 logo's green, silver and grey on black
 struct Colors {

@@ -417,8 +417,9 @@ XAM_EXPORT(0x2CC, XamShowMessageComposeUI) {
     return kErrorSuccess;
 }
 
+// the game's own list where it has one, which tells the title when it closes
 XAM_EXPORT(0x2C5, XamShowAchievementsUI) {
-    ShowUi();
+    if (!app::kGame.achievements || !app::kGame.achievements()) ShowUi();
     return kErrorSuccess;
 }
 

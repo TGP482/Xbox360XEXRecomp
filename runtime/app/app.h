@@ -124,6 +124,16 @@ void HoldHandedFrame();  // window thread, at launch: notes a handover, the game
 bool HandingOver();
 void HandoverSwap();     // each Swap: opens the game window once the title has drawn, lets the old instance go
 
+// achievement_pictures.cpp: the title's, for ImGui to draw. At boot, before a renderer takes ImGui's texture
+void LoadAchievementPictures();
+struct PictureCorners {  // in ImGui's font texture
+    float left = 0;
+    float top = 0;
+    float right = 0;
+    float bottom = 0;
+};
+bool AchievementPicture(uint32_t image, PictureCorners& out);  // false when the title has none
+
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
 
@@ -177,6 +187,7 @@ struct GameInfo {
     void (*pad)(int port, input::Pad& pad);  // a polled pad before the game gets it
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
     bool (*talk_key)();            // any thread: the game's push to talk key is held
+    bool (*achievements)();        // guest thread: opens the list the title asks the console for, false when it can't
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's

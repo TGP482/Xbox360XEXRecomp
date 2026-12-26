@@ -30,6 +30,7 @@
 #include "audio/xaudio2.h"
 #include "core/input.h"
 #include "gpu/backend.h"
+#include "xam/achievements.h"
 #include "xam/voice.h"
 
 namespace app::panel {
@@ -688,7 +689,7 @@ void DrawRows() {
 // Pages, the settings first and then the game's tabs
 
 int g_page = 0;
-bool g_focus_first = true;  // the page's first row takes the focus
+std::atomic<bool> g_focus_first{true};  // the page's first row takes the focus
 
 int PageCount() { return int(g_tabs.size()) + 1; }
 
@@ -735,7 +736,14 @@ void RestorePage() {
     else RestoreDefaults();
 }
 
-void DrawConfirm() {
+// what the popup asks before a reset
+struct Question {
+    std::string text;
+    void (*reset)();
+    bool lasting;  // Cancel has the focus first
+};
+
+void DrawConfirm(const Question& question) {
     constexpr const char* kPopup = "##confirm";
     if (g_confirming && !ImGui::IsPopupOpen(kPopup)) ImGui::OpenPopup(kPopup);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -743,14 +751,17 @@ void DrawConfirm() {
                                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize;
     if (!ImGui::BeginPopupModal(kPopup, nullptr, kFlags)) return;
     float em = ImGui::GetFontSize();
-    ImGui::Text("Reset %s to default?", PageTitle(g_page));
+    ImGui::TextUnformatted(question.text.c_str());
     ImGui::Dummy(ImVec2(0, em * 0.5f));
     ImVec2 size(em * 10, 0);
+    float spare = ImGui::CalcTextSize(question.text.c_str()).x - size.x * 2 - ImGui::GetStyle().ItemSpacing.x;
+    if (spare > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::floor(spare / 2));  // centres the two
     bool reset = ImGui::Button("Reset", size);
-    ImGui::SetItemDefaultFocus();
+    if (!question.lasting) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
     bool cancel = ImGui::Button("Cancel", size) || Pressed(input::kB);
-    if (reset) RestorePage();
+    if (question.lasting) ImGui::SetItemDefaultFocus();
+    if (reset) question.reset();
     if (reset || cancel) g_confirming = false;
     if (!g_confirming) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
@@ -846,6 +857,182 @@ void ShowTopHeading() {
     if (moved && rows->NavRectRel[ImGuiNavLayer_Main].Min.y < ImGui::GetFontSize() * 3) ImGui::SetScrollY(0);
 }
 
+// the rows between the title and a footer of one line
+void BeginRows(bool rows_only) {
+    float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetFontSize();
+    ImGui::BeginChild("##rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
+    g_hint = "";
+    g_on_option = false;
+    bool off_rows = rows_only && !g_confirming && !ImGui::IsWindowFocused();
+    if (g_focus_first || off_rows) ImGui::SetKeyboardFocusHere();
+    g_focus_first = false;
+}
+
+void EndRows() {
+    // past the last row is the first; the keyboard reaches the tabs and the footer there instead
+    ImGui::NavMoveRequestTryWrapping(ImGui::GetCurrentWindow(), ImGuiNavMoveFlags_LoopY);
+    ShowTopHeading();
+    ImGui::EndChild();
+    ImGui::Separator();
+}
+
+void DrawSettings() {
+    // a controller has its own buttons for the tabs and the footer
+    bool rows_only = g_controller;
+    DrawShoulders();
+    DrawTitle("SETTINGS");
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
+    DrawTabs();
+    ImGui::PopItemFlag();
+    BeginRows(rows_only);
+    if (const Tab* tab = GameTab()) tab->draw();
+    else DrawRows();
+    EndRows();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
+    DrawButtons();
+    ImGui::PopItemFlag();
+    DrawConfirm({std::string("Reset ") + PageTitle(g_page) + " to default?", RestorePage, false});
+}
+
+// Achievements
+
+std::atomic<bool> g_achievements{false};  // shown in place of the settings
+
+// text ending at x
+void DrawTextLeftOf(float x, float y, const std::string& text, ImU32 colour) {
+    ImGui::GetWindowDrawList()->AddText(ImVec2(x - ImGui::CalcTextSize(text.c_str()).x, y), colour, text.c_str());
+}
+
+// as the player's Windows writes it
+std::string DateText(uint64_t seconds) {
+    constexpr uint64_t kTicksPerSecond = 10000000;    // FILETIME counts 100 ns from 1601
+    constexpr uint64_t kUnixEpoch = 11644473600;      // seconds from there to 1970
+    uint64_t ticks = (seconds + kUnixEpoch) * kTicksPerSecond;
+    FILETIME utc{DWORD(ticks), DWORD(ticks >> 32)};
+    FILETIME local;
+    SYSTEMTIME date;
+    char text[32] = "";
+    if (!FileTimeToLocalFileTime(&utc, &local) || !FileTimeToSystemTime(&local, &date)) return "UNLOCKED";
+    GetDateFormatA(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &date, nullptr, text, int(sizeof(text)));
+    return text;
+}
+
+void DrawPicture(const xam::Achievement& a, ImVec2 from, float side) {
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    ImVec2 to(from.x + side, from.y + side);
+    PictureCorners at;
+    if (AchievementPicture(a.image, at) && (a.unlocked || !a.secret)) {
+        draw.AddImage(ImGui::GetIO().Fonts->TexID, from, to, ImVec2(at.left, at.top), ImVec2(at.right, at.bottom),
+                      ImGui::GetColorU32(ImVec4(1, 1, 1, 1)));
+        return;
+    }
+    ImVec2 mark = ImGui::CalcTextSize("?");
+    draw.AddRectFilled(from, to, ImGui::GetColorU32(g_colors.tab));
+    draw.AddText(ImVec2(from.x + (side - mark.x) * 0.5f, from.y + (side - mark.y) * 0.5f),
+                 ImGui::GetColorU32(g_colors.text), "?");
+}
+
+// picture, name over description, then the gamerscore over the date; faded while locked
+void DrawAchievement(const xam::Achievement& a) {
+    constexpr float kRowEms = 4.0f;
+    constexpr float kPictureEms = 3.4f;
+    constexpr float kScoreEms = 7.0f;
+    float em = ImGui::GetFontSize();
+    float height = std::round(em * kRowEms);
+    float side = std::round(em * kPictureEms);
+    float margin = std::round((height - side) * 0.5f);
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    float right = at.x + ImGui::GetContentRegionAvail().x - margin;
+    ImGui::PushID(a.id);
+    ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(0, height));
+    const ImVec4& text = TextOn(Lit());
+    FillFocused();
+    ImGui::PopID();
+
+    bool hidden = a.secret && !a.unlocked;
+    const std::string& earned = a.unlocked || a.locked_description.empty() ? a.description : a.locked_description;
+    std::string name = hidden ? "SECRET ACHIEVEMENT" : a.name;
+    std::string about = hidden ? "Unlock it to see what it is." : earned;
+    float left = at.x + height + em * 0.5f;
+    float wrap = right - em * kScoreEms - left;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a.unlocked ? 1.0f : ImGui::GetStyle().DisabledAlpha);
+    ImU32 colour = ImGui::GetColorU32(text);
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    DrawPicture(a, ImVec2(at.x + margin, at.y + margin), side);
+    draw.AddText(ImVec2(left, at.y + margin), colour, name.c_str());
+    draw.AddText(nullptr, 0.0f, ImVec2(left, at.y + margin + em * 1.3f), colour, about.c_str(), nullptr, wrap);
+    DrawTextLeftOf(right, at.y + margin, std::to_string(a.gamerscore) + " G", colour);
+    if (a.unlocked) DrawTextLeftOf(right, at.y + margin + em * 1.3f, DateText(a.unlocked), colour);
+    ImGui::PopStyleVar();
+}
+
+// those unlocked or those still locked, under a heading when there are any
+void DrawGroup(const char* title, const std::vector<xam::Achievement>& list, bool unlocked) {
+    bool empty = true;
+    for (const xam::Achievement& a : list) {
+        if ((a.unlocked != 0) != unlocked) continue;
+        if (empty) Section(title);
+        empty = false;
+        DrawAchievement(a);
+    }
+}
+
+void LockAll() {
+    xam::ResetAchievements();
+    g_focus_first = true;  // reads the list again
+}
+
+// returns how many are unlocked
+size_t DrawTotals(const std::vector<xam::Achievement>& list) {
+    size_t unlocked = 0;
+    uint32_t score = 0;
+    uint32_t total = 0;
+    for (const xam::Achievement& a : list) {
+        total += a.gamerscore;
+        if (!a.unlocked) continue;
+        unlocked++;
+        score += a.gamerscore;
+    }
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    float right = at.x + ImGui::GetContentRegionAvail().x;
+    ImU32 colour = ImGui::GetColorU32(g_colors.heading);
+    DrawTextLeftOf(right, at.y, std::to_string(score) + " / " + std::to_string(total) + " G", colour);
+    ImGui::TextColored(g_colors.heading, "%zu OF %zu UNLOCKED", unlocked, list.size());
+    ImGui::Separator();
+    return unlocked;
+}
+
+// Back and Reset on the right
+void DrawListButtons(bool any_unlocked) {
+    float width = ImGui::GetFontSize() * 8;
+    float both = width * 2 + ImGui::GetStyle().ItemSpacing.x;
+    bool asking = g_confirming;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - both);
+    bool back = FooterButton("Back", "B", width);
+    if (back || (Pressed(input::kB) && !asking)) Toggle();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!any_unlocked);
+    bool reset = FooterButton("Reset", "X", width);
+    ImGui::EndDisabled();
+    if (reset || (Pressed(input::kX) && any_unlocked)) g_confirming = true;
+}
+
+void DrawAchievements() {
+    static std::vector<xam::Achievement> list;
+    if (g_focus_first) list = xam::Achievements(BootLanguage());  // just opened or reset
+    bool rows_only = g_controller;
+    DrawTitle("ACHIEVEMENTS");
+    size_t unlocked = DrawTotals(list);
+    BeginRows(rows_only);
+    DrawGroup("UNLOCKED", list, true);
+    DrawGroup("LOCKED", list, false);
+    EndRows();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
+    DrawListButtons(unlocked > 0);
+    ImGui::PopItemFlag();
+    DrawConfirm({"Lock all achievements again? This can't be undone.", LockAll, true});
+}
+
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
@@ -858,32 +1045,10 @@ void DrawPanel() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.6f, em * 1.2f));
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
-    if (ImGui::Begin("##settings", nullptr, kFlags)) {
-        // a controller has its own buttons for the tabs and the footer
-        bool rows_only = g_controller;
-        DrawShoulders();
-        DrawTitle("SETTINGS");
-        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
-        DrawTabs();
-        ImGui::PopItemFlag();
-        float footer = ImGui::GetFrameHeightWithSpacing() + em;
-        ImGui::BeginChild("##rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
-        g_hint = "";
-        g_on_option = false;
-        bool off_rows = rows_only && !g_confirming && !ImGui::IsWindowFocused();
-        if (g_focus_first || off_rows) ImGui::SetKeyboardFocusHere();
-        g_focus_first = false;
-        if (const Tab* tab = GameTab()) tab->draw();
-        else DrawRows();
-        // past the last row is the first; the keyboard reaches the tabs and the footer there instead
-        ImGui::NavMoveRequestTryWrapping(ImGui::GetCurrentWindow(), ImGuiNavMoveFlags_LoopY);
-        ShowTopHeading();
-        ImGui::EndChild();
-        ImGui::Separator();
-        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rows_only);
-        DrawButtons();
-        ImGui::PopItemFlag();
-        DrawConfirm();
+    bool achievements = g_achievements;
+    if (ImGui::Begin(achievements ? "##achievements" : "##settings", nullptr, kFlags)) {
+        if (achievements) DrawAchievements();
+        else DrawSettings();
     }
     ImGui::End();
     ImGui::PopStyleVar(4);
@@ -988,6 +1153,18 @@ void Toggle() {
     g_open.store(!IsOpen(), std::memory_order_relaxed);
     input::HoldKeystrokes(IsOpen());
     g_display_held = false;
+    if (IsOpen() || !g_achievements.exchange(false)) return;
+    g_focus_first = true;
+    xam::UiClosed();
+}
+
+bool ShowAchievements() {
+    if (IsOpen()) return false;
+    g_achievements = true;
+    g_focus_first = true;
+    xam::UiOpened();
+    Toggle();
+    return true;
 }
 
 void Draw(double fps) {

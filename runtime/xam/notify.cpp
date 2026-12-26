@@ -47,6 +47,10 @@ void PushAll(uint32_t id, uint32_t param, bool held) {
 
 void Notify(uint32_t id, uint32_t param) { PushAll(id, param, false); }
 
+void UiOpened() { PushAll(kNotifyUi, 1, false); }
+
+void UiClosed() { PushAll(kNotifyUi, 0, false); }
+
 // titles drain their queue each frame and wait to see the UI open, so the close comes a poll later
 void ShowUi() {
     PushAll(kNotifyUi, 1, false);

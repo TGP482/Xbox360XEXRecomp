@@ -2839,10 +2839,15 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     for (uint32_t i = 0; i < used; i++) ReadFetch(s, info.textures[i].fetch, t.fetch[i]);
     size_t fetch_bytes = used * sizeof(t.fetch[0]);
     made = false;
-    // the shader and fetch constants of the stage's last draw: its tables again. The hooks may pick by pass.
+    // the hooks may pick another copy of a resolve by pass, so with them only tables of plain textures are used again
+    bool reuse = true;
+    for (uint32_t i = 0; hooks_ && reuse && i < used; i++) {
+        reuse = !FindResolved(xenos::DecodeTextureFetch(t.fetch[i]), info.textures[i], stage, i);
+    }
+    // the shader and fetch constants of the stage's last draw: its tables again
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
     Binds::Stage& kept = L().binds.stages[side];
-    bool same = !hooks_ && kept.info == &info && kept.aniso == t.aniso;
+    bool same = reuse && kept.info == &info && kept.aniso == t.aniso;
     if (same && std::memcmp(kept.fetch, t.fetch, fetch_bytes) == 0) {
         std::copy_n(kept.samplers, used, samplers);
         L().draw_resolves[side] = kept.resolves;
@@ -2851,7 +2856,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     // or the tables an earlier draw made for them
     uint64_t key = Hash64(t.fetch, fetch_bytes, uint64_t(uintptr_t(&info)) + t.aniso);
     auto found = L().tables[side].find(key);
-    bool hit = !hooks_ && found != L().tables[side].end() && found->second.info == &info &&
+    bool hit = reuse && found != L().tables[side].end() && found->second.info == &info &&
                found->second.aniso == t.aniso && std::memcmp(found->second.fetch, t.fetch, fetch_bytes) == 0;
     if (hit) {
         for (uint32_t i = 0; i < used; i++) {
@@ -2883,7 +2888,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
             }
         }
         NullViews(t.table + first + used, slots - used);
-        if (!hooks_) L().tables[side][key] = t;
+        if (reuse) L().tables[side][key] = t;
     }
     kept.info = &info;
     kept.aniso = t.aniso;

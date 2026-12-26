@@ -28,4 +28,8 @@ void UseAchievementsFile(const std::string& path);
 void UiOpened();
 void UiClosed();
 
+// where the title wants the console's popups, as XNotifyPositionUI takes it: a side left out is the middle
+enum PopupSide : uint32_t { kPopupTop = 1, kPopupBottom = 2, kPopupLeft = 4, kPopupRight = 8 };
+uint32_t PopupPosition();  // any thread, bottom centre until the title moves it
+
 }  // namespace xam

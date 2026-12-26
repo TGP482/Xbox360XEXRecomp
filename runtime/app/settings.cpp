@@ -139,6 +139,7 @@ void Load() {
     LoadPlayers(t, s);
     s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
     s.pause_on_focus_loss = t["pause_on_focus_loss"].value_or(s.pause_on_focus_loss);
+    s.achievement_notification = t["achievement_notification"].value_or(s.achievement_notification);
     s.language = std::min(t["language"].value_or(s.language), uint32_t(kRussian));
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
@@ -174,6 +175,7 @@ toml::table Table() {
                   {"push_to_talk", s.push_to_talk},
                   {"audio_output", int64_t(s.audio_output)},
                   {"pause_on_focus_loss", s.pause_on_focus_loss},
+                  {"achievement_notification", s.achievement_notification},
                   {"language", int64_t(s.language)}};
     for (int i = 0; i < kPorts; i++) t.insert(PlayerKey(i), PortName(s.players[i]));
     // a game setting under a runtime key is the one kept

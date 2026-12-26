@@ -1,6 +1,8 @@
+#include <atomic>
 #include <deque>
 #include <mutex>
 
+#include "xam/achievements.h"
 #include "xam/xam.h"
 
 namespace xam {
@@ -27,6 +29,7 @@ struct Listener : Object {
 
 std::mutex g_lock;
 std::vector<std::weak_ptr<Listener>> g_listeners;
+std::atomic<uint32_t> g_popup_position{kPopupBottom};
 
 // an id's area is its top bits
 uint64_t AreaOf(uint32_t id) { return 1ull << (id >> 25); }
@@ -46,6 +49,8 @@ void PushAll(uint32_t id, uint32_t param, bool held) {
 }  // namespace
 
 void Notify(uint32_t id, uint32_t param) { PushAll(id, param, false); }
+
+uint32_t PopupPosition() { return g_popup_position; }
 
 void UiOpened() { PushAll(kNotifyUi, 1, false); }
 
@@ -91,7 +96,10 @@ XAM_EXPORT(0x28B, XNotifyGetNext) {
     return 1;
 }
 
-// (position): where the system's notifications show; the host draws none
-XAM_EXPORT(0x28C, XNotifyPositionUI) { return 0; }
+// (position): PopupSide bits
+XAM_EXPORT(0x28C, XNotifyPositionUI) {
+    g_popup_position = a[0];
+    return 0;
+}
 
 }  // namespace kernel

@@ -80,6 +80,7 @@ enum class RowId {
     Renderer,
     Aniso,
     PauseOnFocusLoss,
+    AchievementNotification,
     Language,
     AudioOutput,
     Microphone,
@@ -114,6 +115,7 @@ constexpr Row kRows[] = {
     {RowId::Aniso, "ANISOTROPIC FILTERING"},
     {RowId::Heading, "GENERAL"},
     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
+    {RowId::AchievementNotification, "ACHIEVEMENT NOTIFICATION"},
     {RowId::Language, "LANGUAGE"},
     {RowId::AudioOutput, "AUDIO OUTPUT"},
     {RowId::Microphone, "MICROPHONE"},
@@ -259,6 +261,7 @@ bool* ToggleFlag(Settings& s, RowId id) {
         case RowId::HdrOutput: return &s.hdr_output;
         case RowId::FpsCounter: return &s.fps_counter;
         case RowId::PauseOnFocusLoss: return &s.pause_on_focus_loss;
+        case RowId::AchievementNotification: return &s.achievement_notification;
         case RowId::PushToTalk: return &s.push_to_talk;
         case RowId::TextureReplacement: return &s.custom_textures;
         case RowId::TextureDumping: return &s.dump_textures;
@@ -637,14 +640,22 @@ int FocusedStep() {
     return int(ImGui::IsKeyPressed(ImGuiKey_RightArrow)) - int(ImGui::IsKeyPressed(ImGuiKey_LeftArrow));
 }
 
+// lit as under the mouse while the focused row's key or dpad is held
+bool Arrow(const char* id, ImGuiDir dir, bool lit) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(lit ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+    bool clicked = ImGui::ArrowButton(id, dir);
+    ImGui::PopStyleColor();
+    return clicked;
+}
+
 // the value centred between its arrows; a click on one is a step
-int ValueBlock(const RowBox& box, const char* value, const ImVec4& text) {
+int ValueBlock(const RowBox& box, const char* value, const ImVec4& text, bool focused) {
     const ImGuiStyle& style = ImGui::GetStyle();
     int step = 0;
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav | ImGuiItemFlags_ButtonRepeat, true);  // held arrows keep stepping
     float block_x = box.row_x + box.row_w - box.block_w;
     ImGui::SetCursorPos(ImVec2(block_x, box.row_y));
-    if (ImGui::ArrowButton("##dec", ImGuiDir_Left)) step = -1;
+    if (Arrow("##dec", ImGuiDir_Left, focused && ImGui::IsKeyDown(ImGuiKey_LeftArrow))) step = -1;
     float value_x = block_x + box.row_h + style.ItemSpacing.x;
     float pad = (box.value_w - ImGui::CalcTextSize(value).x) * 0.5f;
     ImGui::SetCursorPos(ImVec2(value_x, box.row_y));
@@ -656,7 +667,7 @@ int ValueBlock(const RowBox& box, const char* value, const ImVec4& text) {
     ImGui::TextColored(text, "%s", value);
     ImGui::PopClipRect();
     ImGui::SetCursorPos(ImVec2(value_x + box.value_w + style.ItemSpacing.x, box.row_y));
-    if (ImGui::ArrowButton("##inc", ImGuiDir_Right)) step = 1;
+    if (Arrow("##inc", ImGuiDir_Right, focused && ImGui::IsKeyDown(ImGuiKey_RightArrow))) step = 1;
     ImGui::PopItemFlag();
     return step;
 }
@@ -917,8 +928,7 @@ std::string DateText(uint64_t seconds) {
     return text;
 }
 
-void DrawPicture(const xam::Achievement& a, ImVec2 from, float side) {
-    ImDrawList& draw = *ImGui::GetWindowDrawList();
+void DrawPicture(ImDrawList& draw, const xam::Achievement& a, ImVec2 from, float side) {
     ImVec2 to(from.x + side, from.y + side);
     PictureCorners at;
     if (AchievementPicture(a.image, at) && (a.unlocked || !a.secret)) {
@@ -932,10 +942,11 @@ void DrawPicture(const xam::Achievement& a, ImVec2 from, float side) {
                  ImGui::GetColorU32(g_colors.text), "?");
 }
 
+constexpr float kRowEms = 4.0f;
+constexpr float kPictureEms = 3.4f;
+
 // picture, name over description, then the gamerscore over the date; faded while locked
 void DrawAchievement(const xam::Achievement& a) {
-    constexpr float kRowEms = 4.0f;
-    constexpr float kPictureEms = 3.4f;
     constexpr float kScoreEms = 7.0f;
     float em = ImGui::GetFontSize();
     float height = std::round(em * kRowEms);
@@ -958,7 +969,7 @@ void DrawAchievement(const xam::Achievement& a) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a.unlocked ? 1.0f : ImGui::GetStyle().DisabledAlpha);
     ImU32 colour = ImGui::GetColorU32(text);
     ImDrawList& draw = *ImGui::GetWindowDrawList();
-    DrawPicture(a, ImVec2(at.x + margin, at.y + margin), side);
+    DrawPicture(draw, a, ImVec2(at.x + margin, at.y + margin), side);
     draw.AddText(ImVec2(left, at.y + margin), colour, name.c_str());
     draw.AddText(nullptr, 0.0f, ImVec2(left, at.y + margin + em * 1.3f), colour, about.c_str(), nullptr, wrap);
     DrawTextLeftOf(right, at.y + margin, std::to_string(a.gamerscore) + " G", colour);
@@ -1031,6 +1042,84 @@ void DrawAchievements() {
     DrawListButtons(unlocked > 0);
     ImGui::PopItemFlag();
     DrawConfirm({"Lock all achievements again? This can't be undone.", LockAll, true});
+}
+
+// The achievement popup
+
+constexpr float kPopupSeconds = 7.0f;
+constexpr float kPopupFade = 0.5f;
+std::deque<uint16_t> g_unlocked;  // ids waiting for the popup
+xam::Achievement g_popup;
+float g_popup_age = kPopupSeconds;
+
+// false when there is none to show
+bool StepPopup() {
+    for (uint16_t id : xam::TakeUnlocked()) g_unlocked.push_back(id);
+    if (!Get().achievement_notification) {
+        g_unlocked.clear();  // not shown later once it is on again
+        g_popup_age = kPopupSeconds;
+        return false;
+    }
+    g_popup_age += std::min(ImGui::GetIO().DeltaTime, 0.1f);  // a load's long frame counts no more than this
+    if (g_popup_age < kPopupSeconds) return true;
+    if (g_unlocked.empty()) return false;
+    for (const xam::Achievement& a : xam::Achievements(BootLanguage())) {
+        if (a.id == g_unlocked.front()) g_popup = a;
+    }
+    g_unlocked.pop_front();
+    g_popup_age = 0;
+    return true;
+}
+
+// at the low side, the high side or neither
+float Place(bool low, bool high, float room, float margin) {
+    if (low == high) return std::round(room * 0.5f);
+    return low ? margin : room - margin;
+}
+
+// where the title asks for it, one size whatever the text: a larger row of the list with a heading
+void DrawPopup() {
+    constexpr float kTextEms = 21.0f;
+    ImVec2 screen = ImGui::GetIO().DisplaySize;
+    ImFont* font = ImGui::GetIO().Fonts->Fonts.back();  // the larger one when the game gave its own
+    float em = PopupTextPixels(screen.y);
+    float height = std::round(em * kRowEms);
+    float side = std::round(em * kPictureEms);
+    float inset = std::round((height - side) * 0.5f);
+    float gap = std::round(em * 0.5f);
+    float wrap = std::round(em * kTextEms);
+    float width = height + gap + wrap + gap;
+    float rounding = std::round(em * 0.4f);
+    float margin = std::round(18 * screen.y / 480);
+    uint32_t at_side = xam::PopupPosition();
+    ImVec2 at(Place(at_side & xam::kPopupLeft, at_side & xam::kPopupRight, screen.x - width, margin),
+              Place(at_side & xam::kPopupTop, at_side & xam::kPopupBottom, screen.y - height, margin));
+    ImVec2 end(at.x + width, at.y + height);
+
+    float small = std::round(em * 0.8f);
+    auto measure = [&](float size, const std::string& text) {
+        return font->CalcTextSizeA(size, FLT_MAX, wrap, text.c_str());
+    };
+    float about = small;  // smaller still when the description needs a third line
+    while (measure(about, g_popup.description).y > about * 2) about--;
+    float text_h = small + em + measure(about, g_popup.description).y;
+    std::string score = std::to_string(g_popup.gamerscore) + " G";
+
+    ImDrawList& draw = *ImGui::GetForegroundDrawList();
+    float fade = std::min(g_popup_age, kPopupSeconds - g_popup_age) / kPopupFade;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::clamp(fade, 0.0f, 1.0f));
+    ImU32 heading = ImGui::GetColorU32(g_colors.heading);
+    ImU32 text = ImGui::GetColorU32(g_colors.text);
+    draw.AddRectFilled(at, end, ImGui::GetColorU32(g_colors.background), rounding);
+    draw.AddRect(at, end, ImGui::GetColorU32(g_colors.border), rounding, 0, 2.0f);
+    DrawPicture(draw, g_popup, ImVec2(at.x + inset, at.y + inset), side);
+    float x = at.x + height + gap;
+    float y = std::round(at.y + (height - text_h) * 0.5f);
+    draw.AddText(font, small, ImVec2(x, y), heading, "ACHIEVEMENT UNLOCKED");
+    draw.AddText(font, small, ImVec2(x + wrap - measure(small, score).x, y), heading, score.c_str());
+    draw.AddText(font, em, ImVec2(x, y + small), text, g_popup.name.c_str());
+    draw.AddText(font, about, ImVec2(x, y + small + em), text, g_popup.description.c_str(), nullptr, wrap);
+    ImGui::PopStyleVar();
 }
 
 void DrawPanel() {
@@ -1120,14 +1209,15 @@ int OptionRow(const char* label, const char* value) {
     int step = 0;
     ImGui::Selectable("##row", false, ImGuiSelectableFlags_AllowOverlap, ImVec2(box.row_w, box.row_h));
     const ImVec4& text = TextOn(Lit());
-    if (FillFocused()) {
+    bool focused = FillFocused();
+    if (focused) {
         step = FocusedStep();
         g_on_option = true;
     }
     ImGui::PushStyleColor(ImGuiCol_Text, text);
     RowLabel(box, label);
     ImGui::PopStyleColor();
-    if (int clicked = ValueBlock(box, value, text)) step = clicked;
+    if (int clicked = ValueBlock(box, value, text, focused)) step = clicked;
     ImGui::PopID();
     EndRow(box);
     return step;
@@ -1175,13 +1265,13 @@ void Draw(double fps) {
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings
     // whole pixels, or the rows' rounding makes the list longer as it scrolls and its end is never reached
-    float font = ImGui::GetFont()->FontSize;
-    io.FontGlobalScale = std::round(font * std::max(1.0f, io.DisplaySize.y / 720.0f)) / font;
+    io.FontGlobalScale = PanelTextPixels(io.DisplaySize.y) / ImGui::GetFont()->FontSize;
     io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;  // ReadController does it
     ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.5f);
     UpdateCursor();
     if (Get().fps_counter) DrawFpsCounter(fps);
     if (IsOpen()) DrawPanel();
+    if (StepPopup()) DrawPopup();
 }
 
 // F10 is a system key, so Windows' menu key handling is kept away from it

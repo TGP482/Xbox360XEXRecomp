@@ -108,6 +108,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     dispatch::Init();
     BindImportVariables(img);
     MountDefaults(game_dir, data_dir);
+    if (app::kGame.font) app::LoadUiFont(app::kGame.font());
     if (app::kGame.achievements) app::LoadAchievementPictures();
     if (!update.empty()) MountUpdate(package, data_dir);
     g_updated = !update.empty();

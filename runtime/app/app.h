@@ -54,6 +54,7 @@ struct Settings {
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
+    bool achievement_notification = true;  // the F10 panel's popup, games with their own menu draw theirs
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
     std::string join_ip;                   // system link: a host past the LAN the session search also asks
     std::string microphone;                // the headset's recording device by name, empty the system default
@@ -134,6 +135,11 @@ struct PictureCorners {  // in ImGui's font texture
 };
 bool AchievementPicture(uint32_t image, PictureCorners& out);  // false when the title has none
 
+// ui_font.cpp: the game's own .ttf for ImGui, sized for the screen. At boot, before the pictures; none keeps ImGui's
+void LoadUiFont(std::vector<uint8_t> ttf);
+float PanelTextPixels(float screen_height);
+float PopupTextPixels(float screen_height);  // the achievement popup's name, the same with any font
+
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
 
@@ -188,6 +194,7 @@ struct GameInfo {
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
     bool (*talk_key)();            // any thread: the game's push to talk key is held
     bool (*achievements)();        // guest thread: opens the list the title asks the console for, false when it can't
+    std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's

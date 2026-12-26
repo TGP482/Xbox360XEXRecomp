@@ -675,6 +675,7 @@ private:
         bool reads_prev = false;
         bool writes_prev = false;
         bool position = false;  // exports it
+        bool texels = false;    // writes what a texture fetch read
         bool sure = true;       // not under a bool constant's condition
         uint32_t step = 0;      // its instruction, whose ops read before either writes
         uint64_t constants[2] = {};
@@ -685,6 +686,7 @@ private:
     void NoteFetch(const Fetch& f);
     void PositionConstants();
     void PixelInputs();
+    bool FollowsTexels() const;
 
     ShaderStage stage_;
     const uint32_t* code_;
@@ -788,6 +790,7 @@ void Translator::NoteFetch(const Fetch& f) {
         for (int i = 0; i < 3; i++) flow.reads.set((f.Src() & 63) * 4 + f.CoordComponent(i));
     }
     if (f.Op() >= kSetTexLod) return;  // no register written
+    flow.texels = f.Op() != kVertexFetch;
     for (uint32_t i = 0; i < 4; i++) {
         if (Bits(f.DstSwizzle(), 3 * i, 3) != 7) flow.writes.set((f.Dst() & 63) * 4 + i);
     }
@@ -847,6 +850,20 @@ void Translator::PixelInputs() {
     for (uint32_t i = 0; i < kInterpolators * 4; i++) {
         if (wanted[i]) info_.inputs = uint8_t(i / 4 + 1);
     }
+}
+
+// the last flow reads values worked out from texels, as an edge filter's coordinates are: they jump between pixels
+bool Translator::FollowsTexels() const {
+    std::bitset<256> texels;
+    bool prev = false;
+    for (size_t i = 0; i + 1 < flows_.size(); i++) {
+        const Flow& f = flows_[i];
+        bool follows = f.texels || (f.reads & texels).any() || (f.reads_prev && prev);
+        if (follows) texels |= f.writes;
+        else if (f.sure) texels &= ~f.writes;
+        if (f.writes_prev) prev = follows || (prev && !f.sure);
+    }
+    return (flows_.back().reads & texels).any();
 }
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
@@ -1266,7 +1283,9 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         resolve_fetches_ = resolve_fetches_ || title_texels;
         // most textures are no resolve and skip its work; under a predicate a branch could change a quad's derivatives
         bool skips = title_texels && op == kTextureFetch && sure_ && !f.Predicated();
-        bool wide = title_texels && op == kTextureFetch && !f.RegisterGradients() && !f.RegisterLod();
+        // WideTap goes by how far apart neighbouring pixels read, which says nothing where texels steer the fetch
+        bool wide = title_texels && op == kTextureFetch && !f.RegisterGradients() && !f.RegisterLod() &&
+                    !FollowsTexels();
         // a branch, as a ternary would run both
         std::string wide_fetch = F("[branch] if (g_wide_ps >> %u & 1) ", t) +
                                  F("ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, smp.c_str(), t);

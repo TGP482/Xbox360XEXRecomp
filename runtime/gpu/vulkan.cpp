@@ -540,6 +540,7 @@ struct Resolved {
     uint32_t faces = 1;
     uint32_t levels = 1;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
+    bool float10 = false;  // float texels whose bytes the title took through the integer form (RawResolve)
 };
 
 constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: frames in flight plus one
@@ -695,7 +696,7 @@ float3 Ramp(float3 c) {
 }
 #endif
 float4 resolve(O i) : SV_Target {
-    int2 at = int2(i.uv);
+    int2 at = int2(mix[0].x > 0 ? min(i.uv, mix[0].xy) : i.uv);
 #if MS
     float4 c = 0;
     for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
@@ -3314,6 +3315,7 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         if (!view) view = dim == 3 ? dummy_[2].view : (dim == 2 ? dummy_[1].view : dummy_[0].view);
         if (resolve && resolve->faces == 1) {
             AddResolve(resolves, i, resolve->scale, PointFiltered(b, t), xenos::IsDepthFormat(t.format));
+            if (resolve->float10) resolves.float10 |= 1u << i;
         }
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
@@ -3755,7 +3757,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
-    FetchExponents(s, vs_opt, ps_opt);
+    FetchAdjust(s, vs_opt, ps_opt);
     PickVariants(s, vs_opt, ps_opt);
     if (hooks_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
@@ -3823,6 +3825,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
     c.depth_ps = draw_resolves_.depth;
+    if (!bound.rt || !IntegerForm(s, 0, bound.rt->surface.format)) c.float10_ps = draw_resolves_.float10;
     BindConstants(s, c, bound.rt, k.blend[0]);
     VkDescriptorSet draw_set = DrawSet();
     if (!draw_set) return skip("no descriptor sets");
@@ -4005,6 +4008,7 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, src->scale, r.dst_faces,
                                        r.dst_levels);
         dst.copied = -1;
+        dst.float10 = RawResolve(s, r, src->depth, src->surface.format);
         if (dst.img.image) CopyResolve(*src, dst, r);
         if (dst.img.image && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);
@@ -4236,6 +4240,8 @@ void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
     DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
     if (!src.depth) IntegerResolve(r, held, c.ints);
+    c.mix[0] = LastTexel(r.rect.x2, ss, uint32_t(span.x2) >= dst.width);
+    c.mix[1] = LastTexel(r.rect.y2, ss, uint32_t(span.y2) >= dst.height);
     VkViewport vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
     RECT sc{0, 0, LONG(std::max(dst.img.w >> r.dst_level, 1u)), LONG(std::max(dst.img.h >> r.dst_level, 1u))};
     Transition(src.img, kReadOnly);

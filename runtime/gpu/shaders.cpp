@@ -354,6 +354,21 @@ const char* kLinear = R"(float4 Linear(float4 c, uint mask) {
     return lerp(c, saturate(l / 1023), float4(mask & 1, mask >> 1 & 1, mask >> 2 & 1, mask >> 3 & 1));
 }
 )";
+// the title's texels as a part of the host texture's: at a scale that is no whole number the host's last column or row
+// reaches past them. Below 1 two sizes can give the same host size, the even one is the title's
+const char* kTitleSpan = R"(float2 TitleSpan(float2 size, float s) {
+    float2 title = floor(size / s + 1.0 / 1024);
+    if (s < 1) title -= select(title > 1, fmod(title, 2), (float2)0);
+    return title * s / size;
+}
+)";
+// 7e3 floats as the console holds them, 3 bits of exponent over 7 of mantissa, read as 0 to 1; alpha has 2 bits
+const char* kFloat10Bits = R"(float4 Float10Bits(float4 c) {
+    float3 v = clamp(c.rgb, 0, 31.875);
+    float3 bits = select(v < 0.25, round(v * 512), float3((asuint(v) + 0x8000) >> 16) - 15872);
+    return float4(bits / 1023, round(saturate(c.a) * 3) / 3);
+}
+)";
 // an upscaled resolve read smaller: a tap blends the console texels around it, so it averages a 3 title texel box
 // over every host texel there. A blur of what such a pass drew reads 1:1 with taps about a title texel apart, so
 // each averages the title texel under it. Blurs and glows built this way keep their width at any scale
@@ -394,6 +409,7 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     uint g_snap_centres;
     uint g_float10;
     uint g_blur_ps;
+    uint g_float10_ps;
 };
 
 static float4 r[64];
@@ -1278,7 +1294,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             fetch = F("t%u.Sample(%s, %s)", t, smp.c_str(), at.c_str());
         }
         auto resolve_coords = [&] {
-            if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
+            Line(f.Unnormalized() ? "uv *= (2 * h + 1) / size;" : "uv *= TitleSpan(size, 2 * h + 1);");
             if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
         };
         resolve_fetches_ = resolve_fetches_ || title_texels;
@@ -1291,6 +1307,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         std::string wide_fetch = F("[branch] if (g_wide_ps >> %u & 1) ", t) +
                                  F("ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, smp.c_str(), t);
         std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
+        std::string float10 = F("if (g_float10_ps >> %u & 1) ft = Float10Bits(ft);", t);
         if (skips) {
             Line("float4 ft;");
             Open(F("[branch] if (g_resolved_ps >> %u & 1)", t));
@@ -1302,6 +1319,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             Line("else uv -= (h - q) / size;");
             if (wide) Line(wide_fetch);
             Line((wide ? "else ft = " : "ft = ") + fetch + ";");
+            Line(float10);
             Close();
             Open("else");
             if (f.Unnormalized() || ox || oy) Line(size);
@@ -1331,9 +1349,14 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                 Line(wide_fetch);
             }
             Line((wide ? "else ft = " : "float4 ft = ") + fetch + ";");
+            if (title_texels && op == kTextureFetch) Line(float10);
         }
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
         if (op == kTextureFetch && t < 32 && opt_.gamma[t]) Line(F("ft = Linear(ft, %u);", opt_.gamma[t]));
+        if (op == kTextureFetch && t < 32 && opt_.biased[t]) {
+            uint32_t b = opt_.biased[t];
+            Line(F("ft = select(bool4(%u, %u, %u, %u), 2 * ft - 1, ft);", b & 1, b >> 1 & 1, b >> 2 & 1, b >> 3 & 1));
+        }
         if (op == kTextureFetch && t < 32 && opt_.exp[t]) Line(F("ft *= %.9g;", std::exp2(opt_.exp[t])));
         bool flagged = Pixel() && planar && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
@@ -1615,7 +1638,7 @@ void CommitAlu() {
     }
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
-    if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
+    if (resolve_fetches_) s += std::string(kTitleSpan) + kFloat10Bits + kPointTexel + kWideTap;
     for (uint8_t g : opt_.gamma) {
         if (!g) continue;
         s += kLinear;

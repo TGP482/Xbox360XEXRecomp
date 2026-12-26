@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/app.h"
 #include "gpu/shaders.h"
 #include "gpu/state.h"
 #include "gpu/xenos_format.h"
@@ -93,10 +94,23 @@ inline uint32_t EdramColorFormat(uint32_t f) {
 constexpr uint32_t kColor2_10_10_10 = 2;
 constexpr uint32_t kColor2_10_10_10Float = 3;
 
-// a float target's bytes copied out through their integer form: the texture keeps the float texels
+// colour target i is bound as the integer form of the float target held there
+inline bool IntegerForm(const State& s, uint32_t i, uint32_t held_format) {
+    return held_format == kColor2_10_10_10Float &&
+           EdramColorFormat(Bits(ColorInfo(s, i), 16, 4)) == kColor2_10_10_10;
+}
+
+// a float target's bytes copied out through their integer form: the texture keeps the float texels. A copy drawn back
+// through that form takes them as they are, any other shader reads their bits (DrawConstants::float10_ps)
 inline bool RawResolve(const State& s, const ResolveArgs& r, bool depth, uint32_t held_format) {
-    if (depth || held_format != kColor2_10_10_10Float) return false;
-    return EdramColorFormat(Bits(ColorInfo(s, r.source), 16, 4)) == kColor2_10_10_10;
+    return !depth && IntegerForm(s, r.source, held_format);
+}
+
+// the last source column or row a resolve reads, plus a half, where its texture ends: a pass drawn half a title pixel up
+// and left leaves the host pixels past it undrawn, as does a scale that is no whole number. They take their neighbour's
+inline float LastTexel(int32_t edge, float scale, bool texture_ends) {
+    float undrawn = app::kGame.half_pixel_offset ? 0.5f : scale / 2;
+    return texture_ends ? std::ceil(edge * scale - undrawn) - 0.5f : 1e6f;
 }
 
 // RB_DEPTHCONTROL bits the pipeline reads; the unread ones made a pipeline per value
@@ -132,6 +146,7 @@ struct ResolveShift {
     uint32_t slots = 0;
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
+    uint32_t float10 = 0;  // of slots, Resolved::float10 ones (DrawConstants::float10_ps)
     float shift = 0;
 };
 

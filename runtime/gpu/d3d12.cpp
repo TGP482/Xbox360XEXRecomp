@@ -324,6 +324,7 @@ struct Shown {
     float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
     bool planar = false;  // a 2D resolve
     bool soft = false;    // Resolved::soft
+    bool float10 = false;  // Resolved::float10
 };
 
 // a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
@@ -331,6 +332,7 @@ struct ResolveShift {
     uint32_t slots = 0;
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
+    uint32_t float10 = 0;  // of slots, Resolved::float10 ones (DrawConstants::float10_ps)
     float shift = 0;
     uint32_t screens = 0;  // of slots, colour resolves past scale 1
     uint32_t soft = 0;     // of screens, Resolved::soft ones
@@ -407,6 +409,7 @@ struct Resolved {
     bool soft = false;    // drawn only by passes that shrank or blurred an upscaled resolve: a glow's level
     bool depth = false;   // of a depth target
     bool bytes = false;   // a depth target's stencil and depth as an 8888 texture reads them
+    bool float10 = false;  // float texels whose bytes the title took through the integer form (RawResolve)
 };
 
 constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: frames in flight plus one
@@ -681,7 +684,7 @@ float3 Ramp(float3 c) {
 }
 #endif
 float4 ps(O i) : SV_Target {
-    int2 at = int2(i.uv);
+    int2 at = int2(mix[0].x > 0 ? min(i.uv, mix[0].xy) : i.uv);
 #if MS
     float4 c = 0;
     for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
@@ -1985,10 +1988,16 @@ uint32_t EdramColorFormat(uint32_t f) {
 constexpr uint32_t kColor2_10_10_10 = 2;
 constexpr uint32_t kColor2_10_10_10Float = 3;
 
-// a float target's bytes copied out through their integer form: the texture keeps the float texels
+// colour target i is bound as the integer form of the float target held there
+bool IntegerForm(const State& s, uint32_t i, const Target& held) {
+    return held.surface.format == kColor2_10_10_10Float &&
+           EdramColorFormat(Bits(ColorInfo(s, i), 16, 4)) == kColor2_10_10_10;
+}
+
+// a float target's bytes copied out through their integer form: the texture keeps the float texels. A copy drawn back
+// through that form takes them as they are, any other shader reads their bits (DrawConstants::float10_ps)
 bool RawResolve(const State& s, const ResolveArgs& r, const Target& src) {
-    if (src.depth || src.surface.format != kColor2_10_10_10Float) return false;
-    return EdramColorFormat(Bits(ColorInfo(s, r.source), 16, 4)) == kColor2_10_10_10;
+    return !src.depth && IntegerForm(s, r.source, src);
 }
 
 Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
@@ -2870,7 +2879,7 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         dev_->CreateShaderResourceView(r.res.Get(), &v, at);
         // host texel i holds title position i / s, the console's texel i title position i
         float shift = r.faces > 1 ? 0 : (r.scale - 1) / 2;
-        return {r.res.Get(), &r.state, shift, r.faces == 1, r.soft};
+        return {r.res.Get(), &r.state, shift, r.faces == 1, r.soft, r.float10};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -3057,6 +3066,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
                              D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT;
                 t.resolves.slots |= 1u << i;
                 if (point) t.resolves.point |= 1u << i;
+                if (t.shown[i].float10) t.resolves.float10 |= 1u << i;
                 xenos::TextureFetch fetch = xenos::DecodeTextureFetch(t.fetch[i]);
                 bool depth = xenos::IsDepthFormat(fetch.format);
                 if (point && depth) t.resolves.depth |= 1u << i;
@@ -3832,7 +3842,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
-    FetchExponents(s, vs_opt, ps_opt);
+    FetchAdjust(s, vs_opt, ps_opt);
     PickVariants(s, vs_opt, ps_opt);
     if (hooks_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
@@ -3926,6 +3936,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     c.resolve_shift = L().draw_resolves[1].shift;
     c.point_ps = L().draw_resolves[1].point;
     c.depth_ps = L().draw_resolves[1].depth;
+    if (!bound.rt || !IntegerForm(s, 0, *bound.rt)) c.float10_ps = L().draw_resolves[1].float10;
     bool soft = WidenTaps(L().draw_resolves[1], ps_info.taps, bound.w, bound.h, c);
     if (bound.rt) {
         bound.rt->draws++;
@@ -4151,6 +4162,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         Resolved& dst = EnsureResolved(key, host, w, h, from->scale, r.dst_faces, r.dst_levels);
         dst.copied = -1;
         dst.depth = src->depth;
+        dst.float10 = RawResolve(s, r, *src);
         dst.soft = src->draws && src->soft_draws == src->draws;
         src->draws = 0;
         src->soft_draws = 0;
@@ -4477,6 +4489,13 @@ void D3D12Backend::FinishCpuReads() {
     LandCpuReads();
 }
 
+// the last source column or row a resolve reads, plus a half, where its texture ends: a pass drawn half a title pixel up
+// and left leaves the host pixels past it undrawn, as does a scale that is no whole number. They take their neighbour's
+float LastTexel(int32_t edge, float scale, bool texture_ends) {
+    float undrawn = app::kGame.half_pixel_offset ? 0.5f : scale / 2;
+    return texture_ends ? std::ceil(edge * scale - undrawn) - 0.5f : 1e6f;
+}
+
 // halved: src has twice the rect's pixels each way (DrawnAs1x)
 void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r, bool halved) {
     bool ms = src.samples > 1;
@@ -4518,8 +4537,10 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r,
     float depth = src.depth ? 1.0f : 0.0f;
     if (src.depth && xenos::TexFormat(r.dst_format) == xenos::TexFormat::k_24_8_FLOAT) depth = 2;
     if (dst.bytes) depth = src.surface.format ? 2.0f : 1.0f;
-    float cb[12] = {sx, sy, sw, sh, float(src.samples), depth, 0, bias,
-                    ints[0], ints[1], ints[2], ints[3]};
+    float cb[14] = {sx, sy, sw, sh, float(src.samples), depth, 0, bias,
+                    ints[0], ints[1], ints[2], ints[3],
+                    LastTexel(r.rect.x2 * int32_t(step), ss, uint32_t(span.x2) >= dst.width),
+                    LastTexel(r.rect.y2 * int32_t(step), ss, uint32_t(span.y2) >= dst.height)};
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(dst.view);
     if (dst.faces > 1 || dst.levels > 1) {
@@ -5353,7 +5374,7 @@ void D3D12Backend::CapSave(ID3D12Resource* res, D3D12_RESOURCE_STATES& state, DX
     v.Texture2D.MipLevels = 1;
     Transition(res, state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     dev_->CreateShaderResourceView(res, &v, ViewCpu(views));
-    float cb[12] = {0, 0, float(w), float(h), float(samples), depth ? 1.0f : 0.0f, mul};
+    float cb[14] = {0, 0, float(w), float(h), float(samples), depth ? 1.0f : 0.0f, mul};
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_CPU_DESCRIPTOR_HANDLE rh = Rtv(rtv);
     L().cl->OMSetRenderTargets(1, &rh, FALSE, nullptr);

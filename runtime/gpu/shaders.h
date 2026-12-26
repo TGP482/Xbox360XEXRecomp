@@ -89,6 +89,7 @@ struct ShaderOptions {
     bool deep[32] = {};  // per ShaderInfo::textures entry: a 2D fetch whose texture is 3D, sampled as 3D
     uint8_t gamma[32] = {};  // per ShaderInfo::textures entry: the fetched components its texture holds as gamma, a bit each
     int8_t exp[32] = {};  // per ShaderInfo::textures entry: its fetch constant's exponent adjust, the texel times 2 to it
+    uint8_t biased[32] = {};  // per ShaderInfo::textures entry: the fetched components read as twice the texel less 1
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
@@ -203,7 +204,7 @@ struct DrawConstants {
     uint32_t snap_centres;  // a w = 1 vertex on a title pixel's centre moves to the edge the console fills from
     uint32_t float10;  // colour targets drawn as 2_10_10_10_FLOAT, a bit each: their outputs keep within its range
     uint32_t blur_ps;  // of wide_ps, blurs of what such a pass drew: a tap reading 1:1 averages its title texel
-    uint32_t unused;
+    uint32_t float10_ps;  // of resolved_ps, float texels the title reads as their 2_10_10_10_FLOAT bits
 };
 
 // b3, per fetch instruction

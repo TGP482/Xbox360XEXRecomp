@@ -2,12 +2,22 @@
 
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 
 namespace gpu {
 namespace {
 
 std::vector<std::unique_ptr<Shader>> g_shaders;  // the title's Direct3D makes them under its lock
+
+void ReadExponents(const State& s, const ShaderInfo& info, int8_t exp[32]) {
+    for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
+        uint32_t fetch[6];
+        ReadFetch(s, info.textures[i].fetch, fetch);
+        // dword 3 bit 0: integer texels, whose exponent their resolve applied (IntegerResolve)
+        if (!(fetch[3] & 1)) exp[i] = int8_t(xenos::DecodeTextureFetch(fetch).exp_adjust);
+    }
+}
 
 }  // namespace
 
@@ -38,6 +48,11 @@ void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out
         const StreamFetch& sf = a.streams[k];
         out.push_back({sf.fetch.format | sf.endian << 8, sf.fetch.swizzle});
     }
+}
+
+void FetchExponents(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt) {
+    ReadExponents(s, s.vs->info, vs_opt.exp);
+    if (s.ps) ReadExponents(s, s.ps->info, ps_opt.exp);
 }
 
 void TrimPair(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt) {

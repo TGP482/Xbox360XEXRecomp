@@ -467,6 +467,7 @@ public:
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
     void ReadExports(uint32_t base) override;
+    void FinishCpuReads() override;
     void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override;
     void Present(const uint32_t front[6]) override;
     void SetGamma(const uint16_t* ramp) override { gamma_.Set(ramp); }
@@ -588,7 +589,7 @@ private:
     void ReadBackResolve(CpuRead& read, Resolved& from);
     bool EnsureTitleTexels(CpuRead& read, const Resolved& from);
     void DrawTitleTexels(CpuRead& read, const Resolved& from);
-    void LandCpuReads();
+    void LandCpuReads(bool wait = false);
     ID3D11UnorderedAccessView* ExportView(const State& s);
     void SetExports(ID3D11UnorderedAccessView* view);
     void SetPass(Pass p, ID3D11ShaderResourceView* src, const PassConstants& c, const D3D11_VIEWPORT& vp,
@@ -2070,6 +2071,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
     FlatFetches(s, s.vs->info, vs_opt.flat, vs_opt.deep, vs_opt.gamma);
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
+    FetchExponents(s, vs_opt, ps_opt);
     PickVariants(s, vs_opt, ps_opt);
     if (hooks_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
@@ -2544,15 +2546,18 @@ void D3D11Backend::DrawTitleTexels(CpuRead& read, const Resolved& from) {
     RunPass(Pass::Resolve, read.texels_rtv.Get(), from.srv.Get(), c, vp, sc);
 }
 
-// copies the GPU finished, oldest first per texture
-void D3D11Backend::LandCpuReads() {
+void D3D11Backend::FinishCpuReads() { LandCpuReads(true); }
+
+// copies the GPU finished, with wait every one, oldest first per texture
+void D3D11Backend::LandCpuReads(bool wait) {
+    UINT flags = wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT;
     for (auto& [base, read] : cpu_reads_) {
         xenos::TextureFetch t = xenos::DecodeTextureFetch(read.fetch);
         for (uint32_t i = 0; i < kReadSlots; i++) {
             uint32_t slot = (read.next + i) % kReadSlots;
             if (!read.pending[slot]) continue;
             D3D11_MAPPED_SUBRESOURCE m{};
-            HRESULT hr = ctx_->Map(read.staging[slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+            HRESULT hr = ctx_->Map(read.staging[slot].Get(), 0, D3D11_MAP_READ, flags, &m);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) break;
             read.pending[slot] = false;
             if (FAILED(hr)) continue;

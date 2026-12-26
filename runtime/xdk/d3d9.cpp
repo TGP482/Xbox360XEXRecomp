@@ -2701,13 +2701,15 @@ void RunCallbacks(PPCContext& ctx) {
 
 // (device, hardware threads in bits 24 to 29, callback, context): the library writes packets that interrupt the CPU
 // once the GPU reaches them, which no ring here reads; the callback runs once the renderer is past the commands before
+// and the resolves among them the CPU reads are in memory
 HLE_FUNC(D3DDevice_InsertCallback) {
     uint32_t dev = a[0];
     GpuCallback c{a[2], a[3]};
     std::call_once(g_callback_thread, [] { StartHostThread("gpu callbacks", RunCallbacks); });
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
-    Backend()->Run([c](gpu::Backend&, uint64_t) {
+    Backend()->Run([c](gpu::Backend& b, uint64_t) {
+        b.FinishCpuReads();
         {
             std::lock_guard queue(g_callback_lock);
             g_callbacks.push_back(c);

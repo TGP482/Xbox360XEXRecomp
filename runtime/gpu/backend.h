@@ -56,6 +56,8 @@ public:
     virtual void Copy(const CopyArgs&) {}
     // the title's CPU reads guest memory at base: a stream its draws exported there lands first, which waits for the GPU
     virtual void ReadExports(uint32_t /*base*/) {}
+    // a title's callback runs next: the resolves its CPU reads land first, which waits for the GPU
+    virtual void FinishCpuReads() {}
     // front: the frame buffer's texture fetch constant, host order
     virtual void Present(const uint32_t front[6]) = 0;
     // the title's gamma ramp for the frames presented from now: red, green, blue, 256 entries each, host order

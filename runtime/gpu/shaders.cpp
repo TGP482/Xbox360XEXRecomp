@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bitset>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 
@@ -1333,6 +1334,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         }
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
         if (op == kTextureFetch && t < 32 && opt_.gamma[t]) Line(F("ft = Linear(ft, %u);", opt_.gamma[t]));
+        if (op == kTextureFetch && t < 32 && opt_.exp[t]) Line(F("ft *= %.9g;", std::exp2(opt_.exp[t])));
         bool flagged = Pixel() && planar && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;

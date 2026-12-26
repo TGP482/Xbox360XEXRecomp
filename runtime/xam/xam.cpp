@@ -39,15 +39,30 @@ uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length) {
     return Complete(overlapped, result, length, result);
 }
 
-uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length, uint32_t extended_error) {
-    if (!overlapped) return result;
+namespace {
+
+void Finish(Thread* thread, uint32_t overlapped, uint32_t result, uint32_t length, uint32_t extended_error) {
     W32(overlapped + kLength, length);
     W32(overlapped + kExtendedError, extended_error);
     AtomicStore32(overlapped + kResult, result);  // last, another thread may poll it
     if (ObjectRef e = FromHandle(R32(overlapped + kEvent))) SetEvent(*e);
     if (uint32_t routine = R32(overlapped + kRoutine))
-        QueueApc(*Current(), routine, result, length, R32(overlapped + kRoutineContext));
+        QueueApc(*thread, routine, result, length, R32(overlapped + kRoutineContext));
+}
+
+}  // namespace
+
+uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length, uint32_t extended_error) {
+    if (!overlapped) return result;
+    Finish(Current(), overlapped, result, length, extended_error);
     return kErrorIoPending;
+}
+
+void AnswerPrompt(const Prompt& box, int button) {
+    LOGR("message box: %s, answered with button %d", box.title.c_str(), button);
+    uint32_t result = button == kNoButton ? kErrorCancelled : kErrorSuccess;
+    if (button != kNoButton) W32(box.result, uint32_t(button));
+    Finish(box.thread.get(), box.overlapped, result, 0, result);
 }
 
 uint32_t NewEnumerator(std::shared_ptr<Enumerator> e) { return NewHandle(std::move(e)); }
@@ -380,10 +395,10 @@ XAM_EXPORT(0x1A4, XamLoaderLaunchTitle) {
 
 XAM_EXPORT(0x1A9, XamLoaderTerminateTitle) { Shutdown(0); }
 
-// system UI: nothing is drawn, each one closes at once with its default answer
+// system UI: what the host doesn't draw closes at once with its default answer
 
 XAM_EXPORT(0x2BC, XamShowSigninUI) {
-    ShowUi();
+    if (!app::kGame.sign_in || !app::kGame.sign_in()) ShowUi();
     return kErrorSuccess;
 }
 
@@ -460,28 +475,53 @@ XAM_EXPORT(0x2CB, XamShowDeviceSelectorUI) {
 
 namespace {
 
+// as UTF-8
 std::string ReadWideText(uint32_t va) {
-    std::string s;
-    for (uint32_t i = 0; va && i < 1024; i++) {
-        uint16_t c = R16(va + i * 2);
-        if (!c) break;
-        s += c < 0x80 ? char(c) : '?';
-    }
-    return s;
+    std::wstring wide;
+    for (uint32_t i = 0; va && i < 1024 && R16(va + i * 2); i++) wide += wchar_t(R16(va + i * 2));
+    if (wide.empty()) return "";
+    int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), nullptr, 0, nullptr, nullptr);
+    std::string text(size_t(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), text.data(), length, nullptr, nullptr);
+    return text;
 }
 
-// (user, title, text, button count, buttons, focus button, flags, result out, overlapped): the focused button
-uint32_t AnswerMessageBox(const Args& a) {
-    LOGR("message box: %s: %s, answered with button %u", ReadWideText(a[1]).c_str(), ReadWideText(a[2]).c_str(), a[5]);
+// (user, title, text, button count, buttons, focus button, flags, then these two)
+Prompt ReadPrompt(const Args& a, uint32_t result, uint32_t overlapped) {
+    Prompt box{.title = ReadWideText(a[1]), .text = ReadWideText(a[2])};
+    for (uint32_t i = 0; i < a[3]; i++) box.buttons.push_back(ReadWideText(R32(a[4] + i * 4)));
+    box.focus = a[5];
+    box.result = result;
+    box.overlapped = overlapped;
+    box.thread = CurrentRef();
+    LOGR("message box: %s: %s", box.title.c_str(), box.text.c_str());
+    return box;
+}
+
+// answered with its first pick
+uint32_t PickFocused(const Prompt& box) {
     ShowUi();
-    W32(a[7], a[5]);
-    return Complete(a[8], kErrorSuccess);
+    if (!box.overlapped) {
+        W32(box.result, box.focus);
+        return kErrorSuccess;
+    }
+    AnswerPrompt(box, int(box.focus));
+    return kErrorIoPending;
 }
 
 }  // namespace
 
-XAM_EXPORT(0x2CA, XamShowMessageBoxUI) { return AnswerMessageBox(a); }
-XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) { return AnswerMessageBox(a); }
+// (.., result out, overlapped): denied while another screen is up, as on the console
+XAM_EXPORT(0x2CA, XamShowMessageBoxUI) {
+    Prompt box = ReadPrompt(a, a[7], a[8]);
+    if (!app::kGame.message_box || !box.overlapped) return PickFocused(box);
+    W32(box.overlapped + kResult, kErrorIoPending);
+    if (ObjectRef e = FromHandle(R32(box.overlapped + kEvent))) ResetEvent(*e);
+    return app::kGame.message_box(box) ? kErrorIoPending : kErrorAccessDenied;
+}
+
+// (.., unknown, result out, overlapped): the library's own, some wait on it before the title draws a frame
+XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) { return PickFocused(ReadPrompt(a, a[8], a[9])); }
 
 // the console shows the error and the title ends
 XAM_EXPORT(0x2D9, XamShowDirtyDiscErrorUI) {

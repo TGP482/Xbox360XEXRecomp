@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -31,13 +32,17 @@
 #include "core/input.h"
 #include "gpu/backend.h"
 #include "xam/achievements.h"
+#include "xam/system_ui.h"
 #include "xam/voice.h"
 
 namespace app::panel {
 
 namespace {
 
+// what the panel shows, the console's screens in place of the settings
+enum class Screen { Settings, Achievements, Profile, Message };
 std::atomic<bool> g_open{false};
+std::atomic<Screen> g_screen{Screen::Settings};
 std::atomic<bool> g_confirming{false};  // Defaults is asking first
 Colors g_colors;
 std::vector<Tab> g_tabs;
@@ -477,6 +482,7 @@ void ChangeRow(RowId id, int step) {
 void RestoreDefaults() {
     Settings fresh;
     // no row on the panel
+    fresh.gamertag = Get().gamertag;
     fresh.join_ip = Get().join_ip;
     fresh.async_shaders = Get().async_shaders;
     Get() = fresh;
@@ -510,6 +516,10 @@ constexpr uint16_t kOpenButtons = input::kBack | input::kStart;  // held togethe
 uint16_t g_held_buttons = 0;
 uint16_t g_sent_buttons = 0;     // to ImGui as keys
 uint16_t g_pressed_buttons = 0;  // went down this frame
+bool g_trigger_held = false;     // the left one
+bool g_trigger_pressed = false;
+float g_held_time = 0;           // seconds since a button last changed
+std::atomic<bool> g_caps_lock{false};
 bool g_on_option = false;        // the focused row is an option
 std::atomic<bool> g_controller{false};  // used last, not the keyboard or mouse
 std::atomic<bool> g_show_focus{false};  // the controller or arrow keys pick the row, not the mouse
@@ -517,6 +527,15 @@ bool g_hidden_focus = false;            // a row in view has the focus and nothi
 bool g_first_arrow = false;             // this frame's key only showed the focus
 
 bool Pressed(input::Button button) { return g_pressed_buttons & button; }
+
+// and again while it is held, as a keyboard's key
+bool Repeating(input::Button button) {
+    if (Pressed(button)) return true;
+    if (!(g_sent_buttons & button) || g_held_time <= 0) return false;
+    const ImGuiIO& io = ImGui::GetIO();
+    float before = g_held_time - io.DeltaTime;
+    return ImGui::CalcTypematicRepeatAmount(before, g_held_time, io.KeyRepeatDelay, io.KeyRepeatRate) > 0;
+}
 
 bool OpenHeld(uint16_t buttons) { return (buttons & kOpenButtons) == kOpenButtons; }
 
@@ -542,16 +561,34 @@ void SendKeys(uint16_t buttons) {
     g_sent_buttons = buttons;
 }
 
+// the way the left stick points
+uint16_t StickAsDpad(const input::Pad& pad) {
+    constexpr int kFar = 0x4000;  // half way out
+    int x = std::abs(int(pad.lx));
+    int y = std::abs(int(pad.ly));
+    if (std::max(x, y) < kFar) return 0;
+    if (x > y) return pad.lx > 0 ? input::kDpadRight : input::kDpadLeft;
+    return pad.ly > 0 ? input::kDpadUp : input::kDpadDown;
+}
+
 void ReadController() {
     bool front = GetForegroundWindow() == static_cast<HWND>(Window());
-    uint16_t held = front ? input::HeldOnAnyControllerPad().buttons : 0;
+    input::Pad pad = front ? input::HeldOnAnyControllerPad() : input::Pad{};
+    uint16_t held = pad.buttons;
+    if (g_screen == Screen::Profile) held |= StickAsDpad(pad);
+    bool trigger = pad.left_trigger >= 0x80;
+    g_trigger_pressed = trigger && !g_trigger_held && IsOpen();
+    g_trigger_held = trigger;
+    if (g_trigger_pressed) g_controller = g_show_focus = true;
     uint16_t pressed = held & ~g_held_buttons;
     g_held_buttons = held;
     if (pressed) g_controller = g_show_focus = true;
     if (OpenHeld(held) && (pressed & kOpenButtons)) Switch();
     g_pressed_buttons = IsOpen() ? pressed : 0;
     // a button held since before the panel opened does nothing on it
+    uint16_t before = g_sent_buttons;
     SendKeys(IsOpen() ? held & (g_sent_buttons | pressed) : 0);
+    g_held_time = g_sent_buttons == before ? g_held_time + ImGui::GetIO().DeltaTime : 0;
 }
 
 // what the game gets from a port. Back and Start come late, so the first one down waits to see if the other follows
@@ -587,6 +624,7 @@ void NoteMouseKeyboard(uint32_t msg, intptr_t lp) {
     constexpr int kNudge = 4;  // pixels; a controller rumbling on the desk moves the mouse
     static int rest_x = 0;
     static int rest_y = 0;
+    g_caps_lock = GetKeyState(VK_CAPITAL) & 1;
     switch (msg) {
         case WM_MOUSEMOVE: {
             int x = int16_t(lp);
@@ -931,9 +969,19 @@ void DrawSettings() {
     DrawConfirm({std::string("Reset ") + PageTitle(g_page) + " to default?", RestorePage, false});
 }
 
-// Achievements
+// false while another of the console's screens is up; the settings make way
+bool Open(Screen screen) {
+    std::lock_guard lock(UiLock());
+    if (IsOpen() && g_screen != Screen::Settings) return false;
+    if (IsOpen()) Toggle();
+    g_confirming = false;
+    g_screen = screen;
+    xam::UiOpened();
+    Toggle();
+    return true;
+}
 
-std::atomic<bool> g_achievements{false};  // shown in place of the settings
+// Achievements
 
 // text ending at x
 void DrawTextLeftOf(float x, float y, const std::string& text, ImU32 colour) {
@@ -1070,6 +1118,389 @@ void DrawAchievements() {
     DrawConfirm({"Lock all achievements again? This can't be undone.", LockAll, true});
 }
 
+// The profile's name and its keyboard, with the Xbox's layout and buttons
+
+enum class KeyAction { Type, Space, Symbols, Shift, Left, Right, Erase, Done };
+struct Key {
+    KeyAction action;
+    int column;  // in cells
+    int row;
+    int columns;
+    int rows;
+    const char* label;
+    uint16_t button;   // the controller's own for it
+    const char* name;  // of that button
+    char c;
+};
+// beside and below the ten columns that type
+constexpr Key kActionKeys[] = {
+    {KeyAction::Symbols, 0, 0, 1, 2, "#+=", 0, "LT"},  // a trigger, not a button
+    {KeyAction::Left, 0, 2, 1, 1, "<", input::kLeftShoulder, "LB"},
+    {KeyAction::Shift, 0, 3, 1, 2, "Shift", input::kLeftThumb, "LS"},
+    {KeyAction::Space, 1, 4, 10, 1, "Space", input::kY, "Y"},
+    {KeyAction::Erase, 11, 0, 1, 2, "Del", input::kX, "X"},
+    {KeyAction::Right, 11, 2, 1, 1, ">", input::kRightShoulder, "RB"},
+    {KeyAction::Done, 11, 3, 1, 2, "Done", input::kStart, "START"},
+};
+constexpr const char* kLetters[] = {"1234567890", "qwertyuiop", "asdfghjkl\"", "zxcvbnm;:!"};
+constexpr const char* kSymbols[] = {"1234567890", "@#$%&*()-+", "=_/\\[]{}<>", "'`~^|.,?!:"};
+constexpr int kKeyColumns = 12;
+constexpr int kKeyRows = 5;
+
+enum class Shift { Off, Once, Locked };
+std::string g_name;
+size_t g_caret = 0;
+size_t g_mark = 0;  // where the selection starts, the caret when there is none
+Shift g_shift = Shift::Once;
+bool g_symbols = false;
+int g_key_column = 1;
+int g_key_row = 0;
+
+// what types comes out as capitals: the PC's own Shift and Caps Lock count while its keyboard is used
+bool Capitals() {
+    return g_shift != Shift::Off || (!g_controller && ImGui::GetIO().KeyShift != g_caps_lock);
+}
+
+// a word starts with a capital on a controller, as on the console
+void UpdateShift() {
+    if (g_shift == Shift::Locked) return;
+    bool start = g_caret == 0 || g_name[g_caret - 1] == ' ';
+    g_shift = start && g_controller ? Shift::Once : Shift::Off;
+}
+
+void AskForName(const std::string& name) {
+    g_name = name.substr(0, xam::kMaxGamertag);
+    g_caret = g_name.size();
+    g_mark = g_caret;
+    g_shift = Shift::Off;
+    UpdateShift();
+    g_symbols = false;
+    g_key_column = 1;
+    g_key_row = 0;
+}
+
+Key KeyAt(int column, int row) {
+    for (const Key& key : kActionKeys) {
+        bool across = column >= key.column && column < key.column + key.columns;
+        if (across && row >= key.row && row < key.row + key.rows) return key;
+    }
+    char c = (g_symbols ? kSymbols : kLetters)[row][column - 1];
+    if (Capitals()) c = char(std::toupper(c));
+    return {KeyAction::Type, column, row, 1, 1, "", 0, "", c};
+}
+
+bool SameKey(const Key& a, const Key& b) { return a.column == b.column && a.row == b.row; }
+
+// both ways loop, over all the cells of a wide or tall key
+void MoveKey() {
+    if (!g_controller) return;  // the PC's arrow keys move the caret
+    int down = int(ImGui::IsKeyPressed(ImGuiKey_DownArrow)) - int(ImGui::IsKeyPressed(ImGuiKey_UpArrow));
+    int right = int(ImGui::IsKeyPressed(ImGuiKey_RightArrow)) - int(ImGui::IsKeyPressed(ImGuiKey_LeftArrow));
+    Key from = KeyAt(g_key_column, g_key_row);
+    while (down && SameKey(from, KeyAt(g_key_column, g_key_row))) g_key_row = Wrap(g_key_row, down, kKeyRows);
+    from = KeyAt(g_key_column, g_key_row);
+    while (right && SameKey(from, KeyAt(g_key_column, g_key_row))) {
+        g_key_column = Wrap(g_key_column, right, kKeyColumns);
+    }
+}
+
+void MoveCaret(size_t to, bool select) {
+    g_caret = to;
+    if (!select) g_mark = to;
+}
+
+void SelectAll() {
+    g_mark = 0;
+    g_caret = g_name.size();
+}
+
+// a selection is left at the side stepped to
+void StepCaret(int step, bool select) {
+    size_t to = g_caret;
+    if (g_mark != g_caret && !select) to = step < 0 ? std::min(g_mark, g_caret) : std::max(g_mark, g_caret);
+    else if (step < 0 ? to > 0 : to < g_name.size()) to += size_t(step);
+    MoveCaret(to, select);
+}
+
+// what is selected, else as many letters after the caret
+void EraseAt(size_t letters) {
+    size_t from = std::min(g_mark, g_caret);
+    if (g_mark != g_caret) letters = std::max(g_mark, g_caret) - from;
+    g_name.erase(from, letters);
+    MoveCaret(from, false);
+    UpdateShift();
+}
+
+void Erase() {
+    if (g_mark == g_caret) StepCaret(-1, true);
+    EraseAt(0);
+}
+
+void Type(char c) {
+    if (g_mark != g_caret) EraseAt(0);
+    if (g_name.size() >= xam::kMaxGamertag || (c == ' ' && g_caret == 0)) return;
+    g_name.insert(g_caret, 1, c);
+    MoveCaret(g_caret + 1, false);
+    UpdateShift();
+}
+
+void SaveName() {
+    g_name.erase(0, g_name.find_first_not_of(' '));
+    g_name.erase(g_name.find_last_not_of(' ') + 1);
+    if (g_name.empty()) return;
+    xam::SignIn(g_name);
+    Toggle();
+}
+
+void PressKey(const Key& key) {
+    switch (key.action) {
+        case KeyAction::Type: Type(key.c); break;
+        case KeyAction::Space: Type(' '); break;
+        case KeyAction::Symbols: g_symbols = !g_symbols; break;
+        case KeyAction::Shift: g_shift = Shift((int(g_shift) + 1) % 3); break;
+        case KeyAction::Left: StepCaret(-1, false); break;
+        case KeyAction::Right: StepCaret(1, false); break;
+        case KeyAction::Erase: Erase(); break;
+        case KeyAction::Done: SaveName(); break;
+    }
+}
+
+// from the keyboard's top left, all of them as wide as the settings and those that type square
+ImRect KeyBox(const Key& key) {
+    float em = ImGui::GetFontSize();
+    float gap = ImGui::GetStyle().ItemSpacing.y;  // the same both ways
+    float side = std::round(em * 4.8f);
+    float step = std::round((em * 46.8f - side * 2 - gap) / 10);  // a key and its gap
+    float left = key.column ? side + gap + step * float(key.column - 1) : 0;
+    if (key.column == 0 || key.column == kKeyColumns - 1) {
+        // three share the height: the rows they start on, 0, 2 and 3, are only for moving between keys
+        float third = step * kKeyRows / 3;
+        int place = (key.row + 1) / 2;
+        return ImRect(left, std::round(third * float(place)), left + side, std::round(third * float(place + 1)) - gap);
+    }
+    float top = step * float(key.row);
+    return ImRect(left, top, left + step * float(key.columns) - gap, top + step - gap);
+}
+
+std::string KeyLabel(const Key& key) {
+    if (key.action == KeyAction::Type) return std::string(1, key.c);
+    if (key.action == KeyAction::Symbols && g_symbols) return "abc";
+    bool locked = g_shift == Shift::Locked || (!g_controller && g_caps_lock);
+    if (key.action == KeyAction::Shift && locked) return "Caps";
+    return key.label;
+}
+
+void DrawCentred(ImVec2 at, const std::string& text, ImU32 colour) {
+    ImVec2 size = ImGui::CalcTextSize(text.c_str());
+    ImVec2 from(std::round(at.x - size.x * 0.5f), std::round(at.y - size.y * 0.5f));
+    ImGui::GetWindowDrawList()->AddText(from, colour, text.c_str());
+}
+
+// the controller's button goes under the label
+void DrawKeyText(const Key& key, ImVec2 at, ImU32 colour) {
+    float half = 0;
+    if (g_controller && *key.name) {
+        half = ImGui::GetFontSize() * 0.55f;
+        DrawCentred(ImVec2(at.x, at.y + half), std::string("(") + key.name + ")", colour);
+    }
+    DrawCentred(ImVec2(at.x, at.y - half), KeyLabel(key), colour);
+}
+
+bool Repeats(const Key& key) {
+    return key.action != KeyAction::Symbols && key.action != KeyAction::Shift && key.action != KeyAction::Done;
+}
+
+// the lit one as the settings' focused row, shift as their open tab while it is on
+bool DrawKey(const Key& key, bool lit) {
+    ImVec2 origin = ImGui::GetCursorPos();
+    ImRect box = KeyBox(key);
+    bool on = key.action == KeyAction::Shift && Capitals();
+    ImGui::BeginDisabled(key.action == KeyAction::Done && g_name.empty());
+    ImGui::SetCursorPos(ImVec2(origin.x + box.Min.x, origin.y + box.Min.y));
+    ImGui::PushID(key.row * kKeyColumns + key.column);
+    ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, Repeats(key));
+    bool clicked = ImGui::InvisibleButton("##key", box.GetSize());
+    ImGui::PopItemFlag();
+    ImGui::PopID();
+    ImGui::SetCursorPos(origin);
+
+    ImVec2 from = ImGui::GetItemRectMin();
+    ImVec2 to = ImGui::GetItemRectMax();
+    ImVec4 fill = on ? g_colors.selected : g_colors.button;
+    if (ImGui::IsItemHovered()) fill = g_colors.button_hovered;
+    if (lit) fill = g_colors.selected;
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    draw.AddRectFilled(from, to, ImGui::GetColorU32(fill));
+    if (lit) draw.AddRect(from, to, ImGui::GetColorU32(g_colors.border));
+    const ImVec4& open = g_colors.selected_text.w > 0 ? g_colors.selected_text : g_colors.heading;
+    ImU32 text = ImGui::GetColorU32(on ? open : TextOn(lit));
+    DrawKeyText(key, ImVec2((from.x + to.x) * 0.5f, (from.y + to.y) * 0.5f), text);
+    ImGui::EndDisabled();
+    return clicked;
+}
+
+// one press a frame, after they are all drawn, as Done closes them
+void DrawKeys() {
+    MoveKey();
+    Key lit = KeyAt(g_key_column, g_key_row);
+    Key pressed = lit;
+    bool press = false;
+    g_hidden_focus = false;
+    for (int row = 0; row < kKeyRows; row++) {
+        for (int column = 0; column < kKeyColumns; column++) {
+            Key key = KeyAt(column, row);
+            if (key.column != column || key.row != row) continue;
+            bool on = g_controller && SameKey(key, lit);
+            uint16_t buttons = key.button | (on ? input::kA : 0);
+            auto down = Repeats(key) ? Repeating : Pressed;
+            if (!DrawKey(key, on) && !(buttons && down(input::Button(buttons)))) continue;
+            pressed = key;
+            press = true;
+        }
+    }
+    if (g_trigger_pressed) g_symbols = !g_symbols;
+    if (press) PressKey(pressed);
+}
+
+std::string Selected() {
+    size_t from = std::min(g_mark, g_caret);
+    return g_name.substr(from, std::max(g_mark, g_caret) - from);
+}
+
+void Paste() {
+    const char* text = ImGui::GetClipboardText();
+    for (; text && *text; text++) {
+        if (*text >= ' ' && *text <= '~') Type(*text);
+    }
+}
+
+// the PC's keyboard types and edits as in any text box
+void ReadTyping() {
+    for (ImWchar c : ImGui::GetIO().InputQueueCharacters) {
+        if (c >= ' ' && c <= '~') Type(char(c));
+    }
+    if (g_controller) return;
+    bool select = ImGui::GetIO().KeyShift;
+    if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) StepCaret(-1, select);
+    if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) StepCaret(1, select);
+    if (ImGui::IsKeyPressed(ImGuiKey_Home)) MoveCaret(0, select);
+    if (ImGui::IsKeyPressed(ImGuiKey_End)) MoveCaret(g_name.size(), select);
+    if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) Erase();
+    if (ImGui::IsKeyPressed(ImGuiKey_Delete)) EraseAt(1);
+    if (!ImGui::GetIO().KeyCtrl) return;
+    if (ImGui::IsKeyPressed(ImGuiKey_A, false)) SelectAll();
+    bool cut = ImGui::IsKeyPressed(ImGuiKey_X, false);
+    bool copy = cut || ImGui::IsKeyPressed(ImGuiKey_C, false);
+    if (copy && g_mark != g_caret) ImGui::SetClipboardText(Selected().c_str());
+    if (cut && g_mark != g_caret) EraseAt(0);
+    if (ImGui::IsKeyPressed(ImGuiKey_V, false)) Paste();
+}
+
+// the first letters' width
+float WidthTo(size_t letter) { return ImGui::CalcTextSize(g_name.c_str(), g_name.c_str() + letter).x; }
+
+// a click puts the caret there, a drag selects and a double click selects it all
+void PointAtName(ImVec2 size, float left) {
+    ImGui::InvisibleButton("##name", size);
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    if (!ImGui::IsItemActive()) return;
+    size_t at = 0;
+    float mouse = ImGui::GetIO().MousePos.x - left;
+    while (at < g_name.size() && mouse > (WidthTo(at) + WidthTo(at + 1)) * 0.5f) at++;
+    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        SelectAll();
+    } else if (ImGui::IsItemActivated()) {
+        MoveCaret(at, ImGui::GetIO().KeyShift);
+    } else if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        MoveCaret(at, true);
+    }
+}
+
+// on a bar like the settings' tabs
+void DrawName(float width) {
+    float em = ImGui::GetFontSize();
+    float height = ImGui::GetFrameHeight();
+    float inset = ImGui::GetStyle().ItemInnerSpacing.x;
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    float x = at.x + inset;
+    float y = at.y + ImGui::GetStyle().FramePadding.y;
+    PointAtName(ImVec2(width, height), x);
+    ImU32 text = ImGui::GetColorU32(TextOn(true));
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    draw.AddRectFilled(at, ImVec2(at.x + width, at.y + height), ImGui::GetColorU32(g_colors.selected));
+    ImVec2 from(x + WidthTo(std::min(g_mark, g_caret)), y);
+    ImVec2 to(x + WidthTo(std::max(g_mark, g_caret)), y + em);
+    ImVec4 marked = g_colors.heading;
+    marked.w = 0.5f;
+    if (g_mark != g_caret) draw.AddRectFilled(from, to, ImGui::GetColorU32(marked));
+    draw.AddText(ImVec2(x, y), text, g_name.c_str());
+    float caret = std::round(x + WidthTo(g_caret));
+    bool shown = std::fmod(ImGui::GetTime(), 1.0) < 0.5;
+    if (shown) draw.AddRectFilled(ImVec2(caret, y), ImVec2(caret + 2, y + em), text);
+    std::string count = std::to_string(g_name.size()) + " / " + std::to_string(xam::kMaxGamertag);
+    DrawTextLeftOf(at.x + width - inset, y, count, text);
+}
+
+void DrawProfile() {
+    static bool controller = false;
+    if (controller != g_controller) UpdateShift();
+    controller = g_controller;
+    ImVec2 size = KeyBox(KeyAt(kKeyColumns - 1, kKeyRows - 1)).Max;
+    bool enter = ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+    g_focus_first = false;
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // MoveKey does it
+    ReadTyping();
+    DrawTitle("PROFILE NAME");
+    DrawName(size.x);
+    ImGui::Dummy(ImVec2(0, std::round(ImGui::GetFontSize() * 0.2f)));
+    DrawKeys();
+    ImGui::Dummy(size);
+    ImGui::PopItemFlag();
+    ImGui::GetCurrentContext()->NavId = 0;  // or a typed space presses the button clicked last
+    if (!IsOpen()) return;  // Done was pressed
+    if (enter) SaveName();
+    else if (Pressed(input::kB)) Toggle();
+}
+
+// The title's questions
+
+xam::Prompt g_message;
+int g_answer = xam::kNoButton;
+
+// lit as under the mouse while the controller or arrow keys are on it
+bool LitButton(const char* label, ImVec2 size, bool lit) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(lit ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+    bool clicked = ImGui::Button(label, size);
+    ImGui::PopStyleColor();
+    return clicked;
+}
+
+void DrawMessage() {
+    float em = ImGui::GetFontSize();
+    bool refocus = g_focus_first || (g_controller && !ImGui::IsWindowFocused());
+    g_focus_first = false;
+    g_hidden_focus = false;
+    DrawTitle(g_message.title.c_str());
+    ImGui::Separator();
+    ImGui::TextWrapped("%s", g_message.text.c_str());
+    ImGui::Dummy(ImVec2(0, em * 0.5f));
+    bool answered = Pressed(input::kB);
+    for (size_t i = 0; i < g_message.buttons.size(); i++) {
+        const char* label = g_message.buttons[i].c_str();
+        ImGui::PushID(int(i));
+        if (refocus && i == g_message.focus) ImGui::SetKeyboardFocusHere();
+        bool lit = g_show_focus && ImGui::GetFocusID() == ImGui::GetID(label);
+        if (LitButton(label, ImVec2(ImGui::GetContentRegionAvail().x, 0), lit)) {
+            g_answer = int(i);
+            answered = true;
+        }
+        ItemFocused();
+        ImGui::PopID();
+    }
+    ImGui::NavMoveRequestTryWrapping(ImGui::GetCurrentWindow(), ImGuiNavMoveFlags_LoopY);
+    if (answered) Toggle();
+}
+
 // The achievement popup
 
 constexpr float kPopupSeconds = 7.0f;
@@ -1151,8 +1582,13 @@ void DrawPopup() {
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
+    constexpr const char* kWindows[] = {"##settings", "##achievements", "##profile", "##message"};
+    Screen screen = g_screen;
+    ImVec2 size(em * 50, em * 32);
+    if (screen == Screen::Profile) size = ImVec2();  // 0 fits what is in it
+    if (screen == Screen::Message) size = ImVec2(em * 30, 0);
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 50, em * 32), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     int colors = PushColors();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
@@ -1160,10 +1596,13 @@ void DrawPanel() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.6f, em * 1.2f));
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
-    bool achievements = g_achievements;
-    if (ImGui::Begin(achievements ? "##achievements" : "##settings", nullptr, kFlags)) {
-        if (achievements) DrawAchievements();
-        else DrawSettings();
+    if (ImGui::Begin(kWindows[int(screen)], nullptr, kFlags)) {
+        switch (screen) {
+            case Screen::Settings: DrawSettings(); break;
+            case Screen::Achievements: DrawAchievements(); break;
+            case Screen::Profile: DrawProfile(); break;
+            case Screen::Message: DrawMessage(); break;
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(4);
@@ -1275,6 +1714,7 @@ bool ButtonRow(const char* label) {
 bool IsOpen() { return g_open.load(std::memory_order_relaxed); }
 
 void Toggle() {
+    std::lock_guard lock(UiLock());
     if (!IsOpen()) {
         g_focus_first = true;
         g_show_focus = g_controller.load();
@@ -1282,14 +1722,26 @@ void Toggle() {
     g_open.store(!IsOpen(), std::memory_order_relaxed);
     input::HoldKeystrokes(IsOpen());
     g_display_held = false;
-    if (!IsOpen() && g_achievements.exchange(false)) xam::UiClosed();
+    if (IsOpen()) return;
+    Screen closed = g_screen.exchange(Screen::Settings);
+    if (closed != Screen::Settings) xam::UiClosed();
+    if (closed == Screen::Message) xam::AnswerPrompt(g_message, g_answer);
 }
 
-bool ShowAchievements() {
-    if (IsOpen()) return false;
-    g_achievements = true;
-    xam::UiOpened();
-    Toggle();
+bool ShowAchievements() { return Open(Screen::Achievements); }
+
+bool ShowSignIn() {
+    std::lock_guard lock(UiLock());
+    if (!Open(Screen::Profile)) return false;
+    AskForName(Get().gamertag);
+    return true;
+}
+
+bool ShowMessageBox(const xam::Prompt& box) {
+    std::lock_guard lock(UiLock());
+    if (!Open(Screen::Message)) return false;
+    g_message = box;
+    g_answer = xam::kNoButton;
     return true;
 }
 

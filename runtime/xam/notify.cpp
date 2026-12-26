@@ -12,7 +12,6 @@ using namespace kernel;
 namespace {
 
 constexpr uint32_t kAreaSystem = 0x1;
-constexpr uint32_t kSignedInUsers = 0x1;  // user 0
 
 struct Note {
     uint32_t id;
@@ -68,13 +67,13 @@ namespace kernel {
 
 using namespace xam;
 
-// (area mask, version): a new listener hears that the user is signed in
+// (area mask, version): a new listener hears who is signed in
 XAM_EXPORT(0x28A, XamNotifyCreateListener) {
     auto l = std::make_shared<Listener>();
     l->mask = a[0];
     std::lock_guard<std::mutex> lock(g_lock);
     g_listeners.push_back(l);
-    if (l->mask & kAreaSystem) Push(*l, kNotifySigninChanged, kSignedInUsers);
+    if ((l->mask & kAreaSystem) && SignedIn(0)) Push(*l, kNotifySigninChanged, kUserZero);
     return NewHandle(l);
 }
 

@@ -123,6 +123,7 @@ Signatures only store the length and hashes of each function, never any library 
 - **Voice Chat** - Uses your PC's microphone and speakers as the Xbox 360 headset, with a choice of microphone and push to talk if your port sets a key for it.
 - **System Link** - System Link can be played over LAN, or by directly connecting to a friend's IP address.
 - **Achievements** - Saves the achievements you unlock on your PC.
+- **Profile** - Asks for a profile name when the game wants you signed in, and saves it on your PC.
 - **Custom Music** - Put your own songs in a `music` folder beside the exe to play them in games that support the Xbox 360's music player. Each folder inside it is a playlist.
 - **Title Update and DLC Support** - Plays with or without a Title Update, and installs DLC packages from the `assets` folder.
 - **ISO Support** - Plays from an ISO in the `assets` folder, or from the extracted data files.

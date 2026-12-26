@@ -9,6 +9,9 @@
 namespace input {
 struct Pad;
 }
+namespace xam {
+struct Prompt;
+}
 
 // the host side: window, settings
 namespace app {
@@ -56,6 +59,7 @@ struct Settings {
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     bool achievement_notification = true;  // the F10 panel's popup, games with their own menu draw theirs
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
+    std::string gamertag;                  // the profile's name, empty until the player gives one
     std::string join_ip;                   // system link: a host past the LAN the session search also asks
     std::string microphone;                // the headset's recording device by name, empty the system default
     bool push_to_talk = false;             // the headset records only while GameInfo::talk_key is held
@@ -194,6 +198,9 @@ struct GameInfo {
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
     bool (*talk_key)();            // any thread: the game's push to talk key is held
     bool (*achievements)();        // guest thread: opens the list the title asks the console for, false when it can't
+    // guest thread: asks for the profile's name, false when it can't. With it nobody is signed in until there is one
+    bool (*sign_in)();
+    bool (*message_box)(const xam::Prompt& box);  // guest thread: false when another screen is up
     std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty

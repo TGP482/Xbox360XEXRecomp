@@ -169,6 +169,7 @@ Pad HeldOnAnyControllerPad() {
     std::lock_guard lock(g_lock);
     UpdatePads();
     Pad held;
+    auto reach = [](const Pad& p) { return std::max(std::abs(int(p.lx)), std::abs(int(p.ly))); };
     for (SDL_Gamepad* pad : g_pads) {
         if (!pad) continue;
         Pad p = Read(pad);
@@ -176,6 +177,9 @@ Pad HeldOnAnyControllerPad() {
         held.buttons |= p.buttons;
         held.left_trigger = std::max(held.left_trigger, p.left_trigger);
         held.right_trigger = std::max(held.right_trigger, p.right_trigger);
+        if (reach(p) <= reach(held)) continue;
+        held.lx = p.lx;
+        held.ly = p.ly;
     }
     return held;
 }

@@ -3,7 +3,36 @@
 #include <map>
 #include <mutex>
 
+#include "app/app.h"
 #include "xam/xam.h"
+
+namespace xam {
+
+namespace {
+std::mutex g_name_lock;
+}
+
+std::string Gamertag() {
+    std::lock_guard<std::mutex> lock(g_name_lock);
+    const std::string& name = app::Get().gamertag;
+    return name.empty() ? "Player" : name.substr(0, kMaxGamertag);
+}
+
+bool SignedIn(uint32_t user) {
+    std::lock_guard<std::mutex> lock(g_name_lock);
+    return user == 0 && (!app::kGame.sign_in || !app::Get().gamertag.empty());
+}
+
+void SignIn(const std::string& name) {
+    {
+        std::lock_guard<std::mutex> lock(g_name_lock);
+        app::Get().gamertag = name;
+    }
+    app::Save();
+    Notify(kNotifySigninChanged, kUserZero);
+}
+
+}  // namespace xam
 
 namespace kernel {
 
@@ -12,8 +41,6 @@ using namespace xam;
 namespace {
 
 constexpr uint32_t kSignedInLocally = 1;
-
-bool SignedIn(uint32_t user) { return user == 0; }
 
 }  // namespace
 
@@ -39,15 +66,18 @@ XAM_EXPORT(0x227, XamUserGetSigninInfo) {
     std::memset(HostPtr(info), 0, kInfoSize);
     W64(info, kOfflineXuid);
     W32(info + kInfoState, kSignedInLocally);
-    for (uint32_t i = 0; i < kNameChars - 1 && kGamertag[i]; i++) W8(info + kInfoName + i, uint8_t(kGamertag[i]));
+    static_assert(kMaxGamertag < kNameChars);
+    std::string name = Gamertag();
+    std::memcpy(HostPtr(info + kInfoName), name.c_str(), name.size());
     return kErrorSuccess;
 }
 
 // (user, buffer, size): the offline profile's gamertag
 XAM_EXPORT(0x20E, XamUserGetName) {
     if (!SignedIn(a[0])) return kErrorNoSuchUser;
-    uint32_t n = std::min<uint32_t>(a[2], sizeof(kGamertag));
-    std::memcpy(HostPtr(a[1]), kGamertag, n);
+    std::string name = Gamertag();
+    uint32_t n = std::min<uint32_t>(a[2], uint32_t(name.size() + 1));
+    std::memcpy(HostPtr(a[1]), name.c_str(), n);
     if (n) W8(a[1] + n - 1, 0);
     return kErrorSuccess;
 }

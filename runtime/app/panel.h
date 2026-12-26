@@ -6,6 +6,9 @@
 namespace input {
 struct Pad;
 }
+namespace xam {
+struct Prompt;
+}
 
 // The settings panel on F10. A game turns it on with these in its GameInfo: ui = Draw, message = Message, pad = Pad.
 // Its own colours and tabs are given in GameInfo::init
@@ -17,7 +20,10 @@ void Pad(int port, input::Pad& pad);  // the game gets no buttons while the pane
 
 bool IsOpen();
 void Toggle();
-bool ShowAchievements();  // the title's list in place of the settings: achievements = ShowAchievements
+// the console's screens, in place of the settings
+bool ShowAchievements();  // the title's list: achievements = ShowAchievements
+bool ShowSignIn();        // a keyboard for the profile's name: sign_in = ShowSignIn
+bool ShowMessageBox(const xam::Prompt& box);  // message_box = ShowMessageBox
 
 // the 2005 Xbox 360 logo's green, silver and grey on black
 struct Colors {

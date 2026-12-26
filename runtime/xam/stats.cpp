@@ -266,7 +266,7 @@ void PutColumn(Space& space, uint32_t column, uint32_t view, uint16_t attribute,
     W16(column, attribute);
     uint32_t data = column + kColumnData;
     if (attribute == kColumnGamertag) {
-        PutString(space, data, ours ? kGamertag : "");
+        PutString(space, data, ours ? Gamertag().c_str() : "");
         return;
     }
     Value v = attribute == kColumnRank ? Value{kInt32, rank} : Stat(view, attribute, ours);
@@ -284,7 +284,8 @@ void PutRow(Space& space, uint32_t row, uint32_t spec, uint64_t xuid) {
     W64(row, xuid);
     W32(row + kRowRank, rank);
     W64(row + kRowRating, Stat(view, kColumnRating, ours).bits);
-    for (uint32_t i = 0; ours && i < kGamertagChars - 1 && kGamertag[i]; i++) W8(row + kRowGamertag + i, uint8_t(kGamertag[i]));
+    std::string name = ours ? Gamertag() : "";
+    std::memcpy(HostPtr(row + kRowGamertag), name.c_str(), std::min<size_t>(name.size() + 1, kGamertagChars));
     uint32_t columns = space.Take(count * kColumnSize);
     if (!columns) return;
     W32(row + kRowColumnCount, count);

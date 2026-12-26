@@ -5,6 +5,7 @@
 
 #include "kernel/exports.h"
 #include "xam/achievements.h"
+#include "xam/system_ui.h"
 
 // Shared by the XAM exports: Win32 results, overlapped completion, enumerators, the signed in user.
 namespace xam {
@@ -12,6 +13,7 @@ namespace xam {
 enum : uint32_t {
     kErrorSuccess = 0,
     kErrorPathNotFound = 3,
+    kErrorAccessDenied = 5,
     kErrorNoMoreFiles = 18,
     kErrorFileExists = 80,
     kErrorInvalidParameter = 87,
@@ -21,6 +23,7 @@ enum : uint32_t {
     kErrorIoPending = 997,
     kErrorDeviceNotConnected = 1167,
     kErrorNotFound = 1168,
+    kErrorCancelled = 1223,
     kErrorNoSuchUser = 1317,
     kErrorFunctionFailed = 1627,
     kErrorEmpty = 4306,
@@ -34,8 +37,10 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kUserIndexNone = 0xFF;
+constexpr uint32_t kUserZero = 1;  // its bit in a notification
 constexpr uint64_t kOfflineXuid = 0xE000000000000001ull;
-inline constexpr char kGamertag[] = "Player";  // the offline profile's
+// user 0 is; nobody until the player names a profile, in a game that asks for one
+bool SignedIn(uint32_t user);
 
 // XOVERLAPPED: the result is written, the event set and the completion routine queued, before the call returns
 // ERROR_IO_PENDING; without one the result is the return value

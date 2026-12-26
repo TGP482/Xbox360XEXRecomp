@@ -124,6 +124,7 @@ private:
         uint32_t at = 0;
     };
     std::map<uint32_t, Half> halves_;
+    std::bitset<128> flushed_;  // vector registers holding a float operation's result
     std::set<uint32_t> half_loads_;  // their instructions, each with its address in a local
     bool to_context_ = false;   // it takes r1 from a saved context, so its blr may not go back to its caller
     std::vector<uint32_t> resume_at_;  // emitting the function entered at these, not at its start
@@ -249,6 +250,7 @@ private:
     bool EmitFloatControl(const ppc::Insn& i);
     bool EmitVector(const ppc::Insn& i);
     std::string VecExpr(const ppc::Insn& i, const char* expr, bool wide);
+    std::string Flushed(uint32_t n);
     void EmitVectorAccess(const ppc::Insn& i, const char* expr, bool store, bool wide);
     std::string JoinedLoad(uint32_t a, uint32_t b) const;
     bool EmitVectorPermute(const ppc::Insn& i);

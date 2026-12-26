@@ -142,6 +142,7 @@ void CodeGen::Reach(uint32_t label) {
 void CodeGen::EnterLabel(uint32_t label) {
     if (reachable_) Merge(label_out_[label], sync_);
     halves_.clear();
+    flushed_.reset();
     auto in = label_in_.find(label);
     // the first pass sees every branch; a label none of them reaches gets every store
     sync_ = in != label_in_.end() ? in->second : Sync{!first_pass_, {}};
@@ -186,6 +187,7 @@ std::string CodeGen::V(uint32_t n) {
 }
 std::string CodeGen::Vw(uint32_t n) {
     halves_.erase(n);
+    flushed_.reset(n);
     used_.vr.set(n);
     written_.vr.set(n);
     step_.wrote.vr.set(n);
@@ -528,6 +530,7 @@ void CodeGen::EmitInsn(const Insn& i) {
     if (!known) Unimpl(i);
     std::string_view name = ppc::Name(i.op);
     if (name.starts_with("st") || name.starts_with("dcbz") || name.starts_with("b")) halves_.clear();
+    if (step_.call != Step::Call::None) flushed_.reset();
     // a register that cancels itself out was not read: clearing one, or spreading the carry with subfe
     if (i.op == Op::or_ && i.Rt() == i.Rb() && i.Rt() == i.Ra()) step_ = {};  // a nop
     if (i.op == Op::xor_ && i.Rt() == i.Rb()) step_.read.gpr.reset(i.Rt());
@@ -607,6 +610,7 @@ void CodeGen::EmitPass(const std::vector<uint32_t>& body, bool entry_first) {
     body_.clear();
     jumps_.clear();
     halves_.clear();
+    flushed_.reset();
     half_loads_.clear();
     unknown_calls_ = false;
     callees_.clear();

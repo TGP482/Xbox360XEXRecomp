@@ -1,7 +1,8 @@
 #pragma once
 // Vector unit helpers for the recompiled code. Registers hold their 16 bytes reversed (ppc_context.h): guest
 // element i of n is host lane n - 1 - i, so lane wise operations need no shuffles and the 128 bit value reads as a
-// host integer. Denormals are flushed by the thread's MXCSR, as the console's non Java mode does.
+// host integer. Float operations take and give zeros for denormals, as the console's non Java mode does. The thread's
+// MXCSR can't do it, scalar floats keep theirs: ppc_flush does.
 
 typedef uint8_t PPCu8x16 __attribute__((vector_size(16)));
 typedef int8_t PPCs8x16 __attribute__((vector_size(16)));
@@ -172,10 +173,16 @@ PPC_VEC2(vmulouh, PPCu32x4, (a & 0xFFFF) * (b & 0xFFFF))
 PPC_VEC2(vmulesh, PPCs32x4, (a >> 16) * (b >> 16))
 PPC_VEC2(vmulosh, PPCs32x4, ((a << 16) >> 16) * ((b << 16) >> 16))
 
-// floating point
-PPC_VEC2(vaddfp, PPCf32x4, a + b)
-PPC_VEC2(vsubfp, PPCf32x4, a - b)
-PPC_VEC2(vmulfp, PPCf32x4, a * b)
+// denormals become zeros, with their sign
+inline PPCVec ppc_flush(PPCVec v) {
+    PPCu32x4 u = (PPCu32x4)v;
+    return (PPCVec)((u & 0x7F800000u) == 0 ? u & 0x80000000u : u);
+}
+
+// floating point; the recompiler flushes the operands that can hold denormals, the results are flushed here
+PPC_VEC2(vaddfp, PPCf32x4, ppc_flush((PPCVec)(a + b)))
+PPC_VEC2(vsubfp, PPCf32x4, ppc_flush((PPCVec)(a - b)))
+PPC_VEC2(vmulfp, PPCf32x4, ppc_flush((PPCVec)(a * b)))
 PPC_VEC2(vmaxfp, PPCf32x4, __builtin_ia32_maxps(a, b))
 PPC_VEC2(vminfp, PPCf32x4, __builtin_ia32_minps(a, b))
 PPC_VEC2(vcmpeqfp, PPCf32x4, a == b)
@@ -205,17 +212,18 @@ inline PPCVec ppc_vfma(PPCVec va, PPCVec vc, PPCVec vb) {
     return (PPCVec)__builtin_shufflevector(l, h, 0, 1, 2, 3);
 #endif
 }
-inline PPCVec ppc_vmaddfp(PPCVec a, PPCVec c, PPCVec b) { return ppc_vfma(a, c, b); }
+inline PPCVec ppc_vmaddfp(PPCVec a, PPCVec c, PPCVec b) { return ppc_flush(ppc_vfma(a, c, b)); }
 inline PPCVec ppc_vnmsubfp(PPCVec a, PPCVec c, PPCVec b) {
-    return (PPCVec)(-(PPCf32x4)ppc_vfma(a, c, (PPCVec)(-(PPCf32x4)b)));
+    return ppc_flush((PPCVec)(-(PPCf32x4)ppc_vfma(a, c, (PPCVec)(-(PPCf32x4)b))));
 }
 
-// estimates, as the console's are; the host ones meet the same precision
+// estimates, as the console's are; the host ones meet the same precision and flush by themselves
 inline PPCVec ppc_vrefp(PPCVec b) { return (PPCVec)__builtin_ia32_rcpps((PPCf32x4)b); }
 inline PPCVec ppc_vrsqrtefp(PPCVec b) { return (PPCVec)__builtin_ia32_rsqrtps((PPCf32x4)b); }
 inline PPCVec ppc_vexptefp(PPCVec vb) {
     PPCf32x4 b = (PPCf32x4)vb;
-    return (PPCVec)PPCf32x4{__builtin_exp2f(b[0]), __builtin_exp2f(b[1]), __builtin_exp2f(b[2]), __builtin_exp2f(b[3])};
+    PPCf32x4 r = {__builtin_exp2f(b[0]), __builtin_exp2f(b[1]), __builtin_exp2f(b[2]), __builtin_exp2f(b[3])};
+    return ppc_flush((PPCVec)r);
 }
 inline PPCVec ppc_vlogefp(PPCVec vb) {
     PPCf32x4 b = (PPCf32x4)vb;
@@ -411,8 +419,8 @@ inline PPCVec ppc_mfvscr(const PPCContext& ctx) { return (PPCVec)PPCu32x4{ctx.vs
 inline void ppc_mtvscr(PPCContext& ctx, PPCVec v) { ctx.vscr_sat = PPC_V(PPCu32x4, v)[0] & 1; }
 
 // VMX128 dot products: guest x, y, z are host lanes 3, 2, 1; the sum goes to every lane
-inline PPCVec ppc_vmsum3fp(PPCVec a, PPCVec b) { return (PPCVec)__builtin_ia32_dpps((PPCf32x4)a, (PPCf32x4)b, 0xEF); }
-inline PPCVec ppc_vmsum4fp(PPCVec a, PPCVec b) { return (PPCVec)__builtin_ia32_dpps((PPCf32x4)a, (PPCf32x4)b, 0xFF); }
+PPC_VEC2(vmsum3fp, PPCf32x4, ppc_flush((PPCVec)__builtin_ia32_dpps(a, b, 0xEF)))
+PPC_VEC2(vmsum4fp, PPCf32x4, ppc_flush((PPCVec)__builtin_ia32_dpps(a, b, 0xFF)))
 
 // IEEE half precision
 inline float ppc_half_to_float(uint32_t h) {

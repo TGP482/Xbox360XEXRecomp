@@ -1,4 +1,5 @@
 #include <cctype>
+#include <cstring>
 
 #include "codegen.h"
 
@@ -12,7 +13,8 @@ namespace {
 enum class Form : uint8_t { Std, Std128 };
 enum class Rec : uint8_t { None, Std, V128, StdBounds, V128Bounds };
 
-// templates: A B C D are vA vB vC and vD's old value, U the 5 bit field in vA's place, S that field signed
+// templates: A B C D are vA vB vC and vD's old value, X Y Z W the same with denormals as zeros, U the 5 bit field in
+// vA's place, S that field signed
 struct VecOp {
     Op op;
     const char* expr;
@@ -136,39 +138,39 @@ constexpr VecOp kVecOps[] = {
     {Op::vspltisw, "(PPCVec)(PPCs32x4{} + S)", Form::Std, Rec::None},
     {Op::mfvscr, "ppc_mfvscr(ctx)", Form::Std, Rec::None},
     // floating point
-    {Op::vaddfp, "ppc_vaddfp(A, B)", Form::Std, Rec::None},
-    {Op::vsubfp, "ppc_vsubfp(A, B)", Form::Std, Rec::None},
-    {Op::vmaddfp, "ppc_vmaddfp(A, C, B)", Form::Std, Rec::None},
-    {Op::vnmsubfp, "ppc_vnmsubfp(A, C, B)", Form::Std, Rec::None},
-    {Op::vmaxfp, "ppc_vmaxfp(A, B)", Form::Std, Rec::None},
-    {Op::vminfp, "ppc_vminfp(A, B)", Form::Std, Rec::None},
+    {Op::vaddfp, "ppc_vaddfp(X, Y)", Form::Std, Rec::None},
+    {Op::vsubfp, "ppc_vsubfp(X, Y)", Form::Std, Rec::None},
+    {Op::vmaddfp, "ppc_vmaddfp(X, Z, Y)", Form::Std, Rec::None},
+    {Op::vnmsubfp, "ppc_vnmsubfp(X, Z, Y)", Form::Std, Rec::None},
+    {Op::vmaxfp, "ppc_vmaxfp(X, Y)", Form::Std, Rec::None},
+    {Op::vminfp, "ppc_vminfp(X, Y)", Form::Std, Rec::None},
     {Op::vrefp, "ppc_vrefp(B)", Form::Std, Rec::None},
     {Op::vrsqrtefp, "ppc_vrsqrtefp(B)", Form::Std, Rec::None},
-    {Op::vexptefp, "ppc_vexptefp(B)", Form::Std, Rec::None},
-    {Op::vlogefp, "ppc_vlogefp(B)", Form::Std, Rec::None},
-    {Op::vrfin, "ppc_vrfin(B)", Form::Std, Rec::None},
-    {Op::vrfiz, "ppc_vrfiz(B)", Form::Std, Rec::None},
-    {Op::vrfip, "ppc_vrfip(B)", Form::Std, Rec::None},
-    {Op::vrfim, "ppc_vrfim(B)", Form::Std, Rec::None},
+    {Op::vexptefp, "ppc_vexptefp(Y)", Form::Std, Rec::None},
+    {Op::vlogefp, "ppc_vlogefp(Y)", Form::Std, Rec::None},
+    {Op::vrfin, "ppc_vrfin(Y)", Form::Std, Rec::None},
+    {Op::vrfiz, "ppc_vrfiz(Y)", Form::Std, Rec::None},
+    {Op::vrfip, "ppc_vrfip(Y)", Form::Std, Rec::None},
+    {Op::vrfim, "ppc_vrfim(Y)", Form::Std, Rec::None},
     {Op::vcfsx, "ppc_vcfsx(B, U)", Form::Std, Rec::None},
     {Op::vcfux, "ppc_vcfux(B, U)", Form::Std, Rec::None},
     {Op::vctsxs, "ppc_vctsxs(B, U)", Form::Std, Rec::None},
     {Op::vctuxs, "ppc_vctuxs(B, U)", Form::Std, Rec::None},
-    {Op::vcmpeqfp, "ppc_vcmpeqfp(A, B)", Form::Std, Rec::Std},
-    {Op::vcmpgefp, "ppc_vcmpgefp(A, B)", Form::Std, Rec::Std},
-    {Op::vcmpgtfp, "ppc_vcmpgtfp(A, B)", Form::Std, Rec::Std},
-    {Op::vcmpbfp, "ppc_vcmpbfp(A, B)", Form::Std, Rec::StdBounds},
+    {Op::vcmpeqfp, "ppc_vcmpeqfp(X, Y)", Form::Std, Rec::Std},
+    {Op::vcmpgefp, "ppc_vcmpgefp(X, Y)", Form::Std, Rec::Std},
+    {Op::vcmpgtfp, "ppc_vcmpgtfp(X, Y)", Form::Std, Rec::Std},
+    {Op::vcmpbfp, "ppc_vcmpbfp(X, Y)", Form::Std, Rec::StdBounds},
     // VMX128
-    {Op::vaddfp128, "ppc_vaddfp(A, B)", Form::Std128, Rec::None},
-    {Op::vsubfp128, "ppc_vsubfp(A, B)", Form::Std128, Rec::None},
-    {Op::vmulfp128, "ppc_vmulfp(A, B)", Form::Std128, Rec::None},
-    {Op::vmaddfp128, "ppc_vmaddfp(A, B, D)", Form::Std128, Rec::None},
-    {Op::vmaddcfp128, "ppc_vmaddfp(A, D, B)", Form::Std128, Rec::None},
-    {Op::vnmsubfp128, "ppc_vnmsubfp(A, B, D)", Form::Std128, Rec::None},
-    {Op::vmsum3fp128, "ppc_vmsum3fp(A, B)", Form::Std128, Rec::None},
-    {Op::vmsum4fp128, "ppc_vmsum4fp(A, B)", Form::Std128, Rec::None},
-    {Op::vmaxfp128, "ppc_vmaxfp(A, B)", Form::Std128, Rec::None},
-    {Op::vminfp128, "ppc_vminfp(A, B)", Form::Std128, Rec::None},
+    {Op::vaddfp128, "ppc_vaddfp(X, Y)", Form::Std128, Rec::None},
+    {Op::vsubfp128, "ppc_vsubfp(X, Y)", Form::Std128, Rec::None},
+    {Op::vmulfp128, "ppc_vmulfp(X, Y)", Form::Std128, Rec::None},
+    {Op::vmaddfp128, "ppc_vmaddfp(X, Y, W)", Form::Std128, Rec::None},
+    {Op::vmaddcfp128, "ppc_vmaddfp(X, W, Y)", Form::Std128, Rec::None},
+    {Op::vnmsubfp128, "ppc_vnmsubfp(X, Y, W)", Form::Std128, Rec::None},
+    {Op::vmsum3fp128, "ppc_vmsum3fp(X, Y)", Form::Std128, Rec::None},
+    {Op::vmsum4fp128, "ppc_vmsum4fp(X, Y)", Form::Std128, Rec::None},
+    {Op::vmaxfp128, "ppc_vmaxfp(X, Y)", Form::Std128, Rec::None},
+    {Op::vminfp128, "ppc_vminfp(X, Y)", Form::Std128, Rec::None},
     {Op::vand128, "A & B", Form::Std128, Rec::None},
     {Op::vandc128, "A & ~B", Form::Std128, Rec::None},
     {Op::vor128, "A | B", Form::Std128, Rec::None},
@@ -196,23 +198,23 @@ constexpr VecOp kVecOps[] = {
     {Op::vupklsh128, "ppc_vupklsh(B)", Form::Std128, Rec::None},
     {Op::vrefp128, "ppc_vrefp(B)", Form::Std128, Rec::None},
     {Op::vrsqrtefp128, "ppc_vrsqrtefp(B)", Form::Std128, Rec::None},
-    {Op::vexptefp128, "ppc_vexptefp(B)", Form::Std128, Rec::None},
-    {Op::vlogefp128, "ppc_vlogefp(B)", Form::Std128, Rec::None},
-    {Op::vrfin128, "ppc_vrfin(B)", Form::Std128, Rec::None},
-    {Op::vrfiz128, "ppc_vrfiz(B)", Form::Std128, Rec::None},
-    {Op::vrfip128, "ppc_vrfip(B)", Form::Std128, Rec::None},
-    {Op::vrfim128, "ppc_vrfim(B)", Form::Std128, Rec::None},
+    {Op::vexptefp128, "ppc_vexptefp(Y)", Form::Std128, Rec::None},
+    {Op::vlogefp128, "ppc_vlogefp(Y)", Form::Std128, Rec::None},
+    {Op::vrfin128, "ppc_vrfin(Y)", Form::Std128, Rec::None},
+    {Op::vrfiz128, "ppc_vrfiz(Y)", Form::Std128, Rec::None},
+    {Op::vrfip128, "ppc_vrfip(Y)", Form::Std128, Rec::None},
+    {Op::vrfim128, "ppc_vrfim(Y)", Form::Std128, Rec::None},
     {Op::vcfpsxws128, "ppc_vctsxs(B, U)", Form::Std128, Rec::None},
     {Op::vcfpuxws128, "ppc_vctuxs(B, U)", Form::Std128, Rec::None},
     {Op::vcsxwfp128, "ppc_vcfsx(B, U)", Form::Std128, Rec::None},
     {Op::vcuxwfp128, "ppc_vcfux(B, U)", Form::Std128, Rec::None},
     {Op::vspltisw128, "(PPCVec)(PPCs32x4{} + S)", Form::Std128, Rec::None},
     {Op::vupkd3d128, "ppc_vupkd3d(B, U >> 2)", Form::Std128, Rec::None},
-    {Op::vcmpeqfp128, "ppc_vcmpeqfp(A, B)", Form::Std128, Rec::V128},
-    {Op::vcmpgefp128, "ppc_vcmpgefp(A, B)", Form::Std128, Rec::V128},
-    {Op::vcmpgtfp128, "ppc_vcmpgtfp(A, B)", Form::Std128, Rec::V128},
+    {Op::vcmpeqfp128, "ppc_vcmpeqfp(X, Y)", Form::Std128, Rec::V128},
+    {Op::vcmpgefp128, "ppc_vcmpgefp(X, Y)", Form::Std128, Rec::V128},
+    {Op::vcmpgtfp128, "ppc_vcmpgtfp(X, Y)", Form::Std128, Rec::V128},
     {Op::vcmpequw128, "ppc_vcmpequw(A, B)", Form::Std128, Rec::V128},
-    {Op::vcmpbfp128, "ppc_vcmpbfp(A, B)", Form::Std128, Rec::V128Bounds},
+    {Op::vcmpbfp128, "ppc_vcmpbfp(X, Y)", Form::Std128, Rec::V128Bounds},
 };
 
 // loads and stores: E is the effective address, S the stored register
@@ -276,7 +278,13 @@ std::string Splat(int n, uint32_t element, const char* type, const std::string& 
 
 }  // namespace
 
-// fills a template: A B C D name vector registers, U and S the 5 bit immediate
+// a float operand, flushed unless a float operation gave it
+std::string CodeGen::Flushed(uint32_t n) {
+    std::string v = V(n);
+    return flushed_.test(n) ? v : "ppc_flush(" + v + ")";
+}
+
+// fills a template: A B C D and X Y Z W name vector registers, U and S the 5 bit immediate
 std::string CodeGen::VecExpr(const Insn& i, const char* expr, bool wide) {
     uint32_t va = wide ? i.Va128() : i.Ra();
     uint32_t vb = wide ? i.Vb128() : i.Rb();
@@ -294,6 +302,10 @@ std::string CodeGen::VecExpr(const Insn& i, const char* expr, bool wide) {
             case 'B': out += V(vb); break;
             case 'C': out += V(vc); break;
             case 'D': out += V(vd); break;
+            case 'X': out += Flushed(va); break;
+            case 'Y': out += Flushed(vb); break;
+            case 'Z': out += Flushed(vc); break;
+            case 'W': out += Flushed(vd); break;
             case 'U': out += Fmt("%uu", imm); break;
             case 'S': out += Fmt("%d", int32_t(imm << 27) >> 27); break;
             default: out += *p; break;
@@ -315,7 +327,9 @@ bool CodeGen::EmitVector(const Insn& i) {
             if (o.op == Op::vor || o.op == Op::vor128)
                 joined = JoinedLoad(wide ? i.Va128() : i.Ra(), wide ? i.Vb128() : i.Rb());
             std::string expr = VecExpr(i, o.expr, wide);
-            std::string d = Vw(wide ? i.Vd128() : i.Rt());
+            uint32_t vd = wide ? i.Vd128() : i.Rt();
+            std::string d = Vw(vd);
+            if (std::strstr(o.expr, "fp(")) flushed_.set(vd);
             Line(Fmt("\t%s = %s;", d.c_str(), joined.empty() ? expr.c_str() : joined.c_str()));
             bool record = (o.rec == Rec::Std || o.rec == Rec::StdBounds) ? (i.word & 0x400) : (i.word & 0x40);
             bool bounds = o.rec == Rec::StdBounds || o.rec == Rec::V128Bounds;

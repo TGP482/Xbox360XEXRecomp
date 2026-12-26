@@ -115,6 +115,7 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
             unknown_calls_ = true;
             step_.call = Step::Call::Hook;
         }
+        flushed_.reset();
         auto leave = [&](const Hook::Exit& x) {
             step_.returns = step_.returns || x.ret;
             return x.ret ? std::string("PPC_SPILL; return;") : Jump(va, x.to);

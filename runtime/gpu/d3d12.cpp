@@ -275,7 +275,8 @@ struct Target : TargetBase {
     bool drawn = false;       // since its last resolve
     bool waited = false;      // a draw into it was left out since then, its shaders still building
     uint64_t written = 0;     // steps_ at its last colour draw or clear
-    bool depth_bytes = false;  // a depth texture's bytes were drawn here, for the depth target at its place
+    // channels a depth texture's bytes were drawn to, for the depth target at its place: red is stencil, the rest depth
+    uint32_t depth_bytes = 0;
 };
 
 constexpr uint32_t kNoView = ~0u;
@@ -2052,7 +2053,7 @@ void D3D12Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
         L().cl->ClearDepthStencilView(Dsv(t.view), f, 1 - z, stencil, count, rects);
     } else if (flags & kClearColors) {
         t.written = steps_;
-        t.depth_bytes = false;
+        t.depth_bytes = 0;
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
         L().cl->ClearRenderTargetView(Rtv(t.view), held, count, rects);
@@ -2138,7 +2139,9 @@ void D3D12Backend::PutDepth(const State& s) {
     auto made = targets_.find(TargetMapKey(drawn, false, TargetWidth(s), key));
     if (made == targets_.end() || !made->second.depth_bytes) return;
     Target& bytes = made->second;
-    bytes.depth_bytes = false;
+    uint32_t drawn_channels = std::exchange(bytes.depth_bytes, 0);
+    bool puts_stencil = Bits(drawn_channels, 0, 1);
+    bool puts_depth = Bits(drawn_channels, 1, 3) == 7;
     Target* depth = DepthTarget(s, TargetHeight(s));
     if (!depth) return;
     ApplySpanClear(*depth);
@@ -2159,9 +2162,10 @@ void D3D12Backend::PutDepth(const State& s) {
     L().cl->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &area);
-    L().cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_STENCIL, 0, 0, 1, &area);
+    if (puts_stencil) L().cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_STENCIL, 0, 0, 1, &area);
     L().cl->OMSetStencilRef(0xFF);
     for (uint32_t pass = 0; pass < kPutDepthPasses; pass++) {
+        if (!(pass ? puts_stencil : puts_depth)) continue;
         ID3D12PipelineState* pso = EnsurePutDepthPipeline(pass);
         float opts[4] = {depth->scale, float(sf.format), pass ? float(pass - 1) : 0};
         if (pso) FullScreen(pso, views, opts, sizeof(opts));
@@ -3915,7 +3919,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     for (Target* t : bound.color) {
         if (t) t->written = steps_;
     }
-    if (bound.rt && PutsDepthBytes(s)) bound.rt->depth_bytes = true;
+    if (bound.rt && PutsDepthBytes(s)) bound.rt->depth_bytes |= Bits(s.Reg(kRbColorMask), 0, 4);
 
     DrawConstants c{};
     FillDrawConstants(s, bound, c);

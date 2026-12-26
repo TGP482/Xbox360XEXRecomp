@@ -469,6 +469,15 @@ bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out) {
     return true;
 }
 
+bool ReadGameFile(const std::string& console_path, uint64_t at, uint32_t size, std::vector<uint8_t>& out) {
+    Target t = Resolve(console_path, 0);
+    out.resize(size);
+    if (t.disc) return t.entry && !t.entry->dir && MountedDisc()->Read(*t.entry, at, out.data(), size) == size;
+    std::ifstream f(t.host, std::ios::binary);
+    f.seekg(std::streamoff(at));
+    return bool(f.read(reinterpret_cast<char*>(out.data()), std::streamsize(size)));
+}
+
 // exports
 
 namespace {

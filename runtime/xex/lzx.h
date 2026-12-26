@@ -11,4 +11,7 @@ bool LzxDecompress(const uint8_t* in, size_t size, uint32_t window, size_t out_s
 bool LzxDecompress(const uint8_t* in, size_t size, uint32_t window, const uint8_t* reference, size_t reference_size,
                    size_t out_size, std::vector<uint8_t>& out);
 
+// what a title packed with XMemCompress: LZX in chunks, each with its size
+bool XMemDecompress(const uint8_t* in, size_t size, size_t out_size, std::vector<uint8_t>& out);
+
 }  // namespace xex

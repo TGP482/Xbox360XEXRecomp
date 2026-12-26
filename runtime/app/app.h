@@ -141,6 +141,25 @@ bool AchievementPicture(uint32_t image, PictureCorners& out);  // false when the
 
 // ui_font.cpp: the game's own .ttf for ImGui, sized for the screen. At boot, before the pictures; none keeps ImGui's
 void LoadUiFont(std::vector<uint8_t> ttf);
+// a font the game keeps as a picture and a table of where its letters are
+struct PictureFont {
+    struct Letter {
+        uint16_t code;
+        uint16_t left;  // in the picture
+        uint16_t top;
+        uint16_t right;
+        uint16_t bottom;
+        int16_t before;  // room to its left
+        int16_t advance;
+    };
+    uint32_t width = 0;
+    std::vector<uint8_t> alpha;  // the picture, width bytes a row
+    float line = 0;              // a line's height in it
+    std::vector<Letter> letters;
+};
+void LoadUiFont(PictureFont font);
+void DrawUiFont();  // its letters into ImGui's texture, after everything that goes in it is added
+bool ReadLetterTable(const std::vector<uint8_t>& abc, PictureFont& font);  // the XDK font maker's .abc
 float PanelTextPixels(float screen_height);
 float PopupTextPixels(float screen_height);  // the achievement popup's name, the same with any font
 
@@ -202,6 +221,7 @@ struct GameInfo {
     bool (*sign_in)();
     bool (*message_box)(const xam::Prompt& box);  // guest thread: false when another screen is up
     std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none
+    PictureFont (*picture_font)();   // at boot: in place of font where the game has it as a picture, no letters for none
     WindowColours compiler_colours{};
     std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
     float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's

@@ -329,4 +329,23 @@ bool LzxDecompress(const uint8_t* in, size_t size, uint32_t window, const uint8_
     return true;
 }
 
+bool XMemDecompress(const uint8_t* in, size_t size, size_t out_size, std::vector<uint8_t>& out) {
+    constexpr uint32_t kWindow = 0x20000;
+    constexpr uint8_t kShortChunk = 0xFF;  // then the bytes it gives, when they are not a whole frame
+    std::vector<uint8_t> stream;
+    stream.reserve(size);
+    size_t at = 0;
+    while (at + 2 <= size) {
+        if (in[at] == kShortChunk) at += 3;
+        if (at + 2 > size) return false;
+        size_t chunk = size_t(in[at] << 8 | in[at + 1]);
+        at += 2;
+        if (!chunk) break;
+        if (at + chunk > size) return false;
+        stream.insert(stream.end(), in + at, in + at + chunk);
+        at += chunk;
+    }
+    return LzxDecompress(stream.data(), stream.size(), kWindow, out_size, out);
+}
+
 }  // namespace xex

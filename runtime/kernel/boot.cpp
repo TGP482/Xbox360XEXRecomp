@@ -109,7 +109,9 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     BindImportVariables(img);
     MountDefaults(game_dir, data_dir);
     if (app::kGame.font) app::LoadUiFont(app::kGame.font());
+    if (app::kGame.picture_font) app::LoadUiFont(app::kGame.picture_font());
     if (app::kGame.achievements) app::LoadAchievementPictures();
+    if (app::kGame.picture_font) app::DrawUiFont();
     if (!update.empty()) MountUpdate(package, data_dir);
     g_updated = !update.empty();
     xam::InstallContent(game_dir);

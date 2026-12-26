@@ -249,6 +249,8 @@ std::string QuerySymbolicLink(const std::string& link);
 std::string ResolvePath(const std::string& console_path, uint32_t root_handle);  // host path or empty
 const std::string& DataDir();  // the host folder the hard disk and saves live under
 bool ReadGameFile(const std::string& console_path, std::vector<uint8_t>& out);  // from a host folder or the disc image
+// size bytes of it from a position, false when it ends before them
+bool ReadGameFile(const std::string& console_path, uint64_t at, uint32_t size, std::vector<uint8_t>& out);
 
 // kernel variables the host keeps current, set up by boot
 void InitKernelData(const xex::Image& img);

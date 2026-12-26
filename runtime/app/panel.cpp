@@ -575,7 +575,10 @@ void ReadController() {
     bool front = GetForegroundWindow() == static_cast<HWND>(Window());
     input::Pad pad = front ? input::HeldOnAnyControllerPad() : input::Pad{};
     uint16_t held = pad.buttons;
-    if (g_screen == Screen::Profile) held |= StickAsDpad(pad);
+    uint16_t stick = StickAsDpad(pad);
+    // sideways it only moves over the keyboard, it steps no option
+    if (g_screen != Screen::Profile) stick &= input::kDpadUp | input::kDpadDown;
+    held |= stick;
     bool trigger = pad.left_trigger >= 0x80;
     g_trigger_pressed = trigger && !g_trigger_held && IsOpen();
     g_trigger_held = trigger;

@@ -30,6 +30,7 @@ struct Colors {
     ImVec4 tab_hovered{0.18f, 0.28f, 0.06f, 1.0f};
     ImVec4 button{0.17f, 0.17f, 0.18f, 1.0f};
     ImVec4 button_hovered{0.29f, 0.45f, 0.10f, 1.0f};
+    ImVec4 selected_text{};  // on the selected colour, left out it's text and the open tab's is heading
 };
 void SetColors(const Colors& colors);
 const Colors& GetColors();
@@ -52,6 +53,7 @@ void AddRows(const Rows& rows);
 
 // What a tab draws with
 
+const ImVec4& TextOn(bool selected);  // the text colour, on the selected colour or not
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
 bool ButtonRow(const char* label);                    // true when picked

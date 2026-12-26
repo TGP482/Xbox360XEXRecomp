@@ -620,6 +620,9 @@ void UpdateCursor() {
 
 constexpr float kValueEms = 16.0f;  // the value column's width
 
+// the last item has the selected colour, focused or under the mouse
+bool Lit() { return ImGui::IsItemFocused() || ImGui::IsItemHovered(); }
+
 // the last item's background when it is the focused row
 bool FillFocused() {
     if (!ImGui::IsItemFocused()) return false;
@@ -634,7 +637,7 @@ int FocusedStep() {
 }
 
 // the value centred between its arrows; a click on one is a step
-int ValueBlock(const RowBox& box, const char* value) {
+int ValueBlock(const RowBox& box, const char* value, const ImVec4& text) {
     const ImGuiStyle& style = ImGui::GetStyle();
     int step = 0;
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav | ImGuiItemFlags_ButtonRepeat, true);  // held arrows keep stepping
@@ -649,7 +652,7 @@ int ValueBlock(const RowBox& box, const char* value) {
     ImGui::PushClipRect(from, ImVec2(from.x + box.value_w, from.y + box.row_h), true);
     ImGui::SetCursorPos(ImVec2(value_x + std::max(pad, 0.0f), box.row_y));
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(value);
+    ImGui::TextColored(text, "%s", value);
     ImGui::PopClipRect();
     ImGui::SetCursorPos(ImVec2(value_x + box.value_w + style.ItemSpacing.x, box.row_y));
     if (ImGui::ArrowButton("##inc", ImGuiDir_Right)) step = 1;
@@ -712,7 +715,8 @@ void DrawTabs() {
         float w = (ImGui::GetContentRegionAvail().x - gaps) / float(count);
         for (int i = 0; i < count; i++) {
             ImGui::SetNextItemWidth(w);
-            ImGui::PushStyleColor(ImGuiCol_Text, i == g_page ? g_colors.heading : g_colors.text);
+            const ImVec4& open = g_colors.selected_text.w > 0 ? g_colors.selected_text : g_colors.heading;
+            ImGui::PushStyleColor(ImGuiCol_Text, i == g_page ? open : g_colors.text);
             ImGuiTabItemFlags select = step && i == g_page ? ImGuiTabItemFlags_SetSelected : 0;
             if (ImGui::BeginTabItem(PageTitle(i), nullptr, select)) {
                 if (!step) g_page = i;
@@ -794,6 +798,7 @@ int PushColors() {
         {ImGuiCol_Button, c.button}, {ImGuiCol_ButtonHovered, c.button_hovered},
         {ImGuiCol_ButtonActive, c.button_hovered}, {ImGuiCol_FrameBg, c.tab}, {ImGuiCol_FrameBgHovered, c.tab_hovered},
         {ImGuiCol_FrameBgActive, c.selected}, {ImGuiCol_ScrollbarGrab, c.selected},
+        {ImGuiCol_ScrollbarBg, ImVec4()},
         {ImGuiCol_ScrollbarGrabHovered, c.button_hovered}, {ImGuiCol_ScrollbarGrabActive, c.border},
         {ImGuiCol_Separator, c.line}, {ImGuiCol_NavHighlight, c.border}, {ImGuiCol_TextSelectedBg, c.button_hovered},
     };
@@ -930,6 +935,10 @@ void EndRow(const RowBox& box) {
     ImGui::Dummy(ImVec2(box.row_w, box.row_h));
 }
 
+const ImVec4& TextOn(bool selected) {
+    return selected && g_colors.selected_text.w > 0 ? g_colors.selected_text : g_colors.text;
+}
+
 void Section(const char* title) {
     float em = ImGui::GetFontSize();
     ImGui::Dummy(ImVec2(0, std::round(em * 0.5f)));
@@ -945,12 +954,15 @@ int OptionRow(const char* label, const char* value) {
     ImGui::PushID(label);
     int step = 0;
     ImGui::Selectable("##row", false, ImGuiSelectableFlags_AllowOverlap, ImVec2(box.row_w, box.row_h));
+    const ImVec4& text = TextOn(Lit());
     if (FillFocused()) {
         step = FocusedStep();
         g_on_option = true;
     }
+    ImGui::PushStyleColor(ImGuiCol_Text, text);
     RowLabel(box, label);
-    if (int clicked = ValueBlock(box, value)) step = clicked;
+    ImGui::PopStyleColor();
+    if (int clicked = ValueBlock(box, value, text)) step = clicked;
     ImGui::PopID();
     EndRow(box);
     return step;
@@ -960,8 +972,11 @@ bool ButtonRow(const char* label) {
     RowBox box = MeasureRow();
     ImGui::PushID(label);
     bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(box.row_w, box.row_h));
+    const ImVec4& text = TextOn(Lit());
     FillFocused();
+    ImGui::PushStyleColor(ImGuiCol_Text, text);
     RowLabel(box, label);
+    ImGui::PopStyleColor();
     ImGui::PopID();
     EndRow(box);
     return picked;

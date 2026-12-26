@@ -26,7 +26,9 @@ inline const char* RendererName(Renderer r) {
 }
 bool OnWine();  // or Proton
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
-inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
+// fps_cap, 0 unlimited
+inline constexpr uint32_t kFpsCapTitle = 1;    // the rate the title asks for, the refresh rate when not known
+inline constexpr uint32_t kFpsCapRefresh = 2;  // the monitor's refresh rate
 inline constexpr int kPorts = 4;
 // the console's language ids, as XGetLanguage returns them
 enum Language : uint32_t {
@@ -45,7 +47,7 @@ struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
-    uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    uint32_t fps_cap = kFpsCapTitle;
     bool fps_counter = false;        // drawn by the F10 panel, games with their own menu draw theirs
     uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
@@ -233,7 +235,7 @@ struct GameInfo {
     // the title draws half a pixel up and left, as Direct3D 9 on a PC wants, so its screen passes end on pixel edges
     bool half_pixel_offset;
     // true: locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting. false: never locked. Unset:
-    // locked until its own clock is seen to follow shorter frames (app/frame_rate.cpp)
+    // locked, the setting dimmed, until its own clock is seen to follow shorter frames (app/frame_rate.cpp)
     std::optional<bool> title_frame_rate;
     bool keyboard;  // the game's repo feeds it the keyboard and mouse, so INPUT DEVICES offers them
 };
@@ -243,6 +245,7 @@ const Release* FoundRelease();  // the release FindGame found, null for the game
 // sleeps out the rest of the frame for the fps cap; the rate the title asks Direct3D for, 0 when not known
 void Pace(uint32_t title_rate = 0);
 bool FrameRateLocked();  // the title keeps its own rate, the fps cap is not used
+uint32_t FpsCap();       // the cap in use: frames a second, 0 or kFpsCapRefresh
 // each Swap: waits while the window is in the background or minimized, with the guest's clocks and sound stopped
 void WaitWhileUnfocused();
 

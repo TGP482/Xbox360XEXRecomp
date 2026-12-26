@@ -43,9 +43,9 @@ constexpr double kShorter = 0.9;   // of the game's own frame, else something el
 constexpr auto kStepLimit = std::chrono::seconds(5);
 // frame lengths tried, the longer ones first as they are safe for any game
 constexpr double kSteps[] = {1.25, 1, 1.5, 0.8, 0.4};
-constexpr uint32_t kTries[] = {300, 900, 1800, 3600, 7200};  // Swaps a try starts at, as intros may run another loop
+constexpr uint32_t kTries[] = {60, 300, 900, 1800, 3600, 7200};  // Swaps a try starts at, intros may run another loop
 
-std::atomic<bool> g_title_asks{false};
+std::atomic<uint32_t> g_title_rate{0};  // what the title asks Direct3D for, 0 when not known
 std::atomic<bool> g_free{false};
 std::atomic<double> g_step{0};  // the frame length a try holds, seconds, 0 for none
 std::mutex g_frames_lock;
@@ -186,14 +186,19 @@ void NoteFrame() {
 
 }  // namespace
 
-bool FrameRateLocked() { return kGame.title_frame_rate.value_or(g_title_asks && !g_free); }
+bool FrameRateLocked() { return kGame.title_frame_rate.value_or(g_title_rate && !g_free); }
+
+uint32_t FpsCap() {
+    uint32_t cap = Get().fps_cap;
+    if (g_title_rate && (FrameRateLocked() || cap == kFpsCapTitle)) return g_title_rate;
+    return cap == kFpsCapTitle ? kFpsCapRefresh : cap;
+}
 
 void Pace(uint32_t title_rate) {
     static Clock::time_point next = Clock::now();
-    g_title_asks = title_rate != 0;
-    uint32_t cap = Get().fps_cap;
+    g_title_rate = title_rate;
+    uint32_t cap = FpsCap();
     if (cap == kFpsCapRefresh) cap = RefreshRate();
-    if (title_rate && FrameRateLocked()) cap = title_rate;
     std::chrono::nanoseconds period(cap ? 1000000000ull / cap : 0);
     if (double step = g_step) period = std::chrono::nanoseconds(int64_t(step * 1e9));
     auto now = Clock::now();

@@ -377,7 +377,10 @@ void Step(RowId id, int step, Settings& s) {
             s.render_percent = uint32_t(StepRange(int(s.render_percent), kRenderMin, kRenderMax, kRenderStep, step));
             break;
         case RowId::ColourBlind: s.colour_blind = uint32_t(Wrap(int(s.colour_blind), step, 4)); break;
-        case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
+        case RowId::MaxFps:
+            s.fps_cap = FpsCap();
+            StepTable(kFpsCaps, s.fps_cap, step);
+            break;
         case RowId::Msaa: StepTable(kMsaaValues, s.msaa, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
         case RowId::Language: StepLanguage(s, step); break;
@@ -429,7 +432,7 @@ std::string Text(RowId id, Settings& s) {
     switch (id) {
         case RowId::RenderResolution: return RenderText(s);
         case RowId::ColourBlind: return kColourBlindNames[std::min(s.colour_blind, 3u)];
-        case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
+        case RowId::MaxFps: return FpsCapText(FpsCap());
         case RowId::Msaa: return kMsaaNames[NearestIndex(kMsaaValues, s.msaa)];
         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
         case RowId::Language: return LanguageText(s.language);
@@ -506,13 +509,14 @@ void RestoreDefaults() {
 bool Greyed(RowId id) {
     if (id == RowId::Renderer) return !RendererChoice();
     if (id == RowId::HdrOutput) return !gpu::HdrOn();
+    if (id == RowId::MaxFps) return FrameRateLocked();
     return id == RowId::DumpFormat && !Get().dump_textures;
 }
 
-// left out where the game colours the frame itself, keeps its own frame rate, has one language or no voice chat
+// left out where the game colours the frame itself, has a fixed frame rate, one language or no voice chat
 bool Hidden(RowId id) {
     if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
-    if (id == RowId::MaxFps) return FrameRateLocked();
+    if (id == RowId::MaxFps) return kGame.title_frame_rate.value_or(false);
     if (id == RowId::Language) return Languages().size() < 2;
     return (id == RowId::Microphone || id == RowId::PushToTalk) && !kGame.talk_key;
 }

@@ -571,7 +571,8 @@ struct KeptVertices {
     uint64_t end = 0;
     uint64_t epoch = 0;
     uint64_t offset = 0;  // in the upload ring
-    // a stream read at computed indices is copied to the end of its buffer, so draws starting further in share it
+    // a stream read at computed indices is copied to the end of its buffer: draws starting further in share it
+    // while it is watched and unwritten
     const uint8_t* tail = nullptr;
     // a big one stays kept past passing fences while its watched pages go unwritten
     const ID3D12Resource* chunk = nullptr;
@@ -3295,7 +3296,8 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::UploadStreams(const DrawArgs& a, const S
                                           : L().kept_vertices[KeptSlot(sf.data, first, end)];
             bool range = anywhere ? kept.tail == tail && kept.data <= from
                                   : !kept.tail && kept.data == sf.data && kept.first == first && kept.end == end;
-            bool same = range && kept.epoch == L().upload_epoch;
+            // the title may write past an earlier draw's data with no fence, so one starting further in is copied anew
+            bool same = range && kept.epoch == L().upload_epoch && (!anywhere || kept.data == from);
             bool held = range && kept.chunk == L().vertex_chunk && kept.frame == frame_ && Unwritten(kept);
             if (a.fenced && (same || held)) {
                 if (held) kept.rewrites = 0;

@@ -52,6 +52,8 @@ const char* g_hint = "";
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
+constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
+const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
 const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
@@ -84,6 +86,7 @@ enum class RowId {
     FpsCounter,
     ColourBlind,
     Renderer,
+    Msaa,
     Aniso,
     PauseOnFocusLoss,
     AchievementNotification,
@@ -118,6 +121,7 @@ constexpr Row kRows[] = {
     {RowId::ColourBlind, "COLOUR BLIND MODE"},
     {RowId::Heading, "GRAPHICS"},
     {RowId::Renderer, "RENDERER"},
+    {RowId::Msaa, "MSAA"},
     {RowId::Aniso, "ANISOTROPIC FILTERING"},
     {RowId::Heading, "GENERAL"},
     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
@@ -374,6 +378,7 @@ void Step(RowId id, int step, Settings& s) {
             break;
         case RowId::ColourBlind: s.colour_blind = uint32_t(Wrap(int(s.colour_blind), step, 4)); break;
         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
+        case RowId::Msaa: StepTable(kMsaaValues, s.msaa, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
         case RowId::Language: StepLanguage(s, step); break;
         case RowId::Microphone: StepMicrophone(s, step); break;
@@ -425,6 +430,7 @@ std::string Text(RowId id, Settings& s) {
         case RowId::RenderResolution: return RenderText(s);
         case RowId::ColourBlind: return kColourBlindNames[std::min(s.colour_blind, 3u)];
         case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
+        case RowId::Msaa: return kMsaaNames[NearestIndex(kMsaaValues, s.msaa)];
         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
         case RowId::Language: return LanguageText(s.language);
         case RowId::Microphone: return s.microphone.empty() ? "SYSTEM DEFAULT" : s.microphone;

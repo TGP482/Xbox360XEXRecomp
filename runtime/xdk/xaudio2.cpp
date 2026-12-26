@@ -1285,8 +1285,7 @@ uint64_t FlushSourceBuffers(PPCContext& ctx, const Args& a) {
     uint64_t hr = WithSource(a[0], [&](Voice& v) {
         for (Buffer& b : v.buffers) {
             bool held = b.started || (v.xma && &b == &v.buffers.front());
-            // the early library's voice plays what it has on until the pass that sees it stopped
-            b.flushed = !held || !(kEarly && (!v.xma || b.read) ? v.runs : v.started);
+            b.flushed = !held || !v.started;
         }
         if (kEarly && v.xma) now = g_voices[v.object];
         return kOk;
@@ -1325,12 +1324,12 @@ uint64_t GetState(PPCContext&, const Args& a) {
     uint32_t out = a[1];
     uint32_t flags = kStateNoFlags ? 0 : a[2];
     return WithSource(a[0], [&](Voice& v) {
-        // the early library names the buffer its XMA unit reads
+        // the early library names the buffer its XMA unit reads, and the last one until it takes the next
         auto now = kEarly ? Unread(v) : v.buffers.begin();
+        if (kEarly && now != v.buffers.begin() && (now == v.buffers.end() || !now->started)) --now;
         uint32_t context = now == v.buffers.end() ? 0 : now->context;
         W32(out + kStateContext, kEarly && !v.xma ? v.context : context);
-        auto gone = [&](const Buffer& b) { return kEarly && b.flushed && !v.runs; };
-        W32(out + kStateQueued, uint32_t(v.buffers.size() - std::count_if(v.buffers.begin(), v.buffers.end(), gone)));
+        W32(out + kStateQueued, uint32_t(v.buffers.size()));
         if (flags & kNoSamplesPlayed) return kOk;
         W32(out + kStateSamples, uint32_t(v.played >> 32));
         W32(out + kStateSamples + 4, uint32_t(v.played));
@@ -2157,10 +2156,10 @@ bool Rests(Voice& v) {
 }
 
 // where the queue's first or last buffer is one of the flushed, what their callbacks submit goes too, unless the XMA
-// unit takes it
+// unit takes it, which it does not in the early library
 void EndFlushed(Pass& pass, Voice& v) {
     auto flushed = [](const Buffer& b) { return b.flushed; };
-    bool all = !v.buffers.empty() && (v.buffers.front().flushed || v.buffers.back().flushed) && !v.xma;
+    bool all = !v.buffers.empty() && (v.buffers.front().flushed || v.buffers.back().flushed) && (kEarly || !v.xma);
     for (;;) {
         // those the XMA unit is through with go last, but not in the early library
         auto b = std::find_if(v.buffers.begin(), v.buffers.end(), [](const Buffer& k) { return k.flushed && !k.read; });

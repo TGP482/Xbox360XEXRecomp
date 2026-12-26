@@ -107,6 +107,11 @@ struct Command {
     std::shared_ptr<Gate> gate;  // Job: opens before it runs, null for none
 };
 
+struct EndedQuery {
+    uint32_t query;
+    uint64_t ended;  // its EndQuery's seq
+};
+
 const uint8_t* Bank(const State& s, uint32_t b) {
     const uint8_t* regs = reinterpret_cast<const uint8_t*>(s.regs);
     const uint8_t* from[kBankCount] = {regs, s.consts, s.bools, s.loops, s.fetch};
@@ -534,7 +539,7 @@ public:
         ended_[query % kQuerySlots] = seq;
         open_[query % kQuerySlots] = false;
     }
-    // pending until the render thread answered a poll of the ended query, which the title queues and never waits on;
+    // pending until the render thread answered, after a present or for a poll the title queues and never waits on;
     // a title polling again without drawing still gets its end and poll run
     bool QueryResult(uint32_t query, uint32_t& samples) override {
         uint32_t slot = query % kQuerySlots;
@@ -741,6 +746,7 @@ private:
         Run([&ran](Backend&, uint64_t) { ran.set_value(); });
         ran.get_future().wait();
         AnswerQueries();
+        unanswered_.clear();
         inner_.reset();
     }
 
@@ -860,10 +866,15 @@ private:
                 if (c.capture) g_capture = true;
                 inner_->Present(c.front);
                 if (c.capture) g_capture = false;  // a renderer without a capture leaves it
+                // a title that polls only its oldest query each frame would never catch up on polls alone
+                std::erase_if(unanswered_, [&](const EndedQuery& q) { return Answer(q); });
                 break;
             case Op::BeginQuery: inner_->BeginQuery(c.query); break;
-            case Op::EndQuery: inner_->EndQuery(c.query); break;
-            case Op::Poll: Answer(c); break;
+            case Op::EndQuery:
+                inner_->EndQuery(c.query);
+                unanswered_.push_back({c.query, c.seq});
+                break;
+            case Op::Poll: Answer({c.query, c.ended}); break;
             case Op::Signal:
                 fences_.fetch_add(1, std::memory_order_release);
                 PassFence(c.where, c.value);
@@ -933,18 +944,19 @@ private:
         ran_.store(kept_last_, std::memory_order_release);
     }
 
-    // the renderer's result of a poll, kept for the title unless the query began again since
-    void Answer(const Command& c) {
+    // the renderer's result kept for the title, unless the query began again since. False while the GPU counts
+    bool Answer(const EndedQuery& q) {
         uint32_t samples = 0;
         // a lost GPU never answers, and a title waiting for it would never present, where the next renderer starts
-        bool done = inner_->QueryResult(c.query, samples) || inner_->Lost();
-        uint32_t slot = c.query % kQuerySlots;
+        bool done = inner_->QueryResult(q.query, samples) || inner_->Lost();
+        uint32_t slot = q.query % kQuerySlots;
         std::lock_guard lock(queue_lock_);
-        if (ended_[slot] != c.ended) return;
+        if (ended_[slot] != q.ended) return true;
         polled_[slot] = kNotEnded;
-        if (!done) return;
-        answered_[slot] = c.ended;
+        if (!done) return false;
+        answered_[slot] = q.ended;
         answers_[slot] = samples + carried_[slot];
+        return true;
     }
 
     // one lock per batch: the last one finished, the next one taken
@@ -1025,6 +1037,7 @@ private:
     std::vector<Kept> kept_ = std::vector<Kept>(kBatchDraws);
     size_t kept_count_ = 0;
     uint64_t kept_last_ = 0;  // seq of the last kept draw
+    std::vector<EndedQuery> unanswered_;  // the render thread's
     std::thread thread_;
     std::mutex queue_lock_;  // the rest below
     std::condition_variable ready_;

@@ -40,9 +40,10 @@ namespace app::panel {
 namespace {
 
 // what the panel shows, the console's screens in place of the settings
-enum class Screen { Settings, Achievements, Profile, Message };
+enum class Screen { Settings, Achievements, Profile, Text, Message };
 std::atomic<bool> g_open{false};
 std::atomic<Screen> g_screen{Screen::Settings};
+bool OnKeyboard() { return g_screen == Screen::Profile || g_screen == Screen::Text; }
 std::atomic<bool> g_confirming{false};  // Defaults is asking first
 Colors g_colors;
 std::vector<Tab> g_tabs;
@@ -577,7 +578,7 @@ void ReadController() {
     uint16_t held = pad.buttons;
     uint16_t stick = StickAsDpad(pad);
     // sideways it only moves over the keyboard, it steps no option
-    if (g_screen != Screen::Profile) stick &= input::kDpadUp | input::kDpadDown;
+    if (!OnKeyboard()) stick &= input::kDpadUp | input::kDpadDown;
     held |= stick;
     bool trigger = pad.left_trigger >= 0x80;
     g_trigger_pressed = trigger && !g_trigger_held && IsOpen();
@@ -1121,7 +1122,7 @@ void DrawAchievements() {
     DrawConfirm({"Lock all achievements again? This can't be undone.", LockAll, true});
 }
 
-// The profile's name and its keyboard, with the Xbox's layout and buttons
+// The keyboard, with the Xbox's layout and buttons: for the profile's name and any text the title asks for
 
 enum class KeyAction { Type, Space, Symbols, Shift, Left, Right, Erase, Done };
 struct Key {
@@ -1151,13 +1152,35 @@ constexpr int kKeyColumns = 12;
 constexpr int kKeyRows = 5;
 
 enum class Shift { Off, Once, Locked };
-std::string g_name;
+xam::TextPrompt g_ask;   // the title's
+bool g_done = false;     // not backed out
+std::wstring g_typed;
+size_t g_most = 0;       // letters
+bool g_ascii = false;    // no others
+float g_scroll = 0;      // pixels, of a text wider than its bar
 size_t g_caret = 0;
 size_t g_mark = 0;  // where the selection starts, the caret when there is none
 Shift g_shift = Shift::Once;
 bool g_symbols = false;
 int g_key_column = 1;
 int g_key_row = 0;
+
+std::string Utf8(std::wstring_view text) {
+    std::string out;
+    char letter[5];
+    for (wchar_t c : text) out += ImTextCharToUtf8(letter, c);
+    return out;
+}
+
+std::wstring FromUtf8(const char* text) {
+    std::wstring out;
+    while (*text) {
+        unsigned int c = 0;
+        text += ImTextCharFromUtf8(&c, text, nullptr);
+        out += wchar_t(c);
+    }
+    return out;
+}
 
 // what types comes out as capitals: the PC's own Shift and Caps Lock count while its keyboard is used
 bool Capitals() {
@@ -1167,13 +1190,17 @@ bool Capitals() {
 // a word starts with a capital on a controller, as on the console
 void UpdateShift() {
     if (g_shift == Shift::Locked) return;
-    bool start = g_caret == 0 || g_name[g_caret - 1] == ' ';
+    bool start = g_caret == 0 || g_typed[g_caret - 1] == ' ';
     g_shift = start && g_controller ? Shift::Once : Shift::Off;
 }
 
-void AskForName(const std::string& name) {
-    g_name = name.substr(0, xam::kMaxGamertag);
-    g_caret = g_name.size();
+void StartTyping(const std::wstring& text, size_t most, bool ascii) {
+    g_typed = text.substr(0, most);
+    g_most = most;
+    g_ascii = ascii;
+    g_done = false;
+    g_scroll = 0;
+    g_caret = g_typed.size();
     g_mark = g_caret;
     g_shift = Shift::Off;
     UpdateShift();
@@ -1214,14 +1241,14 @@ void MoveCaret(size_t to, bool select) {
 
 void SelectAll() {
     g_mark = 0;
-    g_caret = g_name.size();
+    g_caret = g_typed.size();
 }
 
 // a selection is left at the side stepped to
 void StepCaret(int step, bool select) {
     size_t to = g_caret;
     if (g_mark != g_caret && !select) to = step < 0 ? std::min(g_mark, g_caret) : std::max(g_mark, g_caret);
-    else if (step < 0 ? to > 0 : to < g_name.size()) to += size_t(step);
+    else if (step < 0 ? to > 0 : to < g_typed.size()) to += size_t(step);
     MoveCaret(to, select);
 }
 
@@ -1229,7 +1256,7 @@ void StepCaret(int step, bool select) {
 void EraseAt(size_t letters) {
     size_t from = std::min(g_mark, g_caret);
     if (g_mark != g_caret) letters = std::max(g_mark, g_caret) - from;
-    g_name.erase(from, letters);
+    g_typed.erase(from, letters);
     MoveCaret(from, false);
     UpdateShift();
 }
@@ -1239,32 +1266,40 @@ void Erase() {
     EraseAt(0);
 }
 
-void Type(char c) {
+void Type(wchar_t c) {
+    bool control = c < ' ' || (c > '~' && c < 0xA0);
+    if (control || (g_ascii && c > '~')) return;
     if (g_mark != g_caret) EraseAt(0);
-    if (g_name.size() >= xam::kMaxGamertag || (c == ' ' && g_caret == 0)) return;
-    g_name.insert(g_caret, 1, c);
+    bool leads = c == ' ' && g_caret == 0 && g_screen == Screen::Profile;
+    if (g_typed.size() >= g_most || leads) return;
+    g_typed.insert(g_caret, 1, c);
     MoveCaret(g_caret + 1, false);
     UpdateShift();
 }
 
-void SaveName() {
-    g_name.erase(0, g_name.find_first_not_of(' '));
-    g_name.erase(g_name.find_last_not_of(' ') + 1);
-    if (g_name.empty()) return;
-    xam::SignIn(g_name);
+bool NameMissing() { return g_screen == Screen::Profile && g_typed.empty(); }
+
+void FinishTyping() {
+    if (g_screen == Screen::Profile) {
+        g_typed.erase(0, g_typed.find_first_not_of(' '));
+        g_typed.erase(g_typed.find_last_not_of(' ') + 1);
+        if (g_typed.empty()) return;
+        xam::SignIn(Utf8(g_typed));
+    }
+    g_done = true;
     Toggle();
 }
 
 void PressKey(const Key& key) {
     switch (key.action) {
-        case KeyAction::Type: Type(key.c); break;
+        case KeyAction::Type: Type(wchar_t(key.c)); break;
         case KeyAction::Space: Type(' '); break;
         case KeyAction::Symbols: g_symbols = !g_symbols; break;
         case KeyAction::Shift: g_shift = Shift((int(g_shift) + 1) % 3); break;
         case KeyAction::Left: StepCaret(-1, false); break;
         case KeyAction::Right: StepCaret(1, false); break;
         case KeyAction::Erase: Erase(); break;
-        case KeyAction::Done: SaveName(); break;
+        case KeyAction::Done: FinishTyping(); break;
     }
 }
 
@@ -1318,7 +1353,7 @@ bool DrawKey(const Key& key, bool lit) {
     ImVec2 origin = ImGui::GetCursorPos();
     ImRect box = KeyBox(key);
     bool on = key.action == KeyAction::Shift && Capitals();
-    ImGui::BeginDisabled(key.action == KeyAction::Done && g_name.empty());
+    ImGui::BeginDisabled(key.action == KeyAction::Done && NameMissing());
     ImGui::SetCursorPos(ImVec2(origin.x + box.Min.x, origin.y + box.Min.y));
     ImGui::PushID(key.row * kKeyColumns + key.column);
     ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, Repeats(key));
@@ -1367,27 +1402,23 @@ void DrawKeys() {
 
 std::string Selected() {
     size_t from = std::min(g_mark, g_caret);
-    return g_name.substr(from, std::max(g_mark, g_caret) - from);
+    return Utf8(g_typed.substr(from, std::max(g_mark, g_caret) - from));
 }
 
 void Paste() {
     const char* text = ImGui::GetClipboardText();
-    for (; text && *text; text++) {
-        if (*text >= ' ' && *text <= '~') Type(*text);
-    }
+    for (wchar_t c : FromUtf8(text ? text : "")) Type(c);
 }
 
 // the PC's keyboard types and edits as in any text box
 void ReadTyping() {
-    for (ImWchar c : ImGui::GetIO().InputQueueCharacters) {
-        if (c >= ' ' && c <= '~') Type(char(c));
-    }
+    for (ImWchar c : ImGui::GetIO().InputQueueCharacters) Type(c);
     if (g_controller) return;
     bool select = ImGui::GetIO().KeyShift;
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) StepCaret(-1, select);
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) StepCaret(1, select);
     if (ImGui::IsKeyPressed(ImGuiKey_Home)) MoveCaret(0, select);
-    if (ImGui::IsKeyPressed(ImGuiKey_End)) MoveCaret(g_name.size(), select);
+    if (ImGui::IsKeyPressed(ImGuiKey_End)) MoveCaret(g_typed.size(), select);
     if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) Erase();
     if (ImGui::IsKeyPressed(ImGuiKey_Delete)) EraseAt(1);
     if (!ImGui::GetIO().KeyCtrl) return;
@@ -1400,16 +1431,16 @@ void ReadTyping() {
 }
 
 // the first letters' width
-float WidthTo(size_t letter) { return ImGui::CalcTextSize(g_name.c_str(), g_name.c_str() + letter).x; }
+float WidthTo(size_t letter) { return ImGui::CalcTextSize(Utf8(g_typed.substr(0, letter)).c_str()).x; }
 
 // a click puts the caret there, a drag selects and a double click selects it all
-void PointAtName(ImVec2 size, float left) {
-    ImGui::InvisibleButton("##name", size);
+void PointAtText(ImVec2 size, float left) {
+    ImGui::InvisibleButton("##text", size);
     if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
     if (!ImGui::IsItemActive()) return;
     size_t at = 0;
     float mouse = ImGui::GetIO().MousePos.x - left;
-    while (at < g_name.size() && mouse > (WidthTo(at) + WidthTo(at + 1)) * 0.5f) at++;
+    while (at < g_typed.size() && mouse > (WidthTo(at) + WidthTo(at + 1)) * 0.5f) at++;
     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         SelectAll();
     } else if (ImGui::IsItemActivated()) {
@@ -1419,32 +1450,56 @@ void PointAtName(ImVec2 size, float left) {
     }
 }
 
+// a text wider than room moves along with the caret
+void ScrollToCaret(float room, float caret_width) {
+    float caret = WidthTo(g_caret) + caret_width;
+    float end = std::max(room, WidthTo(g_typed.size()) + caret_width);
+    g_scroll = std::clamp(g_scroll, caret - room, caret - caret_width);
+    g_scroll = std::clamp(g_scroll, 0.0f, end - room);
+}
+
 // on a bar like the settings' tabs
-void DrawName(float width) {
+void DrawTyped(float width) {
+    constexpr float kCaretWidth = 2;
     float em = ImGui::GetFontSize();
     float height = ImGui::GetFrameHeight();
     float inset = ImGui::GetStyle().ItemInnerSpacing.x;
     ImVec2 at = ImGui::GetCursorScreenPos();
-    float x = at.x + inset;
+    float left = at.x + inset;
     float y = at.y + ImGui::GetStyle().FramePadding.y;
-    PointAtName(ImVec2(width, height), x);
+    PointAtText(ImVec2(width, height), left - g_scroll);
+    std::string count = std::to_string(g_typed.size()) + " / " + std::to_string(g_most);
+    float room = std::floor(width - inset * 2 - em - ImGui::CalcTextSize(count.c_str()).x);
+    ScrollToCaret(room, kCaretWidth);
+    float x = left - g_scroll;
     ImU32 text = ImGui::GetColorU32(TextOn(true));
     ImDrawList& draw = *ImGui::GetWindowDrawList();
     draw.AddRectFilled(at, ImVec2(at.x + width, at.y + height), ImGui::GetColorU32(g_colors.selected));
+    DrawTextLeftOf(at.x + width - inset, y, count, text);
+    draw.PushClipRect(ImVec2(left, at.y), ImVec2(left + room, at.y + height), true);
     ImVec2 from(x + WidthTo(std::min(g_mark, g_caret)), y);
     ImVec2 to(x + WidthTo(std::max(g_mark, g_caret)), y + em);
     ImVec4 marked = g_colors.heading;
     marked.w = 0.5f;
     if (g_mark != g_caret) draw.AddRectFilled(from, to, ImGui::GetColorU32(marked));
-    draw.AddText(ImVec2(x, y), text, g_name.c_str());
+    draw.AddText(ImVec2(x, y), text, Utf8(g_typed).c_str());
     float caret = std::round(x + WidthTo(g_caret));
     bool shown = std::fmod(ImGui::GetTime(), 1.0) < 0.5;
-    if (shown) draw.AddRectFilled(ImVec2(caret, y), ImVec2(caret + 2, y + em), text);
-    std::string count = std::to_string(g_name.size()) + " / " + std::to_string(xam::kMaxGamertag);
-    DrawTextLeftOf(at.x + width - inset, y, count, text);
+    if (shown) draw.AddRectFilled(ImVec2(caret, y), ImVec2(caret + kCaretWidth, y + em), text);
+    draw.PopClipRect();
 }
 
-void DrawProfile() {
+// the title's own words for what it wants
+void DrawAsked(float width) {
+    if (!g_ask.title.empty()) DrawTitle(g_ask.title.c_str());
+    if (g_ask.text.empty()) return;
+    if (ImGui::CalcTextSize(g_ask.text.c_str()).x <= width) return DrawTitle(g_ask.text.c_str());
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    ImGui::TextUnformatted(g_ask.text.c_str());
+    ImGui::PopTextWrapPos();
+}
+
+void DrawKeyboard() {
     static bool controller = false;
     if (controller != g_controller) UpdateShift();
     controller = g_controller;
@@ -1453,15 +1508,16 @@ void DrawProfile() {
     g_focus_first = false;
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // MoveKey does it
     ReadTyping();
-    DrawTitle("PROFILE NAME");
-    DrawName(size.x);
+    if (g_screen == Screen::Profile) DrawTitle("PROFILE NAME");
+    else DrawAsked(size.x);
+    DrawTyped(size.x);
     ImGui::Dummy(ImVec2(0, std::round(ImGui::GetFontSize() * 0.2f)));
     DrawKeys();
     ImGui::Dummy(size);
     ImGui::PopItemFlag();
     ImGui::GetCurrentContext()->NavId = 0;  // or a typed space presses the button clicked last
     if (!IsOpen()) return;  // Done was pressed
-    if (enter) SaveName();
+    if (enter) FinishTyping();
     else if (Pressed(input::kB)) Toggle();
 }
 
@@ -1585,10 +1641,10 @@ void DrawPopup() {
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
-    constexpr const char* kWindows[] = {"##settings", "##achievements", "##profile", "##message"};
+    constexpr const char* kWindows[] = {"##settings", "##achievements", "##profile", "##text", "##message"};
     Screen screen = g_screen;
     ImVec2 size(em * 50, em * 32);
-    if (screen == Screen::Profile) size = ImVec2();  // 0 fits what is in it
+    if (OnKeyboard()) size = ImVec2();  // 0 fits what is in it
     if (screen == Screen::Message) size = ImVec2(em * 30, 0);
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
@@ -1603,7 +1659,8 @@ void DrawPanel() {
         switch (screen) {
             case Screen::Settings: DrawSettings(); break;
             case Screen::Achievements: DrawAchievements(); break;
-            case Screen::Profile: DrawProfile(); break;
+            case Screen::Profile:
+            case Screen::Text: DrawKeyboard(); break;
             case Screen::Message: DrawMessage(); break;
         }
     }
@@ -1729,6 +1786,7 @@ void Toggle() {
     Screen closed = g_screen.exchange(Screen::Settings);
     if (closed != Screen::Settings) xam::UiClosed();
     if (closed == Screen::Message) xam::AnswerPrompt(g_message, g_answer);
+    if (closed == Screen::Text) xam::AnswerText(g_ask, g_done ? &g_typed : nullptr);
 }
 
 bool ShowAchievements() { return Open(Screen::Achievements); }
@@ -1736,7 +1794,16 @@ bool ShowAchievements() { return Open(Screen::Achievements); }
 bool ShowSignIn() {
     std::lock_guard lock(UiLock());
     if (!Open(Screen::Profile)) return false;
-    AskForName(Get().gamertag);
+    StartTyping(FromUtf8(Get().gamertag.c_str()), xam::kMaxGamertag, true);
+    return true;
+}
+
+bool ShowKeyboard(const xam::TextPrompt& ask) {
+    std::lock_guard lock(UiLock());
+    if (!Open(Screen::Text)) return false;
+    g_ask = ask;
+    StartTyping(ask.start, ask.most, ask.ascii);
+    if (ask.selected) SelectAll();
     return true;
 }
 

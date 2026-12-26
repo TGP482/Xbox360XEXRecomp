@@ -11,6 +11,7 @@ struct Pad;
 }
 namespace xam {
 struct Prompt;
+struct TextPrompt;
 }
 
 // the host side: window, settings
@@ -220,6 +221,7 @@ struct GameInfo {
     // guest thread: asks for the profile's name, false when it can't. With it nobody is signed in until there is one
     bool (*sign_in)();
     bool (*message_box)(const xam::Prompt& box);  // guest thread: false when another screen is up
+    bool (*type_text)(const xam::TextPrompt& ask);  // the same for text it wants typed
     std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none
     PictureFont (*picture_font)();   // at boot: in place of font where the game has it as a picture, no letters for none
     WindowColours compiler_colours{};

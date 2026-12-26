@@ -24,6 +24,19 @@ struct Prompt {
 };
 void AnswerPrompt(const Prompt& box, int button);  // any thread
 
+struct TextPrompt {
+    std::string title;
+    std::string text;       // what it's for
+    std::wstring start;     // there before anything is typed
+    size_t most = 0;        // letters the title has room for
+    bool selected = false;  // start goes with the first letter typed
+    bool ascii = false;     // a gamertag has no other letters
+    uint32_t result = 0;
+    uint32_t overlapped = 0;
+    std::shared_ptr<kernel::Thread> thread;
+};
+void AnswerText(const TextPrompt& ask, const std::wstring* typed);  // any thread, null when backed out
+
 constexpr size_t kMaxGamertag = 15;
 std::string Gamertag();                 // the profile's name, "Player" until it has one
 void SignIn(const std::string& name);  // any thread: saves the name and tells the title

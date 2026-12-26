@@ -65,6 +65,19 @@ void AnswerPrompt(const Prompt& box, int button) {
     Finish(box.thread.get(), box.overlapped, result, 0, result);
 }
 
+void WriteText(const TextPrompt& ask, const std::wstring& text) {
+    size_t length = std::min(text.size(), ask.most);
+    for (size_t i = 0; i < length; i++) W16(ask.result + uint32_t(i) * 2, uint16_t(text[i]));
+    W16(ask.result + uint32_t(length) * 2, 0);
+}
+
+void AnswerText(const TextPrompt& ask, const std::wstring* typed) {
+    LOGR("keyboard: %s, %s", ask.title.c_str(), typed ? "answered" : "backed out");
+    uint32_t result = typed ? kErrorSuccess : kErrorCancelled;
+    if (typed) WriteText(ask, *typed);
+    Finish(ask.thread.get(), ask.overlapped, result, 0, result);
+}
+
 uint32_t NewEnumerator(std::shared_ptr<Enumerator> e) { return NewHandle(std::move(e)); }
 
 }  // namespace xam
@@ -453,18 +466,6 @@ XAM_EXPORT(0x2CE, XamShowFriendRequestUI) {
     return kErrorSuccess;
 }
 
-// (user, flags, default text, title, description, result, result length, overlapped): the default text
-XAM_EXPORT(0x2C1, XamShowKeyboardUI) {
-    ShowUi();
-    uint32_t n = 0;
-    while (a[2] && n + 1 < a[6] && R16(a[2] + n * 2)) {
-        W16(a[5] + n * 2, R16(a[2] + n * 2));
-        n++;
-    }
-    if (a[6]) W16(a[5] + n * 2, 0);
-    return Complete(a[7], kErrorSuccess);
-}
-
 // (user, content type, content flags, bytes requested, device out, overlapped): the hard disk
 XAM_EXPORT(0x2CB, XamShowDeviceSelectorUI) {
     constexpr uint32_t kHardDisk = 1;
@@ -475,10 +476,15 @@ XAM_EXPORT(0x2CB, XamShowDeviceSelectorUI) {
 
 namespace {
 
-// as UTF-8
-std::string ReadWideText(uint32_t va) {
+std::wstring ReadWide(uint32_t va) {
     std::wstring wide;
     for (uint32_t i = 0; va && i < 1024 && R16(va + i * 2); i++) wide += wchar_t(R16(va + i * 2));
+    return wide;
+}
+
+// as UTF-8
+std::string ReadWideText(uint32_t va) {
+    std::wstring wide = ReadWide(va);
     if (wide.empty()) return "";
     int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), nullptr, 0, nullptr, nullptr);
     std::string text(size_t(length), '\0');
@@ -498,6 +504,12 @@ Prompt ReadPrompt(const Args& a, uint32_t result, uint32_t overlapped) {
     return box;
 }
 
+// until the player answers
+void SetPending(uint32_t overlapped) {
+    W32(overlapped + kResult, kErrorIoPending);
+    if (ObjectRef e = FromHandle(R32(overlapped + kEvent))) ResetEvent(*e);
+}
+
 // answered with its first pick
 uint32_t PickFocused(const Prompt& box) {
     ShowUi();
@@ -515,13 +527,35 @@ uint32_t PickFocused(const Prompt& box) {
 XAM_EXPORT(0x2CA, XamShowMessageBoxUI) {
     Prompt box = ReadPrompt(a, a[7], a[8]);
     if (!app::kGame.message_box || !box.overlapped) return PickFocused(box);
-    W32(box.overlapped + kResult, kErrorIoPending);
-    if (ObjectRef e = FromHandle(R32(box.overlapped + kEvent))) ResetEvent(*e);
+    SetPending(box.overlapped);
     return app::kGame.message_box(box) ? kErrorIoPending : kErrorAccessDenied;
 }
 
 // (.., unknown, result out, overlapped): the library's own, some wait on it before the title draws a frame
 XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) { return PickFocused(ReadPrompt(a, a[8], a[9])); }
+
+// (user, flags, default text, title, description, result, result length, overlapped): denied while another screen is
+// up. A game without the keyboard gets the default text back
+XAM_EXPORT(0x2C1, XamShowKeyboardUI) {
+    constexpr uint32_t kGamertagKeys = 0x4;
+    constexpr uint32_t kSelectDefault = 0x20000000;
+    if (!a[6]) return kErrorInvalidParameter;
+    TextPrompt ask{.title = ReadWideText(a[3]), .text = ReadWideText(a[4]), .start = ReadWide(a[2])};
+    ask.most = a[6] - 1;  // the last is the terminator
+    ask.selected = a[1] & kSelectDefault;
+    ask.ascii = a[1] & kGamertagKeys;
+    ask.result = a[5];
+    ask.overlapped = a[7];
+    ask.thread = CurrentRef();
+    LOGR("keyboard: %s: %s, %u letters, flags %X", ask.title.c_str(), ask.text.c_str(), a[6] - 1, a[1]);
+    if (!app::kGame.type_text || !ask.overlapped) {
+        ShowUi();
+        WriteText(ask, ask.start);
+        return Complete(ask.overlapped, kErrorSuccess);
+    }
+    SetPending(ask.overlapped);
+    return app::kGame.type_text(ask) ? kErrorIoPending : kErrorAccessDenied;
+}
 
 // the console shows the error and the title ends
 XAM_EXPORT(0x2D9, XamShowDirtyDiscErrorUI) {

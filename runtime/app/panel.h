@@ -8,6 +8,7 @@ struct Pad;
 }
 namespace xam {
 struct Prompt;
+struct TextPrompt;
 }
 
 // The settings panel on F10. A game turns it on with these in its GameInfo: ui = Draw, message = Message, pad = Pad.
@@ -24,6 +25,7 @@ void Toggle();
 bool ShowAchievements();  // the title's list: achievements = ShowAchievements
 bool ShowSignIn();        // a keyboard for the profile's name: sign_in = ShowSignIn
 bool ShowMessageBox(const xam::Prompt& box);  // message_box = ShowMessageBox
+bool ShowKeyboard(const xam::TextPrompt& ask);  // type_text = ShowKeyboard
 
 // the 2005 Xbox 360 logo's green, silver and grey on black
 struct Colors {

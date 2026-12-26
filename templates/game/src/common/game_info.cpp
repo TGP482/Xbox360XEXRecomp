@@ -27,6 +27,7 @@ const app::GameInfo app::kGame = {
     .achievements = app::panel::ShowAchievements,  // the list the game asks the console for
     .sign_in = app::panel::ShowSignIn,    // asks for a profile name when the game wants one signed in
     .message_box = app::panel::ShowMessageBox,  // the questions it asks through the console
+    .type_text = app::panel::ShowKeyboard,      // the text it asks for
     .font = nullptr,                      // reads a .ttf from the game's files for the F10 panel
     .picture_font = nullptr,              // or its letters as a picture
     .compiler_colours = {},               // first start compiler window, 0xFFRRGGBB as the F10 menu; 0 the default

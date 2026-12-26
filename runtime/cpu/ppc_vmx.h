@@ -81,6 +81,11 @@ inline PPCVec ppc_lvrx(uint8_t* base, uint32_t ea) {
     return ppc_pshufb(ppc_load_raw(base + (ea & ~15u)), idx);
 }
 
+// lvlx or lvrx of an unaligned load's halves: a and b hold them, or whatever else those addresses gave
+inline PPCVec ppc_joined(uint8_t* base, uint32_t left, uint32_t right, PPCVec a, PPCVec b) {
+    return right - left == 16 ? ppc_reverse(ppc_load_raw(base + left)) : a | b;
+}
+
 inline void ppc_stvlx(uint8_t* base, uint32_t ea, PPCVec v) {
     PPCVec raw = ppc_reverse(v);
     std::memcpy(base + ea, &raw, 16 - (ea & 15));

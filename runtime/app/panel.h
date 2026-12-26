@@ -55,6 +55,7 @@ void AddRows(const Rows& rows);
 // What a tab draws with
 
 const ImVec4& TextOn(bool selected);  // the text colour, on the selected colour or not
+bool ItemFocused();  // ImGui::IsItemFocused, false while the mouse is used
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
 bool ButtonRow(const char* label);                    // true when picked

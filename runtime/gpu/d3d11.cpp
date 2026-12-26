@@ -2540,9 +2540,10 @@ bool D3D11Backend::EnsureTitleTexels(CpuRead& read, const Resolved& from) {
     return SUCCEEDED(dev_->CreateRenderTargetView(read.texels.Get(), nullptr, &read.texels_rtv));
 }
 
-// read back at title size, not at the render scale: each title texel the host texel under its centre
+// read back at title size, not at the render scale: each title texel the host texel its own pixel drew
 void D3D11Backend::DrawTitleTexels(CpuRead& read, const Resolved& from) {
     PassConstants c;
+    c.rect[0] = c.rect[1] = -TitleTexelShift(from.scale);
     c.rect[2] = float(from.width) * from.scale;
     c.rect[3] = float(from.height) * from.scale;
     D3D11_VIEWPORT vp{0, 0, float(from.width), float(from.height), 0, 1};

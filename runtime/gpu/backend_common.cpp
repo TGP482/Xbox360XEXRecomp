@@ -381,6 +381,7 @@ struct TexelCopy {
     const uint8_t* p;
     uint32_t row_pitch;
     float scale;  // host texels per title texel
+    float shift;  // TitleTexelShift
     uint32_t height;
     TexelLayout out;
     std::vector<size_t> columns;  // byte offset of each title texel in a host row
@@ -389,18 +390,18 @@ struct TexelCopy {
 TexelCopy MakeTexelCopy(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
     const xenos::FormatInfo& fi = xenos::Info(t.format);
     xenos::Level l = xenos::Levels(t)[0];
-    TexelCopy c{p, row_pitch, scale, std::min(t.height, l.rows_blocks), {}, {}};
+    TexelCopy c{p, row_pitch, scale, TitleTexelShift(scale), std::min(t.height, l.rows_blocks), {}, {}};
     c.out = {const_cast<uint8_t*>(Guest(l.address)), l.pitch_blocks, uint32_t(std::countr_zero(fi.bytes)), t.tiled,
              fi.convert == xenos::Convert::kDepth24Float, t.endian};
     c.columns.resize(std::min(t.width, l.pitch_blocks));
-    for (uint32_t x = 0; x < c.columns.size(); x++) c.columns[x] = size_t((x + 0.5f) * scale) * fi.bytes;
+    for (uint32_t x = 0; x < c.columns.size(); x++) c.columns[x] = size_t((x + 0.5f) * scale - c.shift) * fi.bytes;
     return c;
 }
 
-// each title texel the host texel at its centre
+// each title texel the host texel its own pixel drew
 void WriteTexelRows(const TexelCopy& c, uint32_t first, uint32_t end) {
     for (uint32_t y = first; y < end; y++) {
-        WriteTexelRow(c.out, c.p + size_t((y + 0.5f) * c.scale) * c.row_pitch, c.columns, y);
+        WriteTexelRow(c.out, c.p + size_t((y + 0.5f) * c.scale - c.shift) * c.row_pitch, c.columns, y);
     }
 }
 

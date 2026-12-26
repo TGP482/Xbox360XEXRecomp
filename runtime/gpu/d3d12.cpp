@@ -766,6 +766,8 @@ O vs(uint id : SV_VertexID) {
     return o;
 }
 float4 blit(O i) : SV_Target { return img.SampleLevel(ls, i.uv, 0); }
+// uvrect in texels, unfiltered
+float4 pick(O i) : SV_Target { return img.Load(int3(i.uv, 0)); }
 )";
 
 uint64_t ResolvedKey(uint32_t base, uint64_t key) { return uint64_t(base) | key << 32; }
@@ -1104,7 +1106,7 @@ private:
     // passes
     ID3D12PipelineState* EnsurePassPipeline(const PassInfo& p, DXGI_FORMAT rtv, uint32_t samples = 1);
     void FullScreen(ID3D12PipelineState* pso, uint32_t views, const void* constants, size_t bytes);
-    void Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], DXGI_FORMAT rtv);
+    void Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], DXGI_FORMAT rtv, const char* ps = "blit");
     bool DrawPass(const PassInfo& p, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
                   uint32_t samples);
     Picture* Lend(TargetBase& t, bool stencil) override;
@@ -4364,8 +4366,8 @@ void D3D12Backend::LatchCpuRead(const uint32_t fetch[6]) {
     std::memcpy(cpu_reads_[t.base].fetch, fetch, sizeof(CpuRead::fetch));
 }
 
-// an upscaled resolve drawn at title size, each title texel the host texel at its centre as WriteTexels takes it;
-// null when no title sized target can be made
+// an upscaled resolve drawn at title size, each title texel the host texel its own pixel drew; null
+// when no title sized target can be made
 Resolved* D3D12Backend::ShrinkForRead(CpuRead& read, Resolved& from) {
     Resolved& title_copy = read.title_copy;
     bool fits = title_copy.res && title_copy.format == from.format && title_copy.width == from.width && title_copy.height == from.height;
@@ -4399,10 +4401,9 @@ Resolved* D3D12Backend::ShrinkForRead(CpuRead& read, Resolved& from) {
     D3D12_RECT sc{0, 0, LONG(title_copy.width), LONG(title_copy.height)};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
-    // the title's texels may fill less than the host texture, which is rounded up to whole host texels
-    D3D12_RESOURCE_DESC host = from.res->GetDesc();
-    float uv[4] = {0, 0, from.width * from.scale / float(host.Width), from.height * from.scale / float(host.Height)};
-    Blit(from.res.Get(), from.format, uv, title_copy.format);
+    float shift = TitleTexelShift(from.scale);
+    float texels[4] = {-shift, -shift, from.width * from.scale, from.height * from.scale};
+    Blit(from.res.Get(), from.format, texels, title_copy.format, "pick");
     return &title_copy;
 }
 
@@ -4439,7 +4440,7 @@ void D3D12Backend::ReadBackResolve(CpuRead& read, Resolved& resolve) {
     read.next = (slot + 1) % kReadSlots;
 }
 
-// a host copy at scale into guest memory as the texture lays it out, each title texel the host texel at its centre
+// a host copy at scale into guest memory as the texture lays it out, each title texel the host texel its own pixel drew
 void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t) {
     uint32_t bytes = xenos::Info(t.format).bytes;
     uint32_t log2 = uint32_t(std::countr_zero(bytes));
@@ -4449,11 +4450,12 @@ void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos:
     uint8_t* memory = const_cast<uint8_t*>(Guest(l.address));
     uint32_t w = std::min(t.width, l.pitch_blocks);
     uint32_t h = std::min(t.height, l.rows_blocks);
+    float shift = TitleTexelShift(scale);
     for (uint32_t y = 0; y < h; y++) {
-        const uint8_t* row = p + size_t((y + 0.5f) * scale) * row_pitch;
+        const uint8_t* row = p + size_t((y + 0.5f) * scale - shift) * row_pitch;
         for (uint32_t x = 0; x < w; x++) {
             uint8_t texel[16];
-            std::memcpy(texel, row + size_t((x + 0.5f) * scale) * bytes, bytes);
+            std::memcpy(texel, row + size_t((x + 0.5f) * scale - shift) * bytes, bytes);
             if (depth) {
                 float d;
                 std::memcpy(&d, texel, 4);
@@ -4913,10 +4915,10 @@ void D3D12Backend::FullScreen(ID3D12PipelineState* pso, uint32_t views, const vo
 }
 
 // into the bound target of format rtv, over the bound viewport
-void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], DXGI_FORMAT rtv) {
+void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], DXGI_FORMAT rtv, const char* ps) {
     PassInfo p;
     p.hlsl = kBlitHlsl;
-    p.ps = "blit";
+    p.ps = ps;
     ID3D12PipelineState* pso = EnsurePassPipeline(p, rtv);
     if (!pso) return;
     Pic in;

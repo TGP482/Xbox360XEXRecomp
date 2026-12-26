@@ -18,6 +18,10 @@ using Gate = std::atomic<bool>;
 
 constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap at this
 
+// host texels up and left from the middle of a title texel to the one the title's own pixel drew: Direct3D 9 pixel
+// centres sit on whole coordinates
+inline float TitleTexelShift(float scale) { return app::kGame.half_pixel_offset || scale < 1 ? 0 : (scale - 1) / 2; }
+
 // what the title's Direct3D hands the renderer: CreateShader and Info on the title's thread, the rest in order on the
 // render thread once Threaded wraps it; calls other than Info come one at a time
 class Backend {

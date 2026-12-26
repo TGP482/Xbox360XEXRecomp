@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 
+#include <bitset>
 #include <deque>
 #include <mutex>
 
@@ -21,6 +22,8 @@ constexpr UINT kKeepKeyboardState = 0x4;  // ToUnicode leaves dead key state for
 
 std::mutex g_keys_lock;
 std::deque<Keystroke> g_keys;
+bool g_hold = false;
+std::bitset<256> g_down;  // keys the title saw go down and not up
 
 uint16_t Unicode(UINT vk, intptr_t lp) {
     BYTE state[256];
@@ -35,13 +38,18 @@ uint16_t Unicode(UINT vk, intptr_t lp) {
 void NoteKey(uint32_t msg, uintptr_t wp, intptr_t lp) {
     bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-    if (!down && !up) return;
+    if ((!down && !up) || wp > 0xFF) return;
     Keystroke k;
     k.vk = uint16_t(wp);
     k.flags = up ? kKeyUp : kKeyDown;
     if (down && (lp & (1 << 30))) k.flags |= kKeyRepeat;  // held down before this message
     if (down) k.unicode = Unicode(UINT(wp), lp);
     std::lock_guard lock(g_keys_lock);
+    // a key pressed on the overlay never gets through, one held since before it only by its release
+    bool first = down && !(k.flags & kKeyRepeat);
+    bool pass = up ? g_down[wp] : !g_hold && (first || g_down[wp]);
+    if (!pass) return;
+    g_down[wp] = down;
     if (g_keys.size() == kMaxKeystrokes) g_keys.pop_front();
     g_keys.push_back(k);
 }
@@ -52,6 +60,11 @@ bool TakeKeystroke(Keystroke& out) {
     out = g_keys.front();
     g_keys.pop_front();
     return true;
+}
+
+void HoldKeystrokes(bool hold) {
+    std::lock_guard lock(g_keys_lock);
+    g_hold = hold;
 }
 
 }  // namespace input

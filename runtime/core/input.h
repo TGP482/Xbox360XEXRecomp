@@ -56,5 +56,6 @@ struct Keystroke {
 
 void NoteKey(uint32_t msg, uintptr_t wp, intptr_t lp);  // window thread, every message
 bool TakeKeystroke(Keystroke& out);  // the oldest, false when none wait
+void HoldKeystrokes(bool hold);  // titles get no new ones while an overlay has the keyboard
 
 }  // namespace input

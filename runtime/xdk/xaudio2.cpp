@@ -45,7 +45,6 @@ namespace {
 constexpr uint32_t kRate = audio::kOutputRate;
 constexpr uint32_t kPassFrames = sound::kFrame;
 constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front right, centre, LFE, back left, back right
-constexpr uint32_t kMasterChannelMask = 0x3F;
 XDK_VALUE kRampsByFour = XDK_XAudio2_RampsByFour;
 XDK_VALUE kEarly = XDK_XAudio2_Early;
 XDK_VALUE kLate = XDK_XAudio2_Late;
@@ -468,11 +467,14 @@ void Apply(Voice& v, uint32_t opset, std::function<void(Voice&)> f) {
     else v.engine->deferred.push_back({opset, v.object, std::move(f)});
 }
 
-// a WAVEFORMATEXTENSIBLE of 32 bit float, the speakers in the console's order
-void WriteFloatFormat(uint32_t f, uint32_t channels, uint32_t rate) {
+// Windows' speaker masks for 1 to 8 channels
+constexpr uint32_t kSpeakerMasks[] = {0, 0x4, 0x3, 0xB, 0x33, 0x3B, 0x3F, 0x70F, 0x63F};
+
+// a WAVEFORMATEXTENSIBLE of 32 bit float
+void WriteFloatFormat(uint32_t f, uint32_t channels, uint32_t rate, bool speakers = true) {
     constexpr uint32_t kBits = 32;
     uint32_t block_align = channels * kBits / 8;
-    uint32_t mask = channels == kMasterChannels ? kMasterChannelMask : 0;
+    uint32_t mask = speakers && channels < std::size(kSpeakerMasks) ? kSpeakerMasks[channels] : 0;
     W16(f + kFormatTag, kTagExtensible);
     W16(f + kFormatChannels, uint16_t(channels));
     W32(f + kFormatRate, rate);
@@ -563,7 +565,7 @@ uint32_t LockEffect(PPCContext& ctx, Effect& fx, uint32_t rate) {
     uint32_t in_format = out + kLockBytes;
     uint32_t out_format = in_format + kFormatBytes;
     WriteFloatFormat(in_format, fx.in_channels, rate);
-    WriteFloatFormat(out_format, fx.out_channels, rate);
+    WriteFloatFormat(out_format, fx.out_channels, rate, fx.in_place);  // no mask for a buffer of its own
     W32(in + kLockFormat, in_format);
     W32(in + kLockMaxFrames, FramesAt(rate));
     W32(out + kLockFormat, out_format);
@@ -670,7 +672,8 @@ void RunChain(PPCContext& ctx, Pending& p) {
         for (uint32_t k = 0; k < p.frames * fx.in_channels; k++) PF(in_samples + k * 4, p.buf[k]);
         W32(in + kProcessFlags, p.silent ? kBufferSilent : kBufferValid);
         W32(in + kProcessFrames, p.frames);
-        W32(out + kProcessFlags, p.silent ? kBufferSilent : kBufferValid);
+        // a buffer of its own is silent until the effect says otherwise
+        W32(out + kProcessFlags, p.silent || !fx.in_place ? kBufferSilent : kBufferValid);
         W32(out + kProcessFrames, p.frames);
         bool on = i < p.enabled.size() ? bool(p.enabled[i]) : true;
         CallMethod(ctx, fx.xapo, kProcessSlot, {1, in, 1, out, on});
@@ -959,6 +962,9 @@ uint64_t SetEffectChain(PPCContext& ctx, const Args& a) {
     uint64_t hr = WithVoice(voice, [&](Voice& v) {
         SetChain(v, c, chain);
         MixSends(v);
+        // since 20764 the levels jump to the new chain's, no ramp
+        if (kRampsByFour)
+            for (Send& s : v.sends) s.levels.clear();
         return kOk;
     });
     if (c) {

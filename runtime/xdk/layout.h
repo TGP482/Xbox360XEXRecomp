@@ -401,6 +401,10 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XAudio2_RampsByFour
 #define XDK_XAudio2_RampsByFour 0
 #endif
+// XAudio2: the last builds' flushes and unset filters
+#ifndef XDK_XAudio2_Late
+#define XDK_XAudio2_Late 0
+#endif
 #ifndef XDK_XAudio2_VoiceDetailsChannels
 #define XDK_XAudio2_VoiceDetailsChannels 0xFFFFFFFFu
 #endif

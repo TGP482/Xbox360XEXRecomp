@@ -48,6 +48,7 @@ constexpr uint32_t kMasterChannels = audio::kChannels;  // front left, front rig
 constexpr uint32_t kMasterChannelMask = 0x3F;
 XDK_VALUE kRampsByFour = XDK_XAudio2_RampsByFour;
 XDK_VALUE kEarly = XDK_XAudio2_Early;
+XDK_VALUE kLate = XDK_XAudio2_Late;
 XDK_VALUE kStateNoFlags = XDK_XAudio2_StateNoFlags;
 constexpr uint32_t kRampFrames = 48;  // at 48 kHz, a level reaches a new value over a pass's first frames
 constexpr uint32_t kMaxChannels = 64;  // XAUDIO2_MAX_AUDIO_CHANNELS
@@ -237,6 +238,7 @@ struct Filter {
     uint32_t type = kLowPass;
     float frequency = 1.0f;
     float one_over_q = 1.0f;
+    bool set = false;  // the title gave it
 };
 
 // a state variable filter's memory, a low and a band value per channel
@@ -1015,7 +1017,9 @@ uint64_t GetEffectParameters(PPCContext& ctx, const Args& a) {
     return CallParameters(ctx, xapo, kGetParametersSlot, a[2], a[3]);
 }
 
-Filter ReadFilter(uint32_t p) { return {R32(p + kFilterType), GF(p + kFilterFrequency), GF(p + kFilterOneOverQ)}; }
+Filter ReadFilter(uint32_t p) {
+    return {R32(p + kFilterType), GF(p + kFilterFrequency), GF(p + kFilterOneOverQ), true};
+}
 
 void WriteFilter(uint32_t out, const Filter& f) {
     W32(out + kFilterType, f.type);
@@ -1712,6 +1716,12 @@ PPCFunc* const kEngineSlots[] = {
 void RunFilter(const Filter& f, FilterState& st, float* buf, uint32_t channels, uint32_t frames) {
     st.low.resize(channels, 0.0f);
     st.band.resize(channels, 0.0f);
+    // the late library starts filtering when the title first sets one, from the last frame heard
+    if (kLate && !f.set) {
+        for (uint32_t c = 0; c < channels; c++) st.low[c] = buf[size_t(frames - 1) * channels + c];
+        std::fill(st.band.begin(), st.band.end(), 0.0f);
+        return;
+    }
     // a high pass at the top frequency lets nothing through, and starts afresh after it
     if (f.type == kHighPass && f.frequency >= 1) {
         st = {};
@@ -2187,6 +2197,7 @@ void EndFlushed(Pass& pass, Voice& v) {
         }
         v.buffers.erase(b);
         if (first) BeginQueue(v);
+        if (kLate && first && !v.xma) v.line = {};  // else the next sound starts with a click
         v.fresh |= first;
         size_t queued = v.buffers.size();
         Tell(pass, v, kOnBufferEnd, context);

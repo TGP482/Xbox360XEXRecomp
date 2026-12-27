@@ -272,8 +272,6 @@ struct Target : TargetBase {
     ComPtr<ID3D12Resource> res;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     uint32_t view = 0;        // RTV or DSV slot
-    uint32_t draws = 0;       // since its last resolve
-    uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
     bool drawn = false;       // since its last resolve
     bool waited = false;      // a draw into it was left out since then, its shaders still building
 };
@@ -354,14 +352,14 @@ void NoteScreen(ResolveShift& r, const xenos::TextureFetch& t, bool soft, uint32
 }
 
 // a draw into w by h title pixels: its upscaled colour resolves read filtered take wide taps, and blur taps when
-// the shader reads a soft one more than once. True when the draw shrinks or blurs, so what it draws is soft too
+// the shader reads a soft one more than once. True when it shrinks one or reads a soft one at its size: soft too
 bool WidenTaps(const ResolveShift& r, uint32_t taps, uint32_t w, uint32_t h, DrawConstants& c) {
     c.wide_ps = r.screens & ~r.point;
     c.wide_scale = 2 * r.shift + 1;
     c.blur_ps = c.wide_ps & r.soft & taps;
     bool shrinks = c.wide_ps && (r.width > w || r.height > h);
     bool grows = w > r.soft_width && h > r.soft_height;
-    return shrinks || (c.blur_ps && !grows);
+    return shrinks || (r.soft && !grows);
 }
 
 // what a texture fetch constant points at, uploaded once per change of its guest bytes
@@ -3296,7 +3294,8 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
     // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
     // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale. A title that
-    // draws half a pixel up and left itself moves half a title pixel, and its resolves are read where they are
+    // draws half a pixel up and left itself moves half a title pixel, and its resolves are read where they are, as are
+    // those of a title with its centres at half a pixel
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     bool centred = app::kGame.half_pixel_offset;
     if (whole_centres) {
@@ -3305,7 +3304,7 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         yo += half;
     }
     c = {};
-    c.resolve_centred = whole_centres && centred ? 1.0f : 0.0f;
+    c.resolve_centred = !whole_centres || centred ? 1.0f : 0.0f;
     // a pass over the screen compares no depth: bit 1 tests, bits 4 to 6 hold the function, 7 always
     uint32_t depth_control = s.Reg(kRbDepthControl);
     bool compares_depth = Bits(depth_control, 1, 1) && Bits(depth_control, 4, 3) != 7;
@@ -4042,6 +4041,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     c.depth_ps = L().draw_resolves[1].depth;
     if (!bound.rt || !IntegerForm(s, 0, *bound.rt)) c.float10_ps = L().draw_resolves[1].float10;
     c.float10_ps |= L().draw_resolves[1].half;
+    if (L().draw_resolves[1].half) c.resolve_centred = 0;  // a tile's bytes split at a pixel's edge
     bool soft = WidenTaps(L().draw_resolves[1], ps_info.taps, bound.w, bound.h, c);
     if (bound.rt) {
         bound.rt->draws++;
@@ -4271,9 +4271,9 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         dst.used = presents_;
         dst.depth = src->depth;
         dst.float10 = RawResolve(s, r, *src);
-        dst.soft = src->draws && src->soft_draws == src->draws;
-        src->draws = 0;
-        src->soft_draws = 0;
+        dst.soft = from->draws && from->soft_draws == from->draws;
+        from->draws = 0;
+        from->soft_draws = 0;
         if (dst.res) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.depth && r.dst_faces == 1 && r.dst_levels == 1 && byte_reads_.contains(r.dst_base)) {
             Resolved& bytes = EnsureDepthBytes(key, w, h, from->scale);

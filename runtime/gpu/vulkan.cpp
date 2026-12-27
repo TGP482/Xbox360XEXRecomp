@@ -506,6 +506,7 @@ struct Resolved {
     uint32_t faces = 1;
     uint32_t levels = 1;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
+    bool soft = false;  // drawn only by passes that shrank or blurred an upscaled resolve: a glow's level
     bool float10 = false;  // float texels whose bytes the title took through the integer form (RawResolve)
     uint32_t guest_bytes = 0;  // of the console's texture
     uint64_t written = 0;      // steps_ at its last resolve or copy
@@ -3378,6 +3379,8 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
             AddResolve(resolves, i, resolve->scale, PointFiltered(b, t), xenos::IsDepthFormat(t.format));
             if (resolve->float10) resolves.float10 |= 1u << i;
             if (xenos::ReadsHalfBits(fetch, resolve->format)) resolves.half |= 1u << i;
+            bool colour = !xenos::IsDepthFormat(t.format);
+            if (colour && resolve->scale > 1) NoteScreen(resolves, t, resolve->soft, i);
         }
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
@@ -3891,6 +3894,12 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     c.depth_ps = draw_resolves_.depth;
     if (!bound.rt || !IntegerForm(s, 0, bound.rt->surface.format)) c.float10_ps = draw_resolves_.float10;
     c.float10_ps |= draw_resolves_.half;
+    if (draw_resolves_.half) c.resolve_centred = 0;  // a tile's bytes split at a pixel's edge
+    bool soft = WidenTaps(draw_resolves_, ps_info.taps, bound.w, bound.h, c);
+    if (bound.rt) {
+        bound.rt->draws++;
+        bound.rt->soft_draws += soft;
+    }
     if (uint32_t drawn = bound.rt ? DepthBytesDrawn(s, draw_resolves_) : 0) {
         bound.rt->depth_bytes |= drawn;
         depth_drawn_ = true;
@@ -3947,6 +3956,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
         if (s.ps) CapShader(s.ps, ps_opt, ps);
         CapConstants(cap_, "vs", s.consts, vs->info);
         CapConstants(cap_, "ps", s.consts + kConstBytes, ps_info);
+        if (c.wide_ps) std::fprintf(cap_, "     taps wide %08X blur %08X soft %u\n", c.wide_ps, c.blur_ps, soft);
         CapStreams(cap_, a, vs->info, min, max);
         for (uint32_t i = 0; i < ps_info.textures.size(); i++) {
             uint32_t fetch[6];
@@ -4089,6 +4099,9 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         dst.written = steps_;
         dst.used = presents_;
         dst.float10 = RawResolve(s, r, src->depth, src->surface.format);
+        dst.soft = from->draws && from->soft_draws == from->draws;
+        from->draws = 0;
+        from->soft_draws = 0;
         if (dst.img.image) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.img.image && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);

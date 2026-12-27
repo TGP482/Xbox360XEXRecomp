@@ -1840,10 +1840,11 @@ POut main(PIn i) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
         // a memory export's index comes from whole title pixels
         if (!info_.memexport) {
+            s += "    if (g_vpos_scale < 1) vpos = max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0);\n";
             // a title laying out a tile's bytes splits it at a whole pixel, where the first host pixel has to land
-            const char* at = ReadsBits() ? "floor(i.pos.xy) * g_vpos_scale"
-                                         : "max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0)";
-            s += F("    if (g_vpos_scale < 1) vpos = %s;\n", at);
+            if (ReadsBits()) {
+                s += "    if (g_vpos_scale < 1 && g_resolve_centred == 0) vpos = floor(i.pos.xy) * g_vpos_scale;\n";
+            }
         }
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }

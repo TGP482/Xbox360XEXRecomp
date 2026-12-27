@@ -150,6 +150,12 @@ struct ResolveShift {
     uint32_t float10 = 0;  // of slots, Resolved::float10 ones (DrawConstants::float10_ps)
     uint32_t half = 0;     // of slots, 16 bit floats read as their bits (DrawConstants::float10_ps)
     float shift = 0;
+    uint32_t screens = 0;  // of slots, colour resolves past scale 1
+    uint32_t soft = 0;     // of screens, Resolved::soft ones
+    uint32_t width = 0;    // the largest of screens as fetched, title texels
+    uint32_t height = 0;
+    uint32_t soft_width = 0;  // the largest of soft
+    uint32_t soft_height = 0;
 };
 
 // slot reads a 2D resolve at scale: host texel i holds title position i / scale, the console's texel i title position
@@ -159,6 +165,27 @@ inline void AddResolve(ResolveShift& r, uint32_t slot, float scale, bool point, 
     if (point) r.point |= 1u << slot;
     if (point && depth) r.depth |= 1u << slot;
     r.shift = (scale - 1) / 2;
+}
+
+inline void NoteScreen(ResolveShift& r, const xenos::TextureFetch& t, bool soft, uint32_t slot) {
+    r.screens |= 1u << slot;
+    r.width = std::max(r.width, t.width);
+    r.height = std::max(r.height, t.height);
+    if (!soft) return;
+    r.soft |= 1u << slot;
+    r.soft_width = std::max(r.soft_width, t.width);
+    r.soft_height = std::max(r.soft_height, t.height);
+}
+
+// a draw into w by h title pixels: its upscaled colour resolves read filtered take wide taps, and blur taps when
+// the shader reads a soft one more than once. True when it shrinks one or reads a soft one at its size: soft too
+inline bool WidenTaps(const ResolveShift& r, uint32_t taps, uint32_t w, uint32_t h, DrawConstants& c) {
+    c.wide_ps = r.screens & ~r.point;
+    c.wide_scale = 2 * r.shift + 1;
+    c.blur_ps = c.wide_ps & r.soft & taps;
+    bool shrinks = c.wide_ps && (r.width > w || r.height > h);
+    bool grows = w > r.soft_width && h > r.soft_height;
+    return shrinks || (r.soft && !grows);
 }
 
 inline uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }

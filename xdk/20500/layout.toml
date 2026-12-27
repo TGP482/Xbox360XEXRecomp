@@ -2,7 +2,7 @@
 # D3D9 and D3D9LTCG. The instrumented D3D9I grows the device from the command buffer on: a title linking it needs
 # Device_CommandBuffer = 0x35F4, Device_RingBase = 0x3B60, Device_RingSegment = 0x3B68, Device_RingSegmentStart = 0x3B78,
 # Device_VblankCallback = 0x41C8, Device_VblankCount = 0x41CC, Device_Swaps = 0x41E4, Device_FlipQueue = 0x41E8,
-# Device_VblankLock = 0x4274 and Device_CreateFlags = 0x5F20 in its own [layout]
+# Device_PresentInterval = 0x3644, Device_VblankLock = 0x4274 and Device_CreateFlags = 0x5F20 in its own [layout]
 [layout]
 # the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
 # constants a draw must send (DrawIndexedVertices 820EAA40): vertex then pixel, a bit per 4 registers, top bit first
@@ -53,8 +53,8 @@ Device_VblankCount = 0x41B8
 Device_Swaps = 0x41D0
 Device_FlipQueue = 0x41D4
 Device_VblankLock = 0x4260
-# the present interval: Reset 827B97E0 copies the present parameters, this 0x34 into them
-Device_PresentInterval = 0x3644
+# the present interval: Reset copies the present parameters to 0x35FC, this 0x34 into them
+Device_PresentInterval = 0x3630
 # the behaviour flags CreateDevice keeps, and the one that leaves out D3D's hardware threads (820EC7D0)
 Device_CreateFlags = 0x5EC8
 Device_NoHardwareThreads = 0x100
@@ -69,6 +69,8 @@ Device_TileRectsAligned = 0x33B8
 Device_TileRectsAlignedStride = 8
 Device_TilingExtent = 0x3474
 Texture_FetchConstant = 0x1C
+# a 48 byte surface (its LockRect reads both): its texture, then its level in the top 4 bits of the next word
+Surface_Texture = 0x18
 # shader objects: the block listing the float literals the library has the GPU load at the draw (D3D9I 827A4448), and the
 # CPU address their data offsets count from
 PixelShader_Literals = 0x28

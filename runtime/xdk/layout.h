@@ -386,6 +386,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_AsyncCall_State
 #define XDK_AsyncCall_State 0xFFFFFFFFu
 #endif
+#ifndef XDK_Device_ResourceLocks
+#define XDK_Device_ResourceLocks 0xFFFFFFFFu
+#endif
 // XAudio2: the first builds' queues and levels
 #ifndef XDK_XAudio2_Early
 #define XDK_XAudio2_Early 0

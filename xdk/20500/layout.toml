@@ -2,7 +2,8 @@
 # D3D9 and D3D9LTCG. The instrumented D3D9I grows the device from the command buffer on: a title linking it needs
 # Device_CommandBuffer = 0x35F4, Device_RingBase = 0x3B60, Device_RingSegment = 0x3B68, Device_RingSegmentStart = 0x3B78,
 # Device_VblankCallback = 0x41C8, Device_VblankCount = 0x41CC, Device_Swaps = 0x41E4, Device_FlipQueue = 0x41E8,
-# Device_PresentInterval = 0x3644, Device_VblankLock = 0x4274 and Device_CreateFlags = 0x5F20 in its own [layout]
+# Device_PresentInterval = 0x3644, Device_VblankLock = 0x4274, Device_CreateFlags = 0x5F20 and
+# Device_ResourceLocks = 0x5F38 in its own [layout]
 [layout]
 # the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
 # constants a draw must send (DrawIndexedVertices 820EAA40): vertex then pixel, a bit per 4 registers, top bit first
@@ -39,6 +40,8 @@ Device_VertexShader = 0x3290
 Device_VerticesEnd = 0x3594
 # the command buffer being recorded, 0 for none (the kick 820DE6D0, D3D9I BeginCommandBuffer 827A6218)
 Device_CommandBuffer = 0x35E0
+# the asynchronous resource locks (the setup 831C50D8 clears them): the last one's number, a bit above for each held
+Device_ResourceLocks = 0x5EE0
 # the command ring: write pointer, segment end, limit, base, segment size, segment start (820DD970)
 Device_RingWrite = 0x30
 Device_RingSegmentEnd = 0x34

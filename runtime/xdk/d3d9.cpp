@@ -188,6 +188,9 @@ void RequireLayout() {
 #if HAS_D3DDevice_InsertAsyncCommandBufferCall
     XDK_REQUIRE("d3d9", XDK_KEY(AsyncCall_State));
 #endif
+#if HAS_D3DDevice_AsyncResourceLock && HAS_D3DDevice_AsyncResourceUnlock
+    XDK_REQUIRE("d3d9", XDK_KEY(Device_ResourceLocks));
+#endif
 #if HAS_D3DDevice_QueryBufferSpace
     XDK_REQUIRE("d3d9", XDK_KEY(Device_TilingFlags), XDK_KEY(Device_TilingOn), XDK_KEY(Device_RingBase),
                 XDK_KEY(Device_RingEnd));
@@ -2440,6 +2443,70 @@ PPC_FUNC(GUEST(D3DAsyncCommandBufferCall_Reset)) {
     GUEST_ORIG(D3DAsyncCommandBufferCall_Reset)(ctx, base);
     std::lock_guard lock(g_lock);
     g_async.erase(call);
+}
+#endif
+
+#if HAS_D3DDevice_AsyncResourceLock && HAS_D3DDevice_AsyncResourceUnlock
+// Asynchronous resource locks: the GPU waits at one until the title's threads have filled the resources and unlocked
+// them, while the title goes on drawing. Here the render thread waits.
+PPC_EXTERN_FUNC(GUEST_ORIG(D3DDevice_AsyncResourceLock));
+PPC_EXTERN_FUNC(GUEST_ORIG(D3DDevice_AsyncResourceUnlock));
+
+namespace {
+
+struct ResourceLock {
+    uint32_t number;
+    std::shared_ptr<gpu::Gate> unlocked;
+};
+std::mutex g_resource_locks_lock;
+std::deque<ResourceLock> g_resource_locks;  // the ones the GPU waits at, oldest first
+
+// it and every lock before it: locks is the last one's number, above it a bit for each still locked, the last one's
+// lowest
+bool Unlocked(uint64_t locks, uint32_t number) {
+    constexpr uint32_t kMostLocked = 32;
+    uint32_t since = uint32_t(locks) - number;
+    return since >= kMostLocked || !(locks >> 32 >> since);
+}
+
+}  // namespace
+
+// (device, resource count, resources, call count, calls, flags): the lock's number in the upper half, 0 for no room
+PPC_FUNC(GUEST(D3DDevice_AsyncResourceLock)) {
+    constexpr uint32_t kGpuRunsOn = 4;
+    uint32_t dev = uint32_t(ctx.r[3]);
+    uint32_t flags = uint32_t(ctx.r[8]);
+    {
+        std::lock_guard lock(g_lock);
+        FlushVertices(dev);
+    }
+    // without g_lock, it may wait for an unlock
+    GUEST_ORIG(D3DDevice_AsyncResourceLock)(ctx, base);
+    uint64_t id = ctx.r[3];
+    if (!id || flags & kGpuRunsOn) return;
+    auto unlocked = std::make_shared<gpu::Gate>(false);
+    {
+        std::lock_guard locks(g_resource_locks_lock);
+        g_resource_locks.push_back({uint32_t(id >> 32), unlocked});
+    }
+    std::lock_guard lock(g_lock);
+    Backend()->RunAfter(unlocked, [](gpu::Backend&, uint64_t) {});
+    // the draws after its fence read the resources again
+    CallGuest(ctx, SYM(D3D_MakeSpace), {dev});
+}
+
+// (device, the lock)
+PPC_FUNC(GUEST(D3DDevice_AsyncResourceUnlock)) {
+    uint32_t dev = uint32_t(ctx.r[3]);
+    GUEST_ORIG(D3DDevice_AsyncResourceUnlock)(ctx, base);
+    std::lock_guard lock(g_resource_locks_lock);
+    uint64_t locks = R64(dev + XDK_Device_ResourceLocks);
+    while (!g_resource_locks.empty() && Unlocked(locks, g_resource_locks.front().number)) {
+        gpu::Gate& unlocked = *g_resource_locks.front().unlocked;
+        unlocked = true;
+        unlocked.notify_all();
+        g_resource_locks.pop_front();
+    }
 }
 #endif
 

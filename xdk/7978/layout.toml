@@ -33,6 +33,8 @@ Device_PixelShader = 0x319C
 Device_VertexShader = 0x31A0
 # BeginVertices 8243D7B8 leaves its draw packet's end here, DrawVerticesUP 8242F1D8 moves the ring write to it
 Device_VerticesEnd = 0x3484
+# the asynchronous resource locks (made 824A3B98, unlocked 824B1B60): the last one's number, a bit above for each held
+Device_ResourceLocks = 0x5DC0
 # the command ring: write pointer, segment end, limit, base, segment size, segment start
 Device_RingWrite = 0x30
 Device_RingSegmentEnd = 0x34

@@ -4998,7 +4998,15 @@ void VulkanBackend::EndQuery(uint32_t q) {
 bool VulkanBackend::QueryResult(uint32_t q, uint32_t& samples) {
     q %= kQuerySlots;
     TitleQuery& t = title_queries_[q];
-    if (t.open || t.value > Completed()) return false;
+    if (t.open) return false;
+    // a result of the frame still being recorded: the GPU gets that much, the title polls again as on the console
+    if (t.value > value_) {
+        Submit(false);
+        Begin();
+    }
+    if (t.value > Completed()) return false;
+    // a title waiting on a query reads the resolves drawn before it next
+    LandCpuReads();
     uint64_t sum = 0;
     for (uint32_t d : t.draws) {
         uint64_t n = 0;

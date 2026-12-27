@@ -5619,6 +5619,8 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     // a result of the frame still being recorded: the GPU gets that much, the title polls again as on the console
     if (query.fence > fence_value_) Kick();
     if (fence_->GetCompletedValue() < query.fence) return false;
+    // a title waiting on a query reads the resolves drawn before it next
+    LandCpuReads();
     uint64_t count = 0;
     if (!ReadQuery(q, count)) return false;
     // as the title's own samples, a part of one still counted

@@ -252,7 +252,7 @@ struct CpuRead {
     ComPtr<ID3D11Texture2D> staging[kReadSlots];
     ComPtr<ID3D11Texture2D> texels;  // a scaled resolve at title size, read back in its place
     ComPtr<ID3D11RenderTargetView> texels_rtv;
-    bool pending[kReadSlots] = {};
+    uint64_t made[kReadSlots] = {};  // steps_ at the copy, 0 for none
     float scale[kReadSlots] = {};  // host texels per title texel in the copy
     uint32_t next = 0;
 };
@@ -623,7 +623,7 @@ private:
     void ReadBackResolve(CpuRead& read, Resolved& from);
     bool EnsureTitleTexels(CpuRead& read, const Resolved& from);
     void DrawTitleTexels(CpuRead& read, const Resolved& from);
-    void LandCpuReads(bool wait = false);
+    void LandCpuReads(uint64_t until = 0);
     ID3D11UnorderedAccessView* ExportView(const State& s);
     void SetExports(ID3D11UnorderedAccessView* view);
     void SetPass(Pass p, ID3D11ShaderResourceView* src, const PassConstants& c, const D3D11_VIEWPORT& vp,
@@ -757,6 +757,7 @@ private:
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];  // none, then clear_depth's: written always
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
     std::vector<uint8_t> open_ = std::vector<uint8_t>(kQuerySlots);
+    std::vector<uint64_t> ended_ = std::vector<uint64_t>(kQuerySlots);  // steps_ at each query's end
 
     // each stage's last variant, found again without a hash, vertex then pixel
     struct LastVariant {
@@ -2609,7 +2610,7 @@ void D3D11Backend::ReadBackResolve(CpuRead& read, Resolved& from) {
     uint32_t slot = read.next;
     xenos::TextureFetch t = xenos::DecodeTextureFetch(read.fetch);
     // another texture took the address
-    if (read.pending[slot] || !from.tex || from.faces != 1 || xenos::Info(t.format).host != from.format) return;
+    if (read.made[slot] || !from.tex || from.faces != 1 || xenos::Info(t.format).host != from.format) return;
     bool scaled = from.scale != 1;
     if (scaled && !EnsureTitleTexels(read, from)) return;
     if (scaled) DrawTitleTexels(read, from);
@@ -2630,7 +2631,7 @@ void D3D11Backend::ReadBackResolve(CpuRead& read, Resolved& from) {
         if (FAILED(dev_->CreateTexture2D(&d, nullptr, &staging))) return;
     }
     ctx_->CopyResource(staging.Get(), copy);
-    read.pending[slot] = true;
+    read.made[slot] = steps_;
     read.scale[slot] = scaled ? 1 : from.scale;
     read.next = (slot + 1) % kReadSlots;
 }
@@ -2667,20 +2668,20 @@ void D3D11Backend::DrawTitleTexels(CpuRead& read, const Resolved& from) {
     RunPass(Pass::Resolve, read.texels_rtv.Get(), from.srv.Get(), c, vp, sc);
 }
 
-void D3D11Backend::FinishCpuReads() { LandCpuReads(true); }
+void D3D11Backend::FinishCpuReads() { LandCpuReads(UINT64_MAX); }
 
-// copies the GPU finished, with wait every one, oldest first per texture
-void D3D11Backend::LandCpuReads(bool wait) {
-    UINT flags = wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT;
+// copies the GPU finished, and those made by the step until whether it did or not, oldest first per texture
+void D3D11Backend::LandCpuReads(uint64_t until) {
     for (auto& [base, read] : cpu_reads_) {
         xenos::TextureFetch t = xenos::DecodeTextureFetch(read.fetch);
         for (uint32_t i = 0; i < kReadSlots; i++) {
             uint32_t slot = (read.next + i) % kReadSlots;
-            if (!read.pending[slot]) continue;
+            if (!read.made[slot]) continue;
+            UINT flags = read.made[slot] <= until ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT;
             D3D11_MAPPED_SUBRESOURCE m{};
             HRESULT hr = ctx_->Map(read.staging[slot].Get(), 0, D3D11_MAP_READ, flags, &m);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) break;
-            read.pending[slot] = false;
+            read.made[slot] = 0;
             if (FAILED(hr)) continue;
             WriteTexels(static_cast<const uint8_t*>(m.pData), m.RowPitch, read.scale[slot], t);
             ctx_->Unmap(read.staging[slot].Get(), 0);
@@ -3318,6 +3319,7 @@ void D3D11Backend::EndQuery(uint32_t q) {
     if (!open_[q]) return;
     open_[q] = 0;
     ctx_->End(queries_[q].Get());
+    ended_[q] = steps_;
 }
 
 bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
@@ -3325,6 +3327,8 @@ bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
     if (open_[q] || !queries_[q]) return false;
     UINT64 count = 0;
     if (ctx_->GetData(queries_[q].Get(), &count, sizeof(count), 0) != S_OK) return false;
+    // a title waiting on a query reads the resolves drawn before it next
+    LandCpuReads(ended_[q]);
     samples = uint32_t(std::min<UINT64>(count, UINT32_MAX));
     return true;
 }

@@ -239,7 +239,7 @@ struct Resolved {
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
     bool float10 = false;  // float texels whose bytes the title took through the integer form (RawResolve)
     uint32_t guest_bytes = 0;  // of the console's texture
-    uint64_t written = 0;      // resolves_ at its last resolve or copy
+    uint64_t written = 0;      // steps_ at its last resolve or copy
     uint64_t used = 0;         // presents_ when last written or read
 };
 
@@ -383,6 +383,11 @@ float4 resolve(O i) : SV_Target {
     float4 c = img.SampleLevel(ls, i.uv / size, 0);
 #else
     float4 c = img.Load(int3(at, 0));
+    // a 1x target read as 4x: the mean of the four pixels its samples are
+    if (ints.w != 0) {
+        c += img.Load(int3(at.x - 1, at.y, 0)) + img.Load(int3(at.x, at.y - 1, 0)) + img.Load(int3(at - 1, 0));
+        c /= 4;
+    }
 #endif
     // depth is held reversed
     c = opts.y != 0 ? 1 - c.xxxx : c;
@@ -425,7 +430,7 @@ struct PassConstants {
     float opts[4] = {};
     uint32_t swizzle[4] = {kIdentitySwizzle};  // [2]: through the gamma ramp, the shown frame only
     float colour[4] = {};
-    float ints[4] = {};  // an integer resolve's range and exponent adjust (IntegerResolve)
+    float ints[4] = {};  // an integer resolve's range and exponent adjust (IntegerResolve), 1 for a halved one
     float mix[12] = {};  // FrameColour's rows, the shown frame only
 };
 
@@ -589,7 +594,7 @@ private:
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void ReleaseUnused();
-    void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
+    void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r, bool halved = false);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
     void LatchCpuRead(const uint32_t fetch[6]);
     void ReadBackResolve(CpuRead& read, Resolved& from);
@@ -710,7 +715,7 @@ private:
     WorkPool pool_;  // after what its jobs use, so it stops first
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
-    uint64_t resolves_ = 0;  // so far
+    uint64_t steps_ = 0;  // clears and resolves so far
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<uint32_t, Exports> exports_;    // by address
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
@@ -1177,6 +1182,7 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
             ctx_->ClearDepthStencilView(t.dsv.Get(), f, 1 - z, stencil);
         }
     } else if (flags & kClearColors) {
+        t.written = steps_;
         float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
         if (rect) {
             ctx_->ClearView(t.rtv.Get(), held, rect, 1);
@@ -1805,6 +1811,7 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
         Target* t = ColorTarget(s, i, height);
         if (!t) continue;
         ApplySpanClear(*t);
+        t->written = steps_;
         if (!b.rt) b.rt = t;
         b.color[i] = t;
         rtv[i] = t->rtv.Get();
@@ -2276,6 +2283,7 @@ void D3D11Backend::ReadExports(uint32_t) {
 void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                          const Rect* rect) {
     g_perf.clears++;
+    steps_++;
     uint32_t height = TargetHeight(s);
     uint32_t width = TargetWidth(s);
     Rect r = GuestScissor(s, width, height);
@@ -2306,22 +2314,25 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
 void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     g_perf.resolves++;
-    resolves_++;
+    steps_++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
+    Target* halved = src ? DrawnAs1x(targets_, *src) : nullptr;
     if (src) ApplySpanClear(*src);
+    if (halved) ApplySpanClear(*halved);
+    Target* from = halved ? halved : src;
     const xenos::FormatInfo& fi = xenos::Info(xenos::TexFormat(r.dst_format));
     bool copies = src && (!hooks_ || hooks_->Resolving(*this, s, *src, r));
     if (src && cap_) {
-        std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
-                     src->surface.base, r.dst_base, r.dst_format);
+        std::fprintf(cap_, "%04u resolve %s %u to %08X format %u%s\n", cap_i_, src->depth ? "depth" : "colour",
+                     src->surface.base, r.dst_base, r.dst_format, halved ? " halved" : "");
         std::fprintf(cap_, "     rect %d %d %d %d at %d %d bias %d clear %X colour %g %g %g %g z %g\n", r.rect.x1,
                      r.rect.y1, r.rect.x2, r.rect.y2, r.dst_x, r.dst_y, r.exp_bias, r.clear, r.clear_color[0],
                      r.clear_color[1], r.clear_color[2], r.clear_color[3], r.clear_z);
         CapState(cap_, s);
         char name[48];
         std::snprintf(name, sizeof(name), "%04u_resolve_%08X", cap_i_++, r.dst_base);
-        CapSave(*src, name);
+        CapSave(*from, name);
     }
     if (copies && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && r.dst_level < r.dst_levels) {
         uint32_t w = std::max(r.dst_pitch, 1u);
@@ -2330,14 +2341,14 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         float ints[4] = {};
         IntegerResolve(r, host, ints);
         if (RawResolve(s, r, src->depth, src->surface.format)) host = ColorFormat(src->surface.format);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, src->scale, r.dst_faces,
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, from->scale, r.dst_faces,
                                        r.dst_levels);
         dst.copied = -1;
         dst.guest_bytes = w * h * fi.bytes * r.dst_faces;
-        dst.written = resolves_;
+        dst.written = steps_;
         dst.used = presents_;
         dst.float10 = RawResolve(s, r, src->depth, src->surface.format);
-        if (dst.tex) CopyResolve(*src, dst, r);
+        if (dst.tex) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.tex && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);
         if (read != cpu_reads_.end()) ReadBackResolve(read->second, dst);
@@ -2487,7 +2498,7 @@ void D3D11Backend::Copy(const CopyArgs& c) {
         Resolved& in = resolved_[ResolvedKey(src.base, key)];
         Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, in.scale);
         out.copied = int32_t(dst.format);
-        out.written = resolves_;
+        out.written = steps_;
         out.used = presents_;
         if (out.tex) CopyResolved(in, out, sr, dr);
     }
@@ -2606,7 +2617,8 @@ void D3D11Backend::LandCpuReads(bool wait) {
     }
 }
 
-void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r) {
+// halved: src has twice the rect's pixels each way (DrawnAs1x)
+void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r, bool halved) {
     bool ms = src.samples > 1;
     Pass pass = ms ? Pass::ResolveMs : Pass::Resolve;
     if (!EnsurePass(pass)) return;
@@ -2618,10 +2630,11 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     RECT to = HostRect(span, ds);
     float bias = src.depth ? 1.0f : std::exp2(float(r.exp_bias));
     PassConstants c;
-    c.rect[0] = r.rect.x1 * ss + (to.left - r.dst_x * ds) * k;
-    c.rect[1] = r.rect.y1 * ss + (to.top - r.dst_y * ds) * k;
-    c.rect[2] = (to.right - to.left) * k;
-    c.rect[3] = (to.bottom - to.top) * k;
+    int32_t step = halved ? 2 : 1;
+    c.rect[0] = (r.rect.x1 * ss + (to.left - r.dst_x * ds) * k) * step;
+    c.rect[1] = (r.rect.y1 * ss + (to.top - r.dst_y * ds) * k) * step;
+    c.rect[2] = (to.right - to.left) * k * step;
+    c.rect[3] = (to.bottom - to.top) * k * step;
     c.opts[0] = float(src.samples);
     // 2 cuts depth to the 20e4 of a k_24_8_FLOAT texture
     float depth = src.depth ? 1.0f : 0.0f;
@@ -2631,8 +2644,9 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
     DXGI_FORMAT held = DXGI_FORMAT_UNKNOWN;
     if (!src.depth) IntegerResolve(r, held, c.ints);
-    c.mix[0] = LastTexel(r.rect.x2, ss, uint32_t(span.x2) >= dst.width);
-    c.mix[1] = LastTexel(r.rect.y2, ss, uint32_t(span.y2) >= dst.height);
+    if (halved) c.ints[3] = 1;
+    c.mix[0] = LastTexel(r.rect.x2 * step, ss, uint32_t(span.x2) >= dst.width);
+    c.mix[1] = LastTexel(r.rect.y2 * step, ss, uint32_t(span.y2) >= dst.height);
     D3D11_VIEWPORT vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
     LONG level_w = std::max(LONG(std::ceil(dst.width * ds)) >> r.dst_level, 1L);
     LONG level_h = std::max(LONG(std::ceil(dst.height * ds)) >> r.dst_level, 1L);

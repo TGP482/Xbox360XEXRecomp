@@ -276,7 +276,6 @@ struct Target : TargetBase {
     uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
     bool drawn = false;       // since its last resolve
     bool waited = false;      // a draw into it was left out since then, its shaders still building
-    uint64_t written = 0;     // steps_ at its last colour draw or clear
     // channels a depth texture's bytes were drawn to, for the depth target at its place: red is stencil, the rest depth
     uint32_t depth_bytes = 0;
 };

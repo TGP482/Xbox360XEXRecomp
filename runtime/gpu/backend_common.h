@@ -28,6 +28,7 @@
 #include "app/app.h"
 #include "gpu/shaders.h"
 #include "gpu/state.h"
+#include "gpu/target.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
 
@@ -173,6 +174,17 @@ inline uint64_t TargetMapKey(uint32_t base, uint32_t format, uint32_t samples, b
     uint64_t k = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(samples) << 17 |
                  uint64_t(width) << 24;
     return k ^ key * 0x9E3779B97F4A7C15ull;
+}
+
+// the target a 4x resolve reads when its pixels were last drawn without multisampling, twice as wide: the console's
+// four samples a pixel are 2x2 of its pixels, so the title halves a picture with one resolve. Null for any other
+template <class Targets>
+typename Targets::mapped_type* DrawnAs1x(Targets& targets, const TargetBase& src) {
+    const Edram& sf = src.surface;
+    if (src.depth || sf.samples != 4) return nullptr;
+    auto made = targets.find(TargetMapKey(sf.base, sf.format, 1, false, src.width * 2, src.key));
+    bool newer = made != targets.end() && made->second.written > src.written;
+    return newer ? &made->second : nullptr;
 }
 
 // host pixel i holds title position i / scale, as the scaled geometry rasterizes, so tiles meet without a gap

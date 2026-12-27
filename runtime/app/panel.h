@@ -24,6 +24,7 @@ void Pad(int port, input::Pad& pad);  // the game gets no buttons while the pane
 
 bool IsOpen();
 void Toggle();
+void OpenPage(int page);  // 0 the settings, then the game's tabs in the order they were added
 // the console's screens, in place of the settings
 bool ShowAchievements();  // the title's list: achievements = ShowAchievements
 bool ShowSignIn();        // a keyboard for the profile's name: sign_in = ShowSignIn
@@ -60,6 +61,8 @@ struct Rows {
     const char* after;
     void (*draw)();
     void (*restore)();  // on Defaults, may be null
+    // in place of that row, a null draw leaves it out; the FPS counter and achievement popup are then the game's own
+    bool instead = false;
 };
 void AddRows(const Rows& rows);
 

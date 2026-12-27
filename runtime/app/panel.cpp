@@ -513,6 +513,11 @@ bool Greyed(RowId id) {
     return id == RowId::DumpFormat && !Get().dump_textures;
 }
 
+bool Replaced(std::string_view label) {
+    return std::any_of(g_game_rows.begin(), g_game_rows.end(),
+                       [&](const Rows& rows) { return rows.instead && label == rows.after; });
+}
+
 // left out where the game colours the frame itself, has a fixed frame rate, one language or no voice chat
 bool Hidden(RowId id) {
     if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
@@ -766,9 +771,9 @@ void DrawRow(const Row& r) {
 
 void DrawRows() {
     for (const Row& r : kRows) {
-        if (!Hidden(r.id)) DrawRow(r);
+        if (!Hidden(r.id) && !Replaced(r.label)) DrawRow(r);
         for (const Rows& rows : g_game_rows) {
-            if (std::string_view(rows.after) == r.label) rows.draw();
+            if (rows.draw && std::string_view(rows.after) == r.label) rows.draw();
         }
     }
 }
@@ -776,6 +781,7 @@ void DrawRows() {
 // Pages, the settings first and then the game's tabs
 
 int g_page = 0;
+bool g_page_set = false;  // by OpenPage, the tab bar goes there on its next frame
 std::atomic<bool> g_focus_first{true};  // the page's first row takes the focus
 
 int PageCount() { return int(g_tabs.size()) + 1; }
@@ -793,6 +799,7 @@ void DrawTabs() {
         g_page = Wrap(g_page, step, count);
         g_focus_first = true;
     }
+    bool set = std::exchange(g_page_set, false) || step;
     ImGui::PushStyleColor(ImGuiCol_Tab, g_colors.tab);
     ImGui::PushStyleColor(ImGuiCol_TabHovered, g_colors.tab_hovered);
     ImGui::PushStyleColor(ImGuiCol_TabSelected, g_colors.selected);
@@ -806,10 +813,10 @@ void DrawTabs() {
             ImGui::SetNextItemWidth(w);
             const ImVec4& open = g_colors.selected_text.w > 0 ? g_colors.selected_text : g_colors.heading;
             ImGui::PushStyleColor(ImGuiCol_Text, i == g_page ? open : g_colors.text);
-            ImGuiTabItemFlags select = step && i == g_page ? ImGuiTabItemFlags_SetSelected : 0;
+            ImGuiTabItemFlags select = set && i == g_page ? ImGuiTabItemFlags_SetSelected : 0;
             std::string title = Translate(PageTitle(i));
             if (ImGui::BeginTabItem(title.c_str(), nullptr, select)) {
-                if (!step) g_page = i;
+                if (!set) g_page = i;
                 ImGui::EndTabItem();
             }
             ImGui::PopStyleColor();
@@ -1807,6 +1814,15 @@ void Toggle() {
     if (closed == Screen::Text) xam::AnswerText(g_ask, g_done ? &g_typed : nullptr);
 }
 
+void OpenPage(int page) {
+    std::lock_guard lock(UiLock());
+    if (IsOpen() && g_screen != Screen::Settings) return;
+    if (!IsOpen()) Toggle();
+    g_page = std::clamp(page, 0, PageCount() - 1);
+    g_page_set = true;
+    g_focus_first = true;
+}
+
 bool ShowAchievements() { return Open(Screen::Achievements); }
 
 bool ShowSignIn() {
@@ -1843,9 +1859,9 @@ void Draw(double fps) {
     ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.5f);
     UpdateCursor();
     if (IsOpen()) UpdateFocus();
-    if (Get().fps_counter) DrawFpsCounter(fps);
+    if (Get().fps_counter && !Replaced("FPS COUNTER")) DrawFpsCounter(fps);
     if (IsOpen()) DrawPanel();
-    if (StepPopup()) DrawPopup();
+    if (!Replaced("ACHIEVEMENT NOTIFICATION") && StepPopup()) DrawPopup();
 }
 
 // F10 is a system key, so Windows' menu key handling is kept away from it

@@ -300,6 +300,7 @@ XAM_EXPORT(0xAE7, AdCacheOpen) { return kNoSuchFile; }
 
 XAM_EXPORT(0x3CD, XGetLanguage) { return app::BootLanguage(); }
 XAM_EXPORT(0x3CC, XGetGameRegion) { return 0xFF; }  // North America
+XAM_EXPORT(0x5D7, XGetLocale) { return 36; }  // United States
 XAM_EXPORT(0x3CB, XGetAVPack) { return 1; }  // component, high definition
 
 // XVIDEO_MODE: width, height, interlaced, widescreen, high definition, refresh rate, standard

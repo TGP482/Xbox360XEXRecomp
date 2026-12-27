@@ -1362,12 +1362,13 @@ uint64_t GetFrequencyRatio(PPCContext&, const Args& a) {
     });
 }
 
-// (voice, rate): a coded voice only with nothing queued
+// (voice, rate): also with buffers queued
 uint64_t SetSourceSampleRate(PPCContext&, const Args& a) {
     uint32_t rate = a[1];
     return WithSource(a[0], [&](Voice& v) {
-        if (!rate || (Coded(v) && !v.buffers.empty())) return kInvalidCall;
-        v.rate = rate;
+        if (!rate) return kInvalidCall;
+        if (std::exchange(v.rate, rate) == rate) return kOk;
+        v.line = {};
         if (v.xma) v.xma = std::make_unique<audio::XmaDecoder>(rate, v.channels);
         v.wma_format.rate = rate;
         if (v.wma) v.wma = std::make_unique<audio::WmaDecoder>(v.wma_format);

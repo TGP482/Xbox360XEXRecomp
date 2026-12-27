@@ -36,6 +36,8 @@ constexpr uint32_t kXnDnsAddresses = 0x08;
 constexpr uint32_t kXnDnsMax = 8;
 constexpr uint32_t kFdSetMax = 64;  // fd_set: count, then the sockets
 constexpr uint32_t kWsaDataSize = 0x190;
+constexpr uint32_t kStartupParamsSize = 13;  // XNetStartupParams, its own size in the first byte
+constexpr uint32_t kOptStartupParams = 1;    // XNET_OPTID_STARTUP_PARAMS
 
 constexpr uint32_t kSocketError = 0xFFFFFFFF;
 constexpr uint32_t kLinkUp = 0x01 | 0x02 | 0x08;   // active, 100 Mbps, full duplex
@@ -172,6 +174,24 @@ void Init() {
         LOGR("net: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
         std::thread(Pump).detach();
     });
+}
+
+std::array<uint8_t, kStartupParamsSize> g_startup;
+uint32_t g_starts = 0;  // XNetStartup and WSAStartup calls not cleaned up yet
+
+// the first start's parameters stay until the last cleanup, later ones only count
+void Start(uint32_t params) {
+    Init();
+    std::lock_guard lock(g_lock);
+    if (g_starts++) return;
+    g_startup = {uint8_t(kStartupParamsSize)};
+    if (params && R8(params) == kStartupParamsSize) std::memcpy(g_startup.data(), HostPtr(params), kStartupParamsSize);
+}
+
+uint32_t Cleanup() {
+    std::lock_guard lock(g_lock);
+    if (g_starts) g_starts--;
+    return 0;
 }
 
 uint32_t Fail(int err) {
@@ -485,7 +505,7 @@ std::vector<char> HostOption(int name, uint32_t va, uint32_t len) {
 
 // (caller, version, WSADATA out)
 XAM_EXPORT(0x1, NetDll_WSAStartup) {
-    Init();
+    Start(0);
     if (a[2]) {
         std::memset(HostPtr(a[2]), 0, kWsaDataSize);
         W16(a[2], uint16_t(a[1]));
@@ -494,7 +514,7 @@ XAM_EXPORT(0x1, NetDll_WSAStartup) {
     return 0;
 }
 
-XAM_EXPORT(0x2, NetDll_WSACleanup) { return 0; }
+XAM_EXPORT(0x2, NetDll_WSACleanup) { return Cleanup(); }
 XAM_EXPORT(0x1B, NetDll_WSAGetLastError) { return t_error; }
 
 // (error)
@@ -848,12 +868,13 @@ XAM_EXPORT(0x1A, NetDll_inet_addr) {
 
 // XNet
 
+// (caller, XNetStartupParams or null)
 XAM_EXPORT(0x33, NetDll_XNetStartup) {
-    Init();
+    Start(a[1]);
     return 0;
 }
 
-XAM_EXPORT(0x34, NetDll_XNetCleanup) { return 0; }
+XAM_EXPORT(0x34, NetDll_XNetCleanup) { return Cleanup(); }
 
 // (id out): Live gives it when the console signs in there
 XAM_EXPORT(0x135, XNetLogonGetMachineID) {
@@ -1010,6 +1031,17 @@ XAM_EXPORT(0x4B, NetDll_XNetGetEthernetLinkStatus) { return kLinkUp; }
 
 // (caller, reset): flags for system link broadcasts from other versions of the title, none seen
 XAM_EXPORT(0x4C, NetDll_XNetGetBroadcastVersionStatus) { return 0; }
+
+// (caller, option, value out, its size in and out)
+XAM_EXPORT(0x4E, NetDll_XNetGetOpt) {
+    if (a[1] != kOptStartupParams) return WSAEINVAL;
+    bool fits = R32(a[3]) >= kStartupParamsSize;
+    W32(a[3], kStartupParamsSize);
+    if (!fits) return WSAEMSGSIZE;
+    std::lock_guard lock(g_lock);
+    std::memcpy(HostPtr(a[2]), g_startup.data(), kStartupParamsSize);
+    return 0;
+}
 
 }  // namespace kernel
 

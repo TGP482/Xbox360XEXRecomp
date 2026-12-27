@@ -37,6 +37,8 @@ struct TargetBase {
     uint64_t tag = ~0ull;   // the hooks'
     uint64_t used = 0;      // the present it was last bound, cleared or resolved in
     uint64_t written = 0;   // the renderer's steps_ at its last colour draw or clear
+    // channels a depth target's bytes were drawn to, for the depth target at its place: red is stencil, the rest depth
+    uint32_t depth_bytes = 0;
     Picture* copy = nullptr;     // RenderContext::CopyTarget's
     Picture* stencil = nullptr;  // RenderContext::ReadStencil's
 };

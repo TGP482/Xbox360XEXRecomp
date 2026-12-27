@@ -52,6 +52,8 @@ struct Target {
     bool drawn = false;   // since its last resolve
     bool waited = false;  // a draw into it was left out since then, its shaders still building
     uint64_t written = 0;  // the renderer's count of clears and resolves at its last colour draw or clear
+    // channels a depth target's bytes were drawn to, for the depth target at its place: red is stencil, the rest depth
+    uint32_t depth_bytes = 0;
 };
 
 // what the renderer lends an extension, on the thread that draws

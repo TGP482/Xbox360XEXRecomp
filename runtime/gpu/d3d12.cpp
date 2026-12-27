@@ -276,8 +276,6 @@ struct Target : TargetBase {
     uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
     bool drawn = false;       // since its last resolve
     bool waited = false;      // a draw into it was left out since then, its shaders still building
-    // channels a depth texture's bytes were drawn to, for the depth target at its place: red is stencil, the rest depth
-    uint32_t depth_bytes = 0;
 };
 
 constexpr uint32_t kNoView = ~0u;
@@ -335,6 +333,7 @@ struct ResolveShift {
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
     uint32_t float10 = 0;  // of slots, Resolved::float10 ones (DrawConstants::float10_ps)
+    uint32_t half = 0;     // of slots, 16 bit floats read as their bits (DrawConstants::float10_ps)
     float shift = 0;
     uint32_t screens = 0;  // of slots, colour resolves past scale 1
     uint32_t soft = 0;     // of screens, Resolved::soft ones
@@ -1243,6 +1242,7 @@ private:
     std::unordered_map<uint64_t, Resolved> depth_bytes_;  // of depth resolves in byte_reads_, by ResolvedKey
     std::unordered_set<uint32_t> byte_reads_;  // addresses of depth resolves a shader read as 8888
     uint64_t steps_ = 0;  // clears and resolves so far
+    std::atomic<bool> depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::mutex exports_lock_;  // the next two, as lanes draw side by side
     std::unordered_map<uint32_t, Exports> exports_;  // by address
     std::vector<ComPtr<ID3D12Resource>> outgrown_exports_;
@@ -2221,7 +2221,7 @@ ID3D12PipelineState* D3D12Backend::EnsurePutDepthPipeline(uint32_t pass) {
 // the depth target s names takes the bytes last drawn at its place: a title puts its scene's depth back this way.
 // Before the draw binds anything
 void D3D12Backend::PutDepth(const State& s) {
-    if (byte_reads_.empty() || !OnRenderThread()) return;
+    if (!depth_drawn_ || !OnRenderThread()) return;
     Edram sf = DepthSurface(s);
     uint64_t key = 0;
     if (hooks_ && !hooks_->TargetKey(sf, true, key)) return;
@@ -2631,6 +2631,10 @@ Texture* D3D12Backend::EnsureTexture(const xenos::TextureFetch& t) {
         uint32_t block = xenos::Info(t.format).host_block;
         uint32_t w = (t.width + block - 1) / block * block;
         uint32_t h = (t.height + block - 1) / block * block;
+        if (uint32_t rows = xenos::LongRows(t); rows > 1) {
+            w = xenos::kLongRow;
+            h = rows;
+        }
         D3D12_RESOURCE_DESC d = TextureDesc(tex.format, w, h, t.depth, tex.levels, volume);
         tex.state = D3D12_RESOURCE_STATE_COPY_DEST;
         tex.res = PlaceTexture(d, tex.state);
@@ -2888,10 +2892,11 @@ void ReadFetch(const State& s, uint32_t index, uint32_t out[6]) {
     for (uint32_t k = 0; k < 6; k++) out[k] = Be32(s.fetch + (index * 6 + k) * 4);
 }
 
-// a draw of a depth texture's bytes into an 8888 target, which leaves them in a depth target at the same place
+// a draw of a depth texture's bytes into an 8888 target, which leaves them in a depth target at the same place. Or of a
+// float texture's bits, a distance the title looks its depth up by
 bool D3D12Backend::PutsDepthBytes(const State& s) {
     bool tests = Bits(s.Reg(kRbDepthControl), 0, 2);
-    if (byte_reads_.empty() || !s.ps || tests || !Bits(s.Reg(kRbColorMask), 0, 4)) return false;
+    if (!s.ps || tests || !Bits(s.Reg(kRbColorMask), 0, 4)) return false;
     Edram sf = ColorSurface(s, 0);
     if (sf.format != 0 || sf.samples != 1) return false;
     const std::vector<TextureBinding>& textures = s.ps->info.textures;
@@ -2899,7 +2904,7 @@ bool D3D12Backend::PutsDepthBytes(const State& s) {
         uint32_t fetch[6];
         ReadFetch(s, textures[i].fetch, fetch);
         Resolved* r = FindResolved(xenos::DecodeTextureFetch(fetch), textures[i], ShaderStage::Pixel, i);
-        if (r && r->bytes) return true;
+        if (r && (r->bytes || xenos::ReadsHalfBits(fetch, r->format))) return true;
     }
     return false;
 }
@@ -3162,6 +3167,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
                 t.resolves.slots |= 1u << i;
                 if (point) t.resolves.point |= 1u << i;
                 if (t.shown[i].float10) t.resolves.float10 |= 1u << i;
+                if (xenos::ReadsHalfBits(t.fetch[i], t.shown[i].res->GetDesc().Format)) t.resolves.half |= 1u << i;
                 xenos::TextureFetch fetch = xenos::DecodeTextureFetch(t.fetch[i]);
                 bool depth = xenos::IsDepthFormat(fetch.format);
                 if (point && depth) t.resolves.depth |= 1u << i;
@@ -4010,7 +4016,10 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     for (Target* t : bound.color) {
         if (t) t->written = steps_;
     }
-    if (bound.rt && PutsDepthBytes(s)) bound.rt->depth_bytes |= Bits(s.Reg(kRbColorMask), 0, 4);
+    if (bound.rt && PutsDepthBytes(s)) {
+        bound.rt->depth_bytes |= Bits(s.Reg(kRbColorMask), 0, 4);
+        depth_drawn_ = true;
+    }
 
     DrawConstants c{};
     FillDrawConstants(s, bound, c);
@@ -4032,6 +4041,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     c.point_ps = L().draw_resolves[1].point;
     c.depth_ps = L().draw_resolves[1].depth;
     if (!bound.rt || !IntegerForm(s, 0, *bound.rt)) c.float10_ps = L().draw_resolves[1].float10;
+    c.float10_ps |= L().draw_resolves[1].half;
     bool soft = WidenTaps(L().draw_resolves[1], ps_info.taps, bound.w, bound.h, c);
     if (bound.rt) {
         bound.rt->draws++;

@@ -183,6 +183,19 @@ struct Level {
 // level 0 and its mips, the packed tail's included
 std::vector<Level> Levels(const TextureFetch& t);
 
+// a 1D texture can be wider than any host's: it is held as rows of this many texels (LongRow in the shader)
+constexpr uint32_t kLongRow = 4096;
+inline uint32_t LongRows(const TextureFetch& t) {
+    bool folds = t.dimension == Dimension::D1 && t.width > kLongRow;
+    return folds ? (t.width + kLongRow - 1) / kLongRow : 1;
+}
+
+// an integer fetch of 16 bit texels
+bool Integer16(const uint32_t fetch[6]);
+
+// one of texels the host holds as 16 bit floats: the title wants the bits they are stored as
+bool ReadsHalfBits(const uint32_t fetch[6], DXGI_FORMAT held);
+
 // one face or slice of a level as host rows: untiled, byte order fixed, converted; row_pitch is its row size
 void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint32_t slice, std::vector<uint8_t>& out,
                uint32_t& row_pitch);

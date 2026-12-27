@@ -148,6 +148,7 @@ struct ResolveShift {
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
     uint32_t float10 = 0;  // of slots, Resolved::float10 ones (DrawConstants::float10_ps)
+    uint32_t half = 0;     // of slots, 16 bit floats read as their bits (DrawConstants::float10_ps)
     float shift = 0;
 };
 
@@ -186,6 +187,26 @@ typename Targets::mapped_type* DrawnAs1x(Targets& targets, const TargetBase& src
     bool newer = made != targets.end() && made->second.written > src.written;
     return newer ? &made->second : nullptr;
 }
+
+// an untested draw of a float texture's bits into an 8888 target: a title puts its scene's depth back this way,
+// through a table from distance to depth. The channels it writes, 0 for any other draw
+inline uint32_t DepthBytesDrawn(const State& s, const ResolveShift& read) {
+    Edram sf = ColorSurface(s, 0);
+    bool tests = Bits(s.Reg(kRbDepthControl), 0, 2);
+    return read.half && !tests && sf.format == 0 && sf.samples == 1 ? Bits(s.Reg(kRbColorMask), 0, 4) : 0;
+}
+
+// the target whose bytes the depth target s names takes, null for none
+template <class Targets, class Hooks>
+typename Targets::mapped_type* DepthBytesFor(Targets& targets, const State& s, Hooks* hooks) {
+    Edram sf = DepthSurface(s);
+    uint64_t key = 0;
+    if (hooks && !hooks->TargetKey(sf, true, key)) return nullptr;
+    auto made = targets.find(TargetMapKey(sf.base, 0, sf.samples, false, TargetWidth(s), key));
+    return made != targets.end() && made->second.depth_bytes ? &made->second : nullptr;
+}
+
+constexpr uint32_t kPutDepthPasses = 9;  // depth, then each stencil bit
 
 // host pixel i holds title position i / scale, as the scaled geometry rasterizes, so tiles meet without a gap
 inline RECT HostRect(const Rect& r, float scale) {

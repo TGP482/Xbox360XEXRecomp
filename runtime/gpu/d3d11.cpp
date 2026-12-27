@@ -340,7 +340,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 
 // the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
 // multisampled, a depth reversed back; blit samples with taps per axis, gamma encoding when asked; clear_depth writes
-// p.colour.x as depth
+// p.colour.x as depth; put_depth and put_stencil write a depth target from its bytes
 const char* kPassHlsl = R"(
 cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 ints; float4 mix[3]; };
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
@@ -422,6 +422,26 @@ float4 blit(O i) : SV_Target {
 }
 #endif
 float clear_depth(O i) : SV_Depth { return colour.x; }
+#if !MS
+// a depth target's bytes in an 8888 target, back into the depth target. The console keeps the two halves of a depth
+// tile, 40 of its 80 pixels each, the other way round from a colour tile's
+uint4 DepthTexel(float2 at) {
+    float half_tile = 40 * opts.x;
+    at.x += uint(at.x / half_tile) & 1 ? -half_tile : half_tile;
+    return uint4(round(img.Load(int3(at, 0)) * 255));
+}
+float put_depth(O i) : SV_Depth {
+    uint4 t = DepthTexel(i.p.xy);
+    uint bits = t.y | t.z << 8 | t.w << 16;
+    float z = bits / 16777215.0;
+    if (opts.y != 0) z = bits >> 20 ? asfloat((bits << 3) + 0x38000000u) : bits / 17179869184.0;
+    // depth is held reversed
+    return 1 - z;
+}
+void put_stencil(O i) {
+    if (!(DepthTexel(i.p.xy).x >> uint(opts.z) & 1)) discard;
+}
+#endif
 )";
 
 // b0 of kPassHlsl
@@ -434,7 +454,7 @@ struct PassConstants {
     float mix[12] = {};  // FrameColour's rows, the shown frame only
 };
 
-enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, ClearDepth, Count };
+enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, ClearDepth, PutDepth, PutStencil, Count };
 
 // XEX_PERF: what one second of frames cost, logged once a second
 struct Perf {
@@ -532,6 +552,9 @@ private:
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const RECT* rect);
     void ClearDepthRect(Target& t, uint32_t flags, float z, uint8_t stencil, const RECT& rect);
+    void RunDepthPass(Pass p, Target& t, ID3D11ShaderResourceView* src, const PassConstants& c, bool depth,
+                      uint8_t stencil_mask, uint8_t stencil, const RECT& rect);
+    void PutDepth(const State& s);
     void ClearSpan(const Target& cleared, uint32_t flags, const float color[4], float z, uint8_t stencil);
     void ApplySpanClear(Target& t);
     uint32_t Samples(uint32_t want);
@@ -716,6 +739,7 @@ private:
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     uint64_t steps_ = 0;  // clears and resolves so far
+    bool depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<uint32_t, Exports> exports_;    // by address
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
@@ -1183,6 +1207,7 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
         }
     } else if (flags & kClearColors) {
         t.written = steps_;
+        t.depth_bytes = 0;
         float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
         if (rect) {
             ctx_->ClearView(t.rtv.Get(), held, rect, 1);
@@ -1194,22 +1219,53 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
 
 // Direct3D 11 clears a depth target only whole: a rect of it is drawn over, depth and stencil written always
 void D3D11Backend::ClearDepthRect(Target& t, uint32_t flags, float z, uint8_t stencil, const RECT& rect) {
-    if (!EnsurePass(Pass::ClearDepth)) return;
     PassConstants c;
     c.colour[0] = z;
+    RunDepthPass(Pass::ClearDepth, t, nullptr, c, flags & kClearZ, (flags & kClearStencil) ? 0xFF : 0, stencil, rect);
+}
+
+// a pass into t's depth and the stencil bits of the mask
+void D3D11Backend::RunDepthPass(Pass p, Target& t, ID3D11ShaderResourceView* src, const PassConstants& c, bool depth,
+                                uint8_t stencil_mask, uint8_t stencil, const RECT& rect) {
+    if (!EnsurePass(p)) return;
     D3D11_DEPTH_STENCIL_DESC dd{};
     pass_depth_[1]->GetDesc(&dd);
-    dd.DepthWriteMask = (flags & kClearZ) ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
-    dd.StencilWriteMask = (flags & kClearStencil) ? 0xFF : 0;
+    dd.DepthWriteMask = depth ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+    dd.StencilWriteMask = stencil_mask;
     ComPtr<ID3D11DepthStencilState> state;
     dev_->CreateDepthStencilState(&dd, &state);
     D3D11_VIEWPORT vp{0, 0, float(t.w), float(t.h), 0, 1};
-    SetPass(Pass::ClearDepth, nullptr, c, vp, rect);
+    // the target first: a source still bound as one would be dropped from the shader
     ctx_->OMSetRenderTargets(0, nullptr, t.dsv.Get());
+    SetPass(p, src, c, vp, rect);
     ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     ctx_->OMSetDepthStencilState(state.Get(), stencil);
     ctx_->Draw(4, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    ctx_->PSSetShaderResources(0, 1, &none);
     Unbind();
+}
+
+// the depth target s names takes the bytes last drawn at its place (DepthBytesDrawn)
+void D3D11Backend::PutDepth(const State& s) {
+    Target* bytes = depth_drawn_ ? DepthBytesFor(targets_, s, hooks_) : nullptr;
+    Target* depth = bytes ? DepthTarget(s, TargetHeight(s)) : nullptr;
+    if (!depth) return;
+    uint32_t drawn = std::exchange(bytes->depth_bytes, 0);
+    bool puts_stencil = Bits(drawn, 0, 1);
+    bool puts_depth = Bits(drawn, 1, 3) == 7;
+    ApplySpanClear(*depth);
+    RECT area{0, 0, LONG(depth->w), LONG(std::min(bytes->h, depth->h))};
+    if (puts_stencil) ClearDepthRect(*depth, kClearStencil, 0, 0, area);
+    for (uint32_t i = 0; i < kPutDepthPasses; i++) {
+        if (!(i ? puts_stencil : puts_depth)) continue;
+        PassConstants c;
+        c.opts[0] = depth->scale;
+        c.opts[1] = float(depth->surface.format);
+        c.opts[2] = i ? float(i - 1) : 0;
+        uint8_t bit = i ? uint8_t(1 << (i - 1)) : 0;
+        RunDepthPass(i ? Pass::PutStencil : Pass::PutDepth, *depth, bytes->srv.Get(), c, i == 0, bit, 0xFF, area);
+    }
 }
 
 // the console clears EDRAM: every target the cleared range holds is cleared with it
@@ -1376,7 +1432,8 @@ ID3D11RasterizerState* D3D11Backend::RasterState(const StateKey& k) {
 // kPassHlsl's vertex shader and the pass's pixel shader, compiled once
 bool D3D11Backend::EnsurePass(Pass p) {
     if (pass_ps_[size_t(p)]) return true;
-    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "clear_depth"};
+    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "clear_depth",
+                                           "put_depth", "put_stencil"};
     bool ms = p == Pass::ResolveMs;
     std::string defs = std::string("#define MS ") + (ms ? "1" : "0") + "\n#define FILTER " +
                        (p == Pass::ResolveFilter ? "1" : "0") + "\n";
@@ -1517,6 +1574,10 @@ Texture* D3D11Backend::EnsureTexture(const xenos::TextureFetch& t) {
         uint32_t block = xenos::Info(t.format).host_block;
         uint32_t w = (t.width + block - 1) / block * block;
         uint32_t h = (t.height + block - 1) / block * block;
+        if (uint32_t rows = xenos::LongRows(t); rows > 1) {
+            w = xenos::kLongRow;
+            h = rows;
+        }
         HRESULT hr = E_FAIL;
         if (t.dimension == xenos::Dimension::D3) {
             D3D11_TEXTURE3D_DESC d{w, h, std::max(t.depth, 1u), tex.levels, tex.format, D3D11_USAGE_DEFAULT,
@@ -1757,6 +1818,7 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
         if (resolve && resolve->faces == 1) {
             AddResolve(resolves, i, resolve->scale, PointFiltered(b, t), xenos::IsDepthFormat(t.format));
             if (resolve->float10) resolves.float10 |= 1u << i;
+            if (xenos::ReadsHalfBits(fetch, resolve->format)) resolves.half |= 1u << i;
         }
         uint32_t slot = i < info.sampler_slots.size() ? info.sampler_slots[i] : i;
         if (slot < kDxbcSamplers && !samplers[slot]) samplers[slot] = Sampler(b, fetch);
@@ -2074,6 +2136,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (!given.count) return skip("no vertices");
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
+    if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
     DrawEnd draw_end{hooks_};
     DrawArgs edited;
     if (hooks_) {
@@ -2149,6 +2212,11 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     c.point_ps = draw_resolves_.point;
     c.depth_ps = draw_resolves_.depth;
     if (!bound.rt || !IntegerForm(s, 0, bound.rt->surface.format)) c.float10_ps = draw_resolves_.float10;
+    c.float10_ps |= draw_resolves_.half;
+    if (uint32_t drawn = bound.rt ? DepthBytesDrawn(s, draw_resolves_) : 0) {
+        bound.rt->depth_bytes |= drawn;
+        depth_drawn_ = true;
+    }
     BindConstants(s, c, bound.rt, k.blend[0]);
     g_perf.draws++;
 
@@ -2308,7 +2376,9 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
     for (uint32_t i = 0; i < 4; i++) {
         if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
     }
-    if (flags & (kClearZ | kClearStencil)) clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    if (!(flags & (kClearZ | kClearStencil))) return;
+    PutDepth(s);
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
 }
 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
@@ -2316,6 +2386,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     g_perf.resolves++;
     steps_++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
+    if (r.source >= 4) PutDepth(s);
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     Target* halved = src ? DrawnAs1x(targets_, *src) : nullptr;
     if (src) ApplySpanClear(*src);

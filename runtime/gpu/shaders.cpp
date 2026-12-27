@@ -1,4 +1,5 @@
 #include "gpu/shaders.h"
+#include "gpu/xenos_format.h"
 
 #include <algorithm>
 #include <bitset>
@@ -369,6 +370,13 @@ const char* kFloat10Bits = R"(float4 Float10Bits(float4 c) {
     return float4(bits / 1023, round(saturate(c.a) * 3) / 3);
 }
 )";
+const char* kHalfBits = "float4 HalfBits(float4 c) { return f32tof16(c); }\n";
+// texel x of a 1D texture held as rows (xenos::kLongRow), at its centre
+const char* kLongRowHlsl = R"(float2 LongRow(float x, float2 size) {
+    float i = clamp(floor(x), 0, size.x * size.y - 1);
+    return (float2(fmod(i, size.x), floor(i / size.x)) + 0.5) / size;
+}
+)";
 // an upscaled resolve read smaller: a tap blends the console texels around it, so it averages a 3 title texel box
 // over every host texel there. A blur of what such a pass drew reads 1:1 with taps about a title texel apart, so
 // each averages the title texel under it. Blurs and glows built this way keep their width at any scale
@@ -704,6 +712,8 @@ private:
     void PositionConstants();
     void PixelInputs();
     bool FollowsTexels() const;
+    // a fetch may read 16 bit floats as their bits
+    bool ReadsBits() const { return Pixel() && std::ranges::any_of(opt_.half, [](bool half) { return half; }); }
 
     ShaderStage stage_;
     const uint32_t* code_;
@@ -723,6 +733,7 @@ private:
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
     bool exports_memory_ = false;
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
+    bool line_fetches_ = false;     // 1D fetches
     bool gradients_ = false;        // pixel: a getGradients
     uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
     bool full_rounded_ = false;     // and its index rounding
@@ -1311,7 +1322,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         std::string wide_fetch = F("[branch] if (g_wide_ps >> %u & 1) ", t) +
                                  F("ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, smp.c_str(), t);
         std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
-        std::string float10 = F("if (g_float10_ps >> %u & 1) ft = Float10Bits(ft);", t);
+        const char* bits = opt_.half[t & 31] ? "HalfBits" : "Float10Bits";
+        std::string float10 = F("if (g_float10_ps >> %u & 1) ft = %s(ft);", t, bits);
         if (skips) {
             Line("float4 ft;");
             Open(F("[branch] if (g_resolved_ps >> %u & 1)", t));
@@ -1346,6 +1358,12 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                 if (!cube && (ox || oy || oz)) {
                     Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
                                 : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+                }
+                if (dim == kDim1D && op == kTextureFetch) {
+                    const char* texel = f.Unnormalized() ? "tc.x" : "tc.x * size.x * size.y";
+                    Line(F("if (size.x == %u && size.y > 1) ", xenos::kLongRow) +
+                         F("uv = LongRow(%s + %g, size);", texel, ox * 0.5));
+                    line_fetches_ = true;
                 }
             }
             if (wide) {
@@ -1643,6 +1661,8 @@ void CommitAlu() {
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kTitleSpan) + kFloat10Bits + kPointTexel + kWideTap;
+    if (ReadsBits()) s += kHalfBits;
+    if (line_fetches_) s += kLongRowHlsl;
     for (uint8_t g : opt_.gamma) {
         if (!g) continue;
         s += kLinear;
@@ -1820,7 +1840,10 @@ POut main(PIn i) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
         // a memory export's index comes from whole title pixels
         if (!info_.memexport) {
-            s += "    if (g_vpos_scale < 1) vpos = max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0);\n";
+            // a title laying out a tile's bytes splits it at a whole pixel, where the first host pixel has to land
+            const char* at = ReadsBits() ? "floor(i.pos.xy) * g_vpos_scale"
+                                         : "max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0)";
+            s += F("    if (g_vpos_scale < 1) vpos = %s;\n", at);
         }
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }

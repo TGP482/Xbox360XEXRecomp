@@ -21,6 +21,7 @@ void ReadAdjust(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
         }
         // dword 3 bit 0: integer texels, whose exponent their resolve applied (IntegerResolve)
         if (!(fetch[3] & 1)) opt.exp[i] = int8_t(t.exp_adjust);
+        opt.half[i] = xenos::Integer16(fetch);
         if (info.textures[i].texel_coords) opt.first_mip[i] = uint8_t(t.mip_min);
     }
 }

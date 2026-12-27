@@ -92,6 +92,7 @@ struct ShaderOptions {
     int8_t exp[32] = {};  // per ShaderInfo::textures entry: its fetch constant's exponent adjust, the texel times 2 to it
     uint8_t biased[32] = {};  // per ShaderInfo::textures entry: the fetched components read as twice the texel less 1
     uint8_t first_mip[32] = {};  // per ShaderInfo::textures entry: the mip whose texels unnormalized fetches count in
+    bool half[32] = {};  // per ShaderInfo::textures entry: an integer fetch of 16 bit texels (xenos::Integer16)
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
     bool title_depth = false;  // depth kept as the title writes it, for titles that keep far at 0 themselves
@@ -206,7 +207,8 @@ struct DrawConstants {
     uint32_t snap_centres;  // a w = 1 vertex on a title pixel's centre moves to the edge the console fills from
     uint32_t float10;  // colour targets drawn as 2_10_10_10_FLOAT, a bit each: their outputs keep within its range
     uint32_t blur_ps;  // of wide_ps, blurs of what such a pass drew: a tap reading 1:1 averages its title texel
-    uint32_t float10_ps;  // of resolved_ps, float texels the title reads as their 2_10_10_10_FLOAT bits
+    uint32_t float10_ps;  // of resolved_ps, float texels the title reads as their bits: 2_10_10_10_FLOAT's, or with
+                          // ShaderOptions::half the 16 bit floats'
 };
 
 // b3, per fetch instruction

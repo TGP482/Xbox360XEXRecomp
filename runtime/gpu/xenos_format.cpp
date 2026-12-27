@@ -271,7 +271,7 @@ std::vector<Level> Levels(const TextureFetch& t) {
     levels.push_back(base);
     // a level 0 in the tail has its mips beside it, with no address of their own
     uint32_t address = !t.mip_base && in_tail ? t.base : t.mip_base;
-    if (!address) return levels;
+    if (!address || LongRows(t) > 1) return levels;
     uint32_t faces = t.dimension == Dimension::Cube ? t.depth : 1;
     uint32_t last = std::min(t.mip_max, Log2(std::max(t.width, t.height)));
     for (uint32_t l = 1; l <= last; l++) {
@@ -428,6 +428,16 @@ void CopyLevel(const uint8_t* src, const TextureFetch& t, const Level& l, const 
 
 }  // namespace
 
+bool Integer16(const uint32_t fetch[6]) {
+    TexFormat f = TexFormat(Bits(fetch[1], 0, 6));
+    return (fetch[3] & 1) && (f == TexFormat::k_16 || f == TexFormat::k_16_16 || f == TexFormat::k_16_16_16_16);
+}
+
+bool ReadsHalfBits(const uint32_t fetch[6], DXGI_FORMAT held) {
+    return Integer16(fetch) && (held == DXGI_FORMAT_R16_FLOAT || held == DXGI_FORMAT_R16G16_FLOAT ||
+                                held == DXGI_FORMAT_R16G16B16A16_FLOAT);
+}
+
 void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint32_t slice, std::vector<uint8_t>& out,
                uint32_t& row_pitch) {
     const FormatInfo& fi = Info(t.format);
@@ -442,6 +452,10 @@ void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint
     else src += size_t(slice) * l.face_stride;
     if (fi.convert == Convert::None && expand == 1 && fi.host_bytes == fi.bytes) {
         CopyLevel(src, t, l, fi, bw, bh, z, out.data(), row_pitch);
+        if (uint32_t rows = LongRows(t); rows > 1) {
+            row_pitch = kLongRow * fi.host_bytes;
+            out.resize(size_t(row_pitch) * rows);
+        }
         return;
     }
     uint8_t block[16];

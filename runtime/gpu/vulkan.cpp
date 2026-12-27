@@ -633,7 +633,8 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 }
 
 // the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
-// multisampled, a depth reversed back; blit samples with taps per axis, gamma encoding when asked
+// multisampled, a depth reversed back; blit samples with taps per axis, gamma encoding when asked;
+// put_depth and put_stencil write a depth target from its bytes
 const char* kPassHlsl = R"(
 cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 ints; float4 mix[3]; };
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
@@ -714,6 +715,26 @@ float4 blit(O i) : SV_Target {
     return float4(c.rgb, opts.y > 0 ? c.a : 1);
 }
 #endif
+#if !MS
+// a depth target's bytes in an 8888 target, back into the depth target. The console keeps the two halves of a depth
+// tile, 40 of its 80 pixels each, the other way round from a colour tile's
+uint4 DepthTexel(float2 at) {
+    float half_tile = 40 * opts.x;
+    at.x += uint(at.x / half_tile) & 1 ? -half_tile : half_tile;
+    return uint4(round(img.Load(int3(at, 0)) * 255));
+}
+float put_depth(O i) : SV_Depth {
+    uint4 t = DepthTexel(i.p.xy);
+    uint bits = t.y | t.z << 8 | t.w << 16;
+    float z = bits / 16777215.0;
+    if (opts.y != 0) z = bits >> 20 ? asfloat((bits << 3) + 0x38000000u) : bits / 17179869184.0;
+    // depth is held reversed
+    return 1 - z;
+}
+void put_stencil(O i) {
+    if (!(DepthTexel(i.p.xy).x >> uint(opts.z) & 1)) discard;
+}
+#endif
 )";
 
 // b0 of kPassHlsl
@@ -726,7 +747,7 @@ struct PassConstants {
     float mix[12] = {};  // FrameColour's rows, the shown frame only
 };
 
-enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Hdr10, Count };
+enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Hdr10, PutDepth, PutStencil, Count };
 
 // XEX_PERF: what one second of frames cost, logged once a second
 struct Perf {
@@ -938,6 +959,7 @@ private:
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const RECT* rect);
     void ClearSpan(const Target& cleared, uint32_t flags, const float color[4], float z, uint8_t stencil);
     void ApplySpanClear(Target& t);
+    void PutDepth(const State& s);
     uint32_t Samples(uint32_t want);
     uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
 
@@ -962,6 +984,7 @@ private:
         VkFormat format;
         uint32_t samples;
         PassBlend blend;
+        bool stencil = false;  // into a depth target: its stencil in place of its depth
     };
     VkShaderModule PassModule(const std::string& hlsl, const wchar_t* profile);
     VkPipeline MakePassPipeline(const PassPipeline& p);
@@ -1024,6 +1047,7 @@ private:
     void ReadBackResolve(CpuRead& read, Resolved& from);
     void LandCpuReads();
     VkDescriptorSet ExportSet(const State& s);
+    void DrawStrip(VkPipeline pipeline, const Alloc& cb, VkImageView src, const VkViewport& vp, const RECT& scissor);
     void RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat dst_format, VkImageView src,
                  const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1,
                  uint32_t level = 0);
@@ -1181,6 +1205,7 @@ private:
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     uint64_t steps_ = 0;  // clears and resolves so far
+    bool depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<uint32_t, Exports> exports_;    // by address
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
@@ -2543,6 +2568,7 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
     } else {
         if (!(flags & kClearColors)) return;
         t.written = steps_;
+        t.depth_bytes = 0;
         for (uint32_t i = 0; i < 4; i++) value.color.float32[i] = i < 3 ? color[i] / t.range : color[i];
     }
     int open = -1;
@@ -2598,6 +2624,37 @@ void VulkanBackend::ApplySpanClear(Target& t) {
     SpanClear c = held->second;
     span_clears_.erase(held);
     ClearTarget(t, c.flags, c.color, c.z, c.stencil, nullptr);
+}
+
+// the depth target s names takes the bytes last drawn at its place (DepthBytesDrawn)
+void VulkanBackend::PutDepth(const State& s) {
+    Target* bytes = depth_drawn_ ? DepthBytesFor(targets_, s, hooks_) : nullptr;
+    Target* depth = bytes ? DepthTarget(s, TargetHeight(s)) : nullptr;
+    if (!depth) return;
+    uint32_t drawn = std::exchange(bytes->depth_bytes, 0);
+    bool puts_stencil = Bits(drawn, 0, 1);
+    bool puts_depth = Bits(drawn, 1, 3) == 7;
+    ApplySpanClear(*depth);
+    RECT area{0, 0, LONG(depth->w), LONG(std::min(bytes->h, depth->h))};
+    if (puts_stencil) ClearTarget(*depth, kClearStencil, nullptr, 0, 0, &area);
+    Transition(bytes->img, kReadOnly);
+    Image* colors[kColorSlots] = {};
+    VkImageView views[kColorSlots] = {};
+    VkViewport vp{0, 0, float(depth->w), float(depth->h), 0, 1};
+    for (uint32_t i = 0; i < kPutDepthPasses; i++) {
+        if (!(i ? puts_stencil : puts_depth)) continue;
+        VkPipeline pipeline = EnsurePass(i ? Pass::PutStencil : Pass::PutDepth, kDepthFormat, depth->samples);
+        Alloc cb = Take(CurrentFrame().consts, sizeof(PassConstants), ubo_align_);
+        if (!pipeline || !cb.cpu) return;
+        PassConstants c;
+        c.opts[0] = depth->scale;
+        c.opts[1] = float(depth->surface.format);
+        c.opts[2] = i ? float(i - 1) : 0;
+        std::memcpy(cb.cpu, &c, sizeof(c));
+        BeginRendering(colors, views, &depth->img);
+        if (i) vkCmdSetStencilWriteMask(Cmd(), VK_STENCIL_FACE_FRONT_AND_BACK, 1u << (i - 1));
+        DrawStrip(pipeline, cb, bytes->read_view, vp, area);
+    }
 }
 
 // Shaders and pipelines
@@ -2829,6 +2886,16 @@ VkPipeline VulkanBackend::MakePassPipeline(const PassPipeline& p) {
     ms.rasterizationSamples = SampleBits(p.samples);
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend{};
+    bool into_depth = p.format == kDepthFormat;
+    if (into_depth) {
+        ds.depthTestEnable = ds.depthWriteEnable = !p.stencil;
+        ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        ds.stencilTestEnable = p.stencil;
+        ds.front.passOp = VK_STENCIL_OP_REPLACE;
+        ds.front.compareOp = VK_COMPARE_OP_ALWAYS;
+        ds.front.reference = 0xFF;
+        ds.back = ds.front;
+    }
     blend.colorWriteMask = kAllChannels;
     blend.blendEnable = p.blend != PassBlend::None;
     blend.srcColorBlendFactor = kPassSrc[size_t(p.blend)];
@@ -2836,15 +2903,17 @@ VkPipeline VulkanBackend::MakePassPipeline(const PassPipeline& p) {
     blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cb.attachmentCount = 1;
+    cb.attachmentCount = into_depth ? 0 : 1;
     cb.pAttachments = &blend;
-    constexpr VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    constexpr VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                          VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = uint32_t(std::size(dynamic));
+    dy.dynamicStateCount = p.stencil ? 3 : 2;
     dy.pDynamicStates = dynamic;
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    ri.colorAttachmentCount = 1;
+    ri.colorAttachmentCount = into_depth ? 0 : 1;
     ri.pColorAttachmentFormats = &p.format;
+    if (into_depth) ri.depthAttachmentFormat = ri.stencilAttachmentFormat = kDepthFormat;
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
     gi.stageCount = 2;
     gi.pStages = stages;
@@ -2867,13 +2936,15 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     uint64_t key = uint64_t(p) | uint64_t(format) << 8 | uint64_t(samples) << 40;
     auto [it, added] = pass_pipelines_.try_emplace(key, VK_NULL_HANDLE);
     if (!added) return it->second;
-    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "hdr10"};
+    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "hdr10",
+                                           "put_depth", "put_stencil"};
     std::string defs = std::string("#define MS ") + (p == Pass::ResolveMs ? "1" : "0") + "\n#define FILTER " +
                        (p == Pass::ResolveFilter ? "1" : "0") + "\n";
     std::string body = p == Pass::Hdr10 ? std::string(kHdr10Hlsl) : defs + kPassHlsl;
     std::string vs = PassSource(body.c_str(), "vs");
     std::string ps = PassSource(body.c_str(), kEntries[size_t(p)]);
-    it->second = MakePassPipeline({vs, ps, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, format, samples, PassBlend::None});
+    it->second = MakePassPipeline({vs, ps, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, format, samples, PassBlend::None,
+                                   p == Pass::PutStencil});
     if (!it->second) LOGE("Vulkan: the %s pass's pipeline failed", kEntries[size_t(p)]);
     return it->second;
 }
@@ -2898,11 +2969,17 @@ void VulkanBackend::RunPass(Pass p, Image& dst, VkImageView dst_view, VkFormat d
     if (!pipeline || !cb.cpu) return;
     std::memcpy(cb.cpu, &c, sizeof(c));
     BeginRendering(dst, dst_view, level);
+    DrawStrip(pipeline, cb, src, vp, scissor);
+}
+
+// a pass's strip into the open instance, PassConstants in cb
+void VulkanBackend::DrawStrip(VkPipeline pipeline, const Alloc& cb, VkImageView src, const VkViewport& vp,
+                              const RECT& scissor) {
     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     SetViewport(vp.x, vp.y, vp.width, vp.height);
     VkRect2D sc = Rect2D(scissor);
     vkCmdSetScissor(Cmd(), 0, 1, &sc);
-    VkDescriptorBufferInfo buffer{cb.buffer, cb.offset, sizeof(c)};
+    VkDescriptorBufferInfo buffer{cb.buffer, cb.offset, sizeof(PassConstants)};
     VkDescriptorImageInfo views[2] = {{VK_NULL_HANDLE, src, kReadOnly},
                                       {VK_NULL_HANDLE, gamma_lut_.image ? gamma_lut_.view : dummy_[0].view, kReadOnly}};
     VkDescriptorImageInfo sampler{linear_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -3032,6 +3109,10 @@ bool VulkanBackend::MakeTexture(Texture& tex, const xenos::TextureFetch& t) {
     d.format = Vk(tex.format);
     d.w = (t.width + block - 1) / block * block;
     d.h = (t.height + block - 1) / block * block;
+    if (uint32_t rows = xenos::LongRows(t); rows > 1) {
+        d.w = xenos::kLongRow;
+        d.h = rows;
+    }
     d.levels = tex.levels;
     if (tex.volume) {
         d.depth = std::max(t.depth, 2u);
@@ -3296,6 +3377,7 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         if (resolve && resolve->faces == 1) {
             AddResolve(resolves, i, resolve->scale, PointFiltered(b, t), xenos::IsDepthFormat(t.format));
             if (resolve->float10) resolves.float10 |= 1u << i;
+            if (xenos::ReadsHalfBits(fetch, resolve->format)) resolves.half |= 1u << i;
         }
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
@@ -3722,6 +3804,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     if (!given.count) return skip("no vertices");
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
+    if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
     DrawEnd draw_end{hooks_};
     DrawArgs edited;
     if (hooks_) {
@@ -3807,6 +3890,11 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     c.point_ps = draw_resolves_.point;
     c.depth_ps = draw_resolves_.depth;
     if (!bound.rt || !IntegerForm(s, 0, bound.rt->surface.format)) c.float10_ps = draw_resolves_.float10;
+    c.float10_ps |= draw_resolves_.half;
+    if (uint32_t drawn = bound.rt ? DepthBytesDrawn(s, draw_resolves_) : 0) {
+        bound.rt->depth_bytes |= drawn;
+        depth_drawn_ = true;
+    }
     BindConstants(s, c, bound.rt, k.blend[0]);
     VkDescriptorSet draw_set = DrawSet();
     if (!draw_set) return skip("no descriptor sets");
@@ -3957,7 +4045,9 @@ void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], 
     for (uint32_t i = 0; i < 4; i++) {
         if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
     }
-    if (flags & (kClearZ | kClearStencil)) clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    if (!(flags & (kClearZ | kClearStencil))) return;
+    PutDepth(s);
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
 }
 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
@@ -3965,6 +4055,7 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     g_perf.resolves++;
     steps_++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
+    if (r.source >= 4) PutDepth(s);
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     Target* halved = src ? DrawnAs1x(targets_, *src) : nullptr;
     if (src) ApplySpanClear(*src);

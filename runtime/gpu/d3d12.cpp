@@ -8,6 +8,7 @@
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
+#include "gpu/video_memory.h"
 #include "gpu/xenos_format.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -34,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -411,6 +413,9 @@ struct Resolved {
     bool depth = false;   // of a depth target
     bool bytes = false;   // a depth target's stencil and depth as an 8888 texture reads them
     bool float10 = false;  // float texels whose bytes the title took through the integer form (RawResolve)
+    uint32_t guest_bytes = 0;  // of the console's texture
+    uint64_t written = 0;      // steps_ at its last resolve or copy
+    uint64_t used = 0;         // presents_ when last written or read
 };
 
 constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: frames in flight plus one
@@ -502,6 +507,19 @@ struct Frame {
     UploadChunks texels;  // apart from the lanes' rings, as a draw's vertex view covers one ring chunk
     uint64_t fence = 0;
     std::vector<ComPtr<ID3D12Resource>> garbage;
+};
+
+// a block of video memory targets and resolves share
+struct TargetHeap {
+    ComPtr<ID3D12Heap> heap;
+    Ranges free;
+};
+
+// where one lies in its heap
+struct Place {
+    std::list<TargetHeap>::iterator heap;
+    uint64_t at;
+    uint64_t size;
 };
 
 // a draw's render targets as OMSetRenderTargets takes them, 0 for none
@@ -972,6 +990,8 @@ private:
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
     void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want);
     void Release(ComPtr<ID3D12Resource> r) { CurrentFrame().garbage.push_back(std::move(r)); }
+    void Free(ComPtr<ID3D12Resource>& r);
+    void FreeGarbage(Frame& f);
     void Unbind();
     void Begin();
     void Submit(bool wait);
@@ -997,6 +1017,8 @@ private:
     // targets
     uint32_t TargetHeight(const State& s) const;
     Target* EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height);
+    ComPtr<ID3D12Resource> PlaceTarget(const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_STATES state,
+                                       const D3D12_CLEAR_VALUE* clear);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
     Target* DepthTarget(const State& s, uint32_t height);
@@ -1101,6 +1123,7 @@ private:
     Resolved& EnsureDepthBytes(uint64_t key, uint32_t w, uint32_t h, float scale);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
+    void ReleaseUnused();
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
 
     // passes
@@ -1161,6 +1184,9 @@ private:
     bool present_failed_ = false;  // logged once
     std::atomic<bool> lost_{false};
     uint64_t fence_value_ = 0;
+    // before what holds the resources placed in them, so those go first
+    std::list<TargetHeap> target_heaps_;
+    std::unordered_map<ID3D12Resource*, Place> placed_;
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
     uint64_t presents_ = 0;
@@ -1732,7 +1758,7 @@ void D3D12Backend::Submit(bool wait) {
     if (!wait) return;
     WaitFence(fence_value_);
     f.alloc->Reset();
-    f.garbage.clear();
+    FreeGarbage(f);
     RecycleLanes();
     Recycle(f.texels);
     L().cl->Reset(f.alloc.Get(), nullptr);
@@ -1850,6 +1876,61 @@ void D3D12Backend::Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D
 
 // Targets
 
+// a target or resolve in a shared heap: NVIDIA's driver takes three times an 8 bit target's size for one with a heap
+// of its own. What it holds is undefined until the caller clears it
+ComPtr<ID3D12Resource> D3D12Backend::PlaceTarget(const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_STATES state,
+                                                 const D3D12_CLEAR_VALUE* clear) {
+    constexpr uint64_t kHeapBytes = 64ull << 20;
+    constexpr uint64_t kPerHeap = 4;  // at least, of the target it is made for
+    ComPtr<ID3D12Resource> res;
+    D3D12_RESOURCE_ALLOCATION_INFO info = dev_->GetResourceAllocationInfo(0, 1, &d);
+    if (info.SizeInBytes == UINT64_MAX) return res;
+    uint64_t at = 0;
+    auto heap = std::find_if(target_heaps_.begin(), target_heaps_.end(), [&](TargetHeap& h) {
+        return h.free.Take(info.SizeInBytes, info.Alignment, at);
+    });
+    if (heap == target_heaps_.end()) {
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes = std::max(kHeapBytes, info.SizeInBytes * kPerHeap);
+        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        TargetHeap made{nullptr, Ranges(hd.SizeInBytes)};
+        if (FAILED(dev_->CreateHeap(&hd, IID_PPV_ARGS(&made.heap)))) return res;
+        made.free.Take(info.SizeInBytes, info.Alignment, at);
+        heap = target_heaps_.insert(target_heaps_.end(), std::move(made));
+    }
+    Place place{heap, at, info.SizeInBytes};
+    if (FAILED(dev_->CreatePlacedResource(heap->heap.Get(), at, &d, state, clear, IID_PPV_ARGS(&res)))) {
+        heap->free.Give(at, info.SizeInBytes);
+        if (heap->free.AllFree()) target_heaps_.erase(heap);
+        return res;
+    }
+    placed_[res.Get()] = place;
+    // its memory was another's before
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    b.Aliasing.pResourceAfter = res.Get();
+    L().cl->ResourceBarrier(1, &b);
+    return res;
+}
+
+// the GPU is past it: its place in a shared heap is free again, an empty heap goes
+void D3D12Backend::Free(ComPtr<ID3D12Resource>& r) {
+    auto placed = placed_.find(r.Get());
+    r.Reset();
+    if (placed == placed_.end()) return;
+    Place place = placed->second;
+    placed_.erase(placed);
+    place.heap->free.Give(place.at, place.size);
+    if (place.heap->free.AllFree()) target_heaps_.erase(place.heap);
+}
+
+void D3D12Backend::FreeGarbage(Frame& f) {
+    for (ComPtr<ID3D12Resource>& r : f.garbage) Free(r);
+    f.garbage.clear();
+}
+
 // the title never says how tall a target is: the scissor it draws with is its height
 uint32_t D3D12Backend::TargetHeight(const State& s) const {
     uint32_t br = s.Reg(kPaScWindowScissorBr);
@@ -1878,9 +1959,11 @@ Target* D3D12Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
         return fits ? &made->second : nullptr;
     }
     Target& t = targets_[map_key];
+    t.used = presents_;
     if (t.res && t.height >= height) return &t;
     Target old = std::move(t);
     t = {};
+    t.used = presents_;
     t.depth = depth;
     t.surface = sf;
     t.samples = HostSamples(sf.samples);
@@ -1899,10 +1982,13 @@ Target* D3D12Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     D3D12_CLEAR_VALUE cv{};
     cv.Format = t.fmt;
     t.state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, t.state, &cv, IID_PPV_ARGS(&t.res)))) {
+    t.res = PlaceTarget(d, t.state, &cv);
+    if (!t.res) {
         LOGE("D3D12: target %ux%u format %u failed", t.w, t.h, sf.format);
-        if (old.res) (depth ? free_dsv_ : free_rtv_).push_back(old.view);
+        if (old.res) {
+            (depth ? free_dsv_ : free_rtv_).push_back(old.view);
+            Release(old.res);
+        }
         span_clears_.erase(&t);
         targets_.erase(map_key);
         return nullptr;
@@ -1961,9 +2047,12 @@ uint32_t D3D12Backend::Samples(uint32_t want) {
     return n;
 }
 
-// every target dropped, their views back in the pools
+// every target dropped, their views back in the pools; the GPU is idle
 void D3D12Backend::DropTargets() {
-    for (auto& [key, t] : targets_) (t.depth ? free_dsv_ : free_rtv_).push_back(t.view);
+    for (auto& [key, t] : targets_) {
+        (t.depth ? free_dsv_ : free_rtv_).push_back(t.view);
+        Free(t.res);
+    }
     targets_.clear();
     span_clears_.clear();
     cap_rt_ = nullptr;
@@ -2782,6 +2871,7 @@ Resolved* D3D12Backend::FindResolved(const xenos::TextureFetch& t, const Texture
         });
         if (spare != last) r = &spare->second;
     }
+    if (OnRenderThread()) r->used = presents_;
     // a block compressed fetch never reads a resolve: the address was reused since
     bool blocks = xenos::Info(t.format).block > 1 && r->copied != int32_t(t.format);
     bool cube = b.dimension == uint8_t(xenos::Dimension::Cube);
@@ -4167,6 +4257,9 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         uint64_t key = ResolvedKey(r.dst_base, src->key);
         Resolved& dst = EnsureResolved(key, host, w, h, from->scale, r.dst_faces, r.dst_levels);
         dst.copied = -1;
+        dst.guest_bytes = w * h * fi.bytes * r.dst_faces;
+        dst.written = steps_;
+        dst.used = presents_;
         dst.depth = src->depth;
         dst.float10 = RawResolve(s, r, *src);
         dst.soft = src->draws && src->soft_draws == src->draws;
@@ -4243,10 +4336,18 @@ void D3D12Backend::CreateResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w,
     uint32_t hh = uint32_t(std::ceil(h * scale));
     D3D12_RESOURCE_DESC d = TextureDesc(format, hw, hh, faces, levels);
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     dst.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, dst.state, nullptr, IID_PPV_ARGS(&dst.res));
+    bool place = levels == 1;  // the view clears the first level only
+    if (place) {
+        dst.res = PlaceTarget(d, dst.state, nullptr);
+    } else {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, dst.state, nullptr, IID_PPV_ARGS(&dst.res));
+    }
+    if (!dst.res) return;
     dev_->CreateRenderTargetView(dst.res.Get(), nullptr, Rtv(dst.view));
+    float black[4] = {};
+    if (place) L().cl->ClearRenderTargetView(Rtv(dst.view), black, 0, nullptr);
 }
 
 Resolved& D3D12Backend::EnsureDepthBytes(uint64_t key, uint32_t w, uint32_t h, float scale) {
@@ -4291,6 +4392,41 @@ void D3D12Backend::DropResolved(uint32_t base) {
     Unbind();
 }
 
+// targets and resolves long unused whose contents the console has lost as well
+void D3D12Backend::ReleaseUnused() {
+    auto unused = [&](uint64_t used) { return presents_ - used > kKeptUnused; };
+    auto let_go = [&](Resolved& r) {
+        Release(std::move(r.res));
+        free_rtv_.push_back(r.view);
+    };
+    std::erase_if(spare_resolved_, [&](auto& entry) {
+        if (!unused(entry.second.used)) return false;
+        let_go(entry.second);
+        return true;
+    });
+    std::erase_if(resolved_, [&](auto& entry) {
+        auto& [key, r] = entry;
+        if (!r.res || !unused(r.used) || !Overwritten(resolved_, uint32_t(key), r)) return false;
+        if (auto bytes = depth_bytes_.find(key); bytes != depth_bytes_.end()) {
+            let_go(bytes->second);
+            depth_bytes_.erase(bytes);
+        }
+        let_go(r);
+        return true;
+    });
+    auto tiles = [&](const Target& t) { return SpanTiles(t); };
+    std::erase_if(targets_, [&](auto& entry) {
+        Target& t = entry.second;
+        if (!unused(t.used) || !DrawnOver(targets_, t, tiles)) return false;
+        ReleasePicture(t.copy);
+        ReleasePicture(t.stencil);
+        span_clears_.erase(&t);
+        Release(std::move(t.res));
+        (t.depth ? free_dsv_ : free_rtv_).push_back(t.view);
+        return true;
+    });
+}
+
 // D3DX copies through guest memory: a resolve's copy is made here and kept like the resolve, any other copy leaves
 // the destination to guest memory
 void D3D12Backend::Copy(const CopyArgs& c) {
@@ -4333,6 +4469,8 @@ void D3D12Backend::Copy(const CopyArgs& c) {
         Resolved& in = resolved_[ResolvedKey(src.base, key)];
         Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, in.scale);
         out.copied = int32_t(dst.format);
+        out.written = steps_;
+        out.used = presents_;
         if (out.res) CopyResolved(in, out, from, to);
     }
 }
@@ -4713,6 +4851,7 @@ void D3D12Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, DXG
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end()) {
         Resolved& r = resolved->second;
+        r.used = presents_;
         BlitToSwap(r.res.Get(), r.state, r.format, ComponentMapping(t), uint32_t(std::ceil(r.width * r.scale)),
                    uint32_t(std::ceil(r.height * r.scale)), rtv);
     } else if (Texture* tex = EnsureTexture(t)) {
@@ -4804,12 +4943,13 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     WaitFence(next.fence);
     LandCpuReads();
     next.alloc->Reset();
-    next.garbage.clear();
+    FreeGarbage(next);
     RecycleLanes();
     Recycle(next.texels);
     if (texturedumper::Update()) ReleasePackTextures();
     L().cl->Reset(next.alloc.Get(), nullptr);
     Begin();
+    if (presents_ % kKeptUnused == 0) ReleaseUnused();
 
     fps_frames_++;
     auto now = std::chrono::steady_clock::now();
@@ -5036,6 +5176,7 @@ Picture* D3D12Backend::FindResolve(uint32_t address, uint64_t key) {
     auto it = resolved_.find(ResolvedKey(address, key));
     if (it == resolved_.end() || !it->second.res || it->second.faces > 1) return nullptr;
     Resolved& r = it->second;
+    r.used = presents_;
     // the view is of the level resolved last
     if (r.levels > 1) {
         D3D12_RENDER_TARGET_VIEW_DESC top{};

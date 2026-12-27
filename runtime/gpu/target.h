@@ -35,6 +35,7 @@ struct TargetBase {
     uint64_t key = 0;       // the copy RenderHooks::TargetKey picked
     float range = 1;        // colour held divided by it, clears too; the hooks multiply it back as the target resolves
     uint64_t tag = ~0ull;   // the hooks'
+    uint64_t used = 0;      // the present it was last bound, cleared or resolved in
     Picture* copy = nullptr;     // RenderContext::CopyTarget's
     Picture* stencil = nullptr;  // RenderContext::ReadStencil's
 };

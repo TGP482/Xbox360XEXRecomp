@@ -13,6 +13,7 @@
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
+#include "gpu/video_memory.h"
 #include "gpu/vulkan_api.h"
 #include "gpu/xenos_format.h"
 
@@ -29,7 +30,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -299,11 +299,10 @@ private:
         uint32_t type = 0;
         bool linear = false;
         bool own = false;
-        std::map<VkDeviceSize, VkDeviceSize> free;  // offset to size
+        Ranges free;
     };
     int Type(uint32_t bits, VkMemoryPropertyFlags want) const;
     int NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own);
-    static bool Carve(Block& b, const VkMemoryRequirements& r, VkDeviceSize& at);
 
     VkDevice dev_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties props_{};
@@ -332,7 +331,7 @@ int Memory::NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own) {
     b.type = type;
     b.linear = linear;
     b.own = own;
-    if (!own) b.free[0] = size;
+    if (!own) b.free = Ranges(size);
     auto empty = std::find_if(blocks_.begin(), blocks_.end(), [](const Block& o) { return !o.memory; });
     if (empty != blocks_.end()) {
         *empty = std::move(b);
@@ -340,22 +339,6 @@ int Memory::NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own) {
     }
     blocks_.push_back(std::move(b));
     return int(blocks_.size() - 1);
-}
-
-// first fit of r in b's free ranges, the rest of the range kept free
-bool Memory::Carve(Block& b, const VkMemoryRequirements& r, VkDeviceSize& at) {
-    for (auto it = b.free.begin(); it != b.free.end(); ++it) {
-        VkDeviceSize first = it->first;
-        VkDeviceSize end = first + it->second;
-        VkDeviceSize start = (first + r.alignment - 1) & ~(r.alignment - 1);
-        if (start + r.size > end) continue;
-        b.free.erase(it);
-        if (start > first) b.free[first] = start - first;
-        if (start + r.size < end) b.free[start + r.size] = end - start - r.size;
-        at = start;
-        return true;
-    }
-    return false;
 }
 
 bool Memory::Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want, bool linear, Allocation& out) {
@@ -367,7 +350,7 @@ bool Memory::Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want,
     for (size_t i = 0; !own && i < blocks_.size(); i++) {
         Block& b = blocks_[i];
         bool fits = b.memory && !b.own && b.type == uint32_t(type) && b.linear == linear;
-        if (fits && Carve(b, r, at)) {
+        if (fits && b.free.Take(r.size, r.alignment, at)) {
             index = int(i);
             break;
         }
@@ -375,39 +358,22 @@ bool Memory::Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want,
     if (index < 0) {
         index = NewBlock(uint32_t(type), own ? r.size : kBlockBytes, linear, own);
         if (index < 0) return false;
-        if (!own && !Carve(blocks_[size_t(index)], r, at)) return false;
+        if (!own && !blocks_[size_t(index)].free.Take(r.size, r.alignment, at)) return false;
     }
     Block& b = blocks_[size_t(index)];
     out = {b.memory, at, r.size, b.map ? b.map + at : nullptr, index};
     return true;
 }
 
-// the range goes back, joined to its free neighbours; a block of its own goes whole
+// the range goes back; a block with nothing left in it goes too
 void Memory::Free(Allocation& a) {
     if (a.block < 0) return;
     Block& b = blocks_[size_t(a.block)];
-    if (b.own) {
+    if (!b.own) b.free.Give(a.offset, a.size);
+    if (b.own || b.free.AllFree()) {
         vkFreeMemory(dev_, b.memory, nullptr);
         b = Block{};
-        a = {};
-        return;
     }
-    VkDeviceSize start = a.offset;
-    VkDeviceSize size = a.size;
-    auto next = b.free.lower_bound(start);
-    if (next != b.free.begin()) {
-        auto prev = std::prev(next);
-        if (prev->first + prev->second == start) {
-            start = prev->first;
-            size += prev->second;
-            b.free.erase(prev);
-        }
-    }
-    if (next != b.free.end() && start + size == next->first) {
-        size += next->second;
-        b.free.erase(next);
-    }
-    b.free[start] = size;
     a = {};
 }
 
@@ -541,6 +507,9 @@ struct Resolved {
     uint32_t levels = 1;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
     bool float10 = false;  // float texels whose bytes the title took through the integer form (RawResolve)
+    uint32_t guest_bytes = 0;  // of the console's texture
+    uint64_t written = 0;      // resolves_ at its last resolve or copy
+    uint64_t used = 0;         // presents_ when last written or read
 };
 
 constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: frames in flight plus one
@@ -1042,6 +1011,7 @@ private:
                              uint32_t faces = 1, uint32_t levels = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
+    void ReleaseUnused();
     void DropResolvedImage(Resolved& r);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
@@ -1205,6 +1175,7 @@ private:
     WorkPool pool_;  // after what its jobs use, so it stops first
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
+    uint64_t resolves_ = 0;  // so far
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<uint32_t, Exports> exports_;    // by address
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
@@ -2400,9 +2371,11 @@ Target* VulkanBackend::EnsureTarget(const Edram& sf, bool depth, uint32_t width,
     if (hooks_ && !hooks_->TargetKey(sf, depth, key)) return nullptr;
     uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, key);
     Target& t = targets_[map_key];
+    t.used = presents_;
     if (t.img.image && t.height >= height) return &t;
     Target old = std::move(t);
     t = {};
+    t.used = presents_;
     t.depth = depth;
     t.surface = sf;
     t.samples = HostSamples(sf.samples);
@@ -2965,6 +2938,7 @@ Resolved* VulkanBackend::FindResolved(const xenos::TextureFetch& t, const Textur
         });
         if (spare != last) r = &spare->second;
     }
+    r->used = presents_;
     if (!r->img.image) return nullptr;
     // a block compressed fetch never reads a resolve: the address was reused since
     bool blocks = xenos::Info(t.format).block > 1 && r->copied != int32_t(t.format);
@@ -3981,6 +3955,7 @@ void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
 void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     g_perf.resolves++;
+    resolves_++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     if (src) ApplySpanClear(*src);
@@ -4008,6 +3983,9 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, src->scale, r.dst_faces,
                                        r.dst_levels);
         dst.copied = -1;
+        dst.guest_bytes = w * h * fi.bytes * r.dst_faces;
+        dst.written = resolves_;
+        dst.used = presents_;
         dst.float10 = RawResolve(s, r, src->depth, src->surface.format);
         if (dst.img.image) CopyResolve(*src, dst, r);
         if (dst.img.image && hooks_) hooks_->Resolved(*this, s, *src, r);
@@ -4097,6 +4075,32 @@ void VulkanBackend::DropResolved(uint32_t base) {
     stage_sets_[1] = {};
 }
 
+// targets and resolves long unused whose contents the console has lost as well
+void VulkanBackend::ReleaseUnused() {
+    auto unused = [&](uint64_t used) { return presents_ - used > kKeptUnused; };
+    std::erase_if(spare_resolved_, [&](auto& entry) {
+        if (!unused(entry.second.used)) return false;
+        DropResolvedImage(entry.second);
+        return true;
+    });
+    std::erase_if(resolved_, [&](auto& entry) {
+        auto& [key, r] = entry;
+        if (!r.img.image || !unused(r.used) || !Overwritten(resolved_, uint32_t(key), r)) return false;
+        DropResolvedImage(r);
+        return true;
+    });
+    auto tiles = [&](const Target& t) { return SpanTiles(t); };
+    std::erase_if(targets_, [&](auto& entry) {
+        Target& t = entry.second;
+        if (!unused(t.used) || !DrawnOver(targets_, t, tiles)) return false;
+        ReleasePicture(t.copy);
+        ReleasePicture(t.stencil);
+        span_clears_.erase(&t);
+        Retire(t.img);
+        return true;
+    });
+}
+
 // D3DX copies through guest memory: a resolve's copy is made here and kept like the resolve, any other copy leaves
 // the destination to guest memory
 void VulkanBackend::Copy(const CopyArgs& c) {
@@ -4133,6 +4137,8 @@ void VulkanBackend::Copy(const CopyArgs& c) {
         Resolved& in = resolved_[ResolvedKey(src.base, key)];
         Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, in.scale);
         out.copied = int32_t(dst.format);
+        out.written = resolves_;
+        out.used = presents_;
         if (out.img.image) CopyResolved(in, out, sr, dr);
     }
 }
@@ -4383,6 +4389,7 @@ void VulkanBackend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, Im
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end() && resolved->second.img.image) {
         Resolved& r = resolved->second;
+        r.used = presents_;
         uint32_t w = uint32_t(std::ceil(r.width * r.scale));
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         Transition(r.img, kReadOnly);
@@ -4482,6 +4489,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     Begin();
     LandCpuReads();
     if (texturedumper::Update()) ReleasePackTextures();
+    if (presents_ % kKeptUnused == 0) ReleaseUnused();
 
     fps_frames_++;
     auto now = std::chrono::steady_clock::now();
@@ -4590,6 +4598,7 @@ Picture* VulkanBackend::FindResolve(uint32_t address, uint64_t key) {
     auto it = resolved_.find(ResolvedKey(address, key));
     if (it == resolved_.end() || !it->second.img.image || it->second.faces > 1) return nullptr;
     Resolved& r = it->second;
+    r.used = presents_;
     Pic& p = lent_.emplace_back();
     p.w = r.img.w;
     p.h = r.img.h;
@@ -4748,6 +4757,7 @@ void VulkanBackend::FinishCapture(const xenos::TextureFetch& front) {
     auto resolved = resolved_.find(ResolvedKey(front.base, 0));
     if (resolved != resolved_.end() && resolved->second.img.image) {
         Resolved& r = resolved->second;
+        r.used = presents_;
         uint32_t w = uint32_t(std::ceil(r.width * r.scale));
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         CapSave(r.img, View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), 1, false, w, h, "present");

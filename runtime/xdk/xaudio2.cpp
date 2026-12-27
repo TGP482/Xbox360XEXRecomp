@@ -346,6 +346,7 @@ struct Deferred {
     uint32_t opset;
     uint32_t voice;
     std::function<void(Voice&)> apply;
+    bool runs = false;  // a Start or Stop
 };
 
 // SetEffectParameters with an operation set: the parameters copied, set from CommitChanges outside g_lock
@@ -1176,11 +1177,20 @@ PPCFunc* const kVoiceSlots[] = {
 
 // Source voices (IXAudio2SourceVoice)
 
+// only a voice's first Start or Stop in an operation set counts, except in the early library
+void ApplyRun(Voice& v, uint32_t opset, std::function<void(Voice&)> f) {
+    std::vector<Deferred>& waiting = v.engine->deferred;
+    for (const Deferred& d : waiting)
+        if (!kEarly && d.runs && d.opset == opset && d.voice == v.object) return;
+    Apply(v, opset, std::move(f));
+    if (opset != kCommitNow) waiting.back().runs = true;
+}
+
 // (voice, no flags, opset)
 uint64_t Start(PPCContext&, const Args& a) {
     uint32_t opset = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        Apply(v, opset, [](Voice& w) {
+        ApplyRun(v, opset, [](Voice& w) {
             w.started = true;
             w.tails = false;
         });
@@ -1193,7 +1203,7 @@ uint64_t Stop(PPCContext&, const Args& a) {
     bool tails = a[1] & kPlayTails;
     uint32_t opset = a[2];
     return WithSource(a[0], [&](Voice& v) {
-        Apply(v, opset, [=](Voice& w) {
+        ApplyRun(v, opset, [=](Voice& w) {
             w.tails = tails && (w.started || w.tails);
             w.started = false;
         });

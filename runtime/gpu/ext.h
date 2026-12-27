@@ -51,6 +51,7 @@ struct Target {
     uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
     bool drawn = false;   // since its last resolve
     bool waited = false;  // a draw into it was left out since then, its shaders still building
+    uint64_t written = 0;  // the renderer's count of clears and resolves at its last colour draw or clear
 };
 
 // what the renderer lends an extension, on the thread that draws

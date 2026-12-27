@@ -1205,12 +1205,14 @@ uint32_t Translator::Binding(const Fetch& f) {
     b.min = uint8_t(f.MinFilter());
     b.mip = uint8_t(f.MipFilter());
     b.aniso = uint8_t(f.Aniso());
+    b.texel_coords = f.Unnormalized();
     auto& list = info_.textures;
     for (uint32_t i = 0; i < list.size(); i++) {
         const TextureBinding& o = list[i];
         bool same = o.fetch == b.fetch && o.dimension == b.dimension && o.mag == b.mag && o.min == b.min &&
                     o.mip == b.mip && o.aniso == b.aniso;
         if (!same) continue;
+        list[i].texel_coords |= b.texel_coords;
         if (i < 32) info_.taps |= 1u << i;
         return i;
     }
@@ -1254,8 +1256,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         bool deep = dim == kDim2D && opt_.deep[t & 31];
         bool volume = (dim == kDim3D && !opt_.flat[t & 31]) || deep;
         const char* uvt = volume ? "float3" : "float2";
-        std::string size = volume ? F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t)
-                                  : F("float2 size; t%u.GetDimensions(size.x, size.y);", t);
+        const char* sides = volume ? "size.x, size.y, size.z" : "size.x, size.y";
+        uint32_t mip = f.Unnormalized() ? opt_.first_mip[t & 31] : 0;
+        std::string size = mip ? F("%s size; float mips; t%u.GetDimensions(%u, %s, mips);", uvt, t, mip, sides)
+                               : F("%s size; t%u.GetDimensions(%s);", uvt, t, sides);
         if (cube) Line("float2 uv = tc.xy;");
         else if (dim == kDim1D) Line("float2 uv = float2(tc.x, 0.5);");
         else Line(F("%s uv = tc.%s;", uvt, volume ? "xyz" : "xy"));

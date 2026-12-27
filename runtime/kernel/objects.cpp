@@ -256,13 +256,66 @@ static std::optional<uint32_t> Take(const std::vector<ObjectRef>& objs, bool wai
     return kWait0 + uint32_t(first - objs.begin());
 }
 
-static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
+// the signals themselves, the caller holds the dispatcher lock
+static int32_t SetEventLocked(Object& o) {
+    int32_t old = o.signal;
+    SetSignal(o, 1);
+    Wake(o);
+    return old;
+}
+
+static int32_t ReleaseSemaphoreLocked(Object& o, int32_t count, uint32_t& status) {
+    int32_t old = o.signal;
+    if (o.limit && old + count > o.limit) {
+        status = kSemaphoreLimitExceeded;
+        return old;
+    }
+    SetSignal(o, old + count);
+    status = kSuccess;
+    Wake(o);
+    return old;
+}
+
+static int32_t ReleaseMutantLocked(Object& o, uint32_t& status) {
+    uint32_t me = Me();
+    if (o.owner != me) {
+        status = kMutantNotOwned;
+        return o.signal;
+    }
+    int32_t old = o.signal;
+    if (--o.recursion == 0) {
+        o.owner = 0;
+        SetSignal(o, 1);
+        Wake(o);
+    }
+    status = kSuccess;
+    return old;
+}
+
+static uint32_t SignalLocked(Object& o) {
+    uint32_t status = kSuccess;
+    switch (o.type) {
+        case ObjType::Event: SetEventLocked(o); break;
+        case ObjType::Semaphore: ReleaseSemaphoreLocked(o, 1, status); break;
+        case ObjType::Mutant: ReleaseMutantLocked(o, status); break;
+        default: status = kObjectTypeMismatch; break;
+    }
+    return status;
+}
+
+// signal, when given, goes first with no other thread in between
+static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable,
+                        Object* signal = nullptr) {
     using namespace std::chrono;
     Thread* self = Current();
     uint32_t me = Me();
     bool infinite = timeout == INT64_MAX;
     int64_t deadline = infinite ? 0 : ToDeadline(timeout);
     std::unique_lock<std::mutex> lock(g_dispatch);
+    if (signal) {
+        uint32_t status = SignalLocked(*signal);
+        if (status != kSuccess) return status;
+    }
     Queued queued{{objs, wait_all, me}};
     for (;;) {
         if (queued.w.result) return *queued.w.result;
@@ -310,12 +363,16 @@ uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout
     return r;
 }
 
+uint32_t SignalAndWait(Object& signal, const ObjectRef& o, int64_t timeout, bool alertable) {
+    SuspendPoint();
+    uint32_t r = WaitFor({o}, false, timeout, alertable, &signal);
+    SuspendPoint();
+    return r;
+}
+
 int32_t SetEvent(Object& o) {
     std::lock_guard<std::mutex> lock(g_dispatch);
-    int32_t old = o.signal;
-    SetSignal(o, 1);
-    Wake(o);
-    return old;
+    return SetEventLocked(o);
 }
 
 int32_t ResetEvent(Object& o) {
@@ -341,32 +398,12 @@ int32_t PulseEvent(Object& o) {
 
 int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status) {
     std::lock_guard<std::mutex> lock(g_dispatch);
-    int32_t old = o.signal;
-    if (o.limit && old + count > o.limit) {
-        status = kSemaphoreLimitExceeded;
-        return old;
-    }
-    SetSignal(o, old + count);
-    status = kSuccess;
-    Wake(o);
-    return old;
+    return ReleaseSemaphoreLocked(o, count, status);
 }
 
 int32_t ReleaseMutant(Object& o, uint32_t& status) {
     std::lock_guard<std::mutex> lock(g_dispatch);
-    uint32_t me = Me();
-    if (o.owner != me) {
-        status = kMutantNotOwned;
-        return o.signal;
-    }
-    int32_t old = o.signal;
-    if (--o.recursion == 0) {
-        o.owner = 0;
-        SetSignal(o, 1);
-        Wake(o);
-    }
-    status = kSuccess;
-    return old;
+    return ReleaseMutantLocked(o, status);
 }
 
 // timers and DPCs

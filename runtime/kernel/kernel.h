@@ -166,6 +166,8 @@ std::mutex& DispatchLock();
 void SignalChanged();  // wakes every waiter, caller holds the lock
 void SetSignal(Object& o, int32_t v);
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout_100ns, bool alertable);
+// sets an event, or releases a semaphore or mutant once, and waits as one step
+uint32_t SignalAndWait(Object& signal, const ObjectRef& o, int64_t timeout_100ns, bool alertable);
 int32_t SetEvent(Object& o);
 int32_t ResetEvent(Object& o);
 int32_t PulseEvent(Object& o);  // releases the threads that wait now and leaves the event cleared

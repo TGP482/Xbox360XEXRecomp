@@ -599,6 +599,14 @@ KERNEL_EXPORT(0xFD, NtWaitForSingleObjectEx) {
     return Wait({o}, false, TimeoutOf(a[3]), a[2] & 0xFF);
 }
 
+// (handle to signal, handle to wait for, mode, alertable, timeout)
+KERNEL_EXPORT(0xFB, NtSignalAndWaitForSingleObjectEx) {
+    ObjectRef signal = FromHandle(a[0]);
+    ObjectRef o = FromHandle(a[1]);
+    if (!signal || !o) return kInvalidHandle;
+    return SignalAndWait(*signal, o, TimeoutOf(a[4]), a[3] & 0xFF);
+}
+
 // (count, handles, wait type, mode, alertable, timeout): wait type 0 waits for all
 KERNEL_EXPORT(0xFE, NtWaitForMultipleObjectsEx) {
     std::vector<ObjectRef> objs;

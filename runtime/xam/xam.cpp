@@ -196,6 +196,10 @@ void ReportMessage(uint32_t app, uint32_t message) {
 constexpr uint32_t kMsgInviteAccepted = 0x58023;
 constexpr uint32_t kHresultFail = 0x80004005;
 
+// XContentQueryVolumeDeviceType (type out): where the title runs from
+constexpr uint32_t kMsgVolumeDeviceType = 0x22005;
+constexpr uint32_t kHardDisk = 1;
+
 XAM_EXPORT(0x1F4, XMsgInProcessCall) {
     if (a[1] == kMsgInviteAccepted) return kHresultFail;
     uint32_t result = kErrorSuccess;
@@ -210,6 +214,10 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
     if (StatsMessage(a[1], a[3], result)) return Complete(a[2], result);
     if (AchievementsMessage(a[1], a[3], result)) return Complete(a[2], result);
     if (MusicMessage(a[1], a[3], result)) return Complete(a[2], result);
+    if (a[1] == kMsgVolumeDeviceType) {
+        W32(R32(a[3]), kHardDisk);
+        return Complete(a[2], kErrorSuccess);
+    }
     ReportMessage(a[0], a[1]);
     if (a[3]) std::memset(HostPtr(a[3]), 0, a[4]);
     return Complete(a[2], kErrorSuccess);
@@ -467,7 +475,6 @@ XAM_EXPORT(0x2CE, XamShowFriendRequestUI) {
 
 // (user, content type, content flags, bytes requested, device out, overlapped): the hard disk
 XAM_EXPORT(0x2CB, XamShowDeviceSelectorUI) {
-    constexpr uint32_t kHardDisk = 1;
     ShowUi();
     W32(a[4], kHardDisk);
     return Complete(a[5], kErrorSuccess);

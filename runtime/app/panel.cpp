@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "audio/xaudio2.h"
 #include "core/input.h"
 #include "gpu/backend.h"
+#include "kernel/kernel.h"
 #include "xam/achievements.h"
 #include "xam/system_ui.h"
 #include "xam/voice.h"
@@ -1601,12 +1603,38 @@ void DrawMessage() {
 
 constexpr float kPopupSeconds = 7.0f;
 constexpr float kPopupFade = 0.5f;
-std::deque<uint16_t> g_unlocked;  // ids waiting for the popup
+constexpr const char* kCarried = "XEX_RECOMP_POPUP";  // environment: the shown popup's age, then the ids
+float g_carried_age = 0;
+
+// what the process before a relaunch had left to show
+std::deque<uint16_t> Carried() {
+    std::deque<uint16_t> ids;
+    const char* text = std::getenv(kCarried);
+    std::istringstream in(text ? text : "");
+    in >> g_carried_age;
+    for (uint16_t id; in >> id;) ids.push_back(id);
+    return ids;
+}
+
+std::deque<uint16_t> g_unlocked = Carried();  // ids waiting for the popup
 xam::Achievement g_popup;
 float g_popup_age = kPopupSeconds;
 
+void CarryPopup() {
+    std::lock_guard lock(UiLock());
+    for (uint16_t id : xam::TakeUnlocked()) g_unlocked.push_back(id);
+    bool shown = g_popup_age < kPopupSeconds;
+    if (shown) g_unlocked.push_front(g_popup.id);
+    std::string text = std::to_string(shown ? g_popup_age : 0.0f);
+    for (uint16_t id : g_unlocked) text += " " + std::to_string(id);
+    _putenv_s(kCarried, g_unlocked.empty() ? "" : text.c_str());
+}
+
+const bool g_carries = (g_carry_popup = CarryPopup, true);
+
 // false when there is none to show
 bool StepPopup() {
+    if (kernel::g_relaunching) return g_popup_age < kPopupSeconds;  // held, the new process goes on with it
     for (uint16_t id : xam::TakeUnlocked()) g_unlocked.push_back(id);
     if (!Get().achievement_notification) {
         g_unlocked.clear();  // not shown later once it is on again
@@ -1620,7 +1648,7 @@ bool StepPopup() {
         if (a.id == g_unlocked.front()) g_popup = a;
     }
     g_unlocked.pop_front();
-    g_popup_age = 0;
+    g_popup_age = std::exchange(g_carried_age, 0.0f);
     return true;
 }
 

@@ -132,6 +132,7 @@ void OpenGameWindow(bool apply = true);  // any thread but the window thread's; 
 [[noreturn]] void HandOver(const std::filesystem::path& exe);  // any thread: starts exe, exits once it has drawn
 void HoldHandedFrame();  // window thread, at launch: notes a handover, the game window starts hidden
 bool HandingOver();
+inline void (*g_carry_popup)() = nullptr;  // set by the panel: its achievement popups go on in the new process
 void HandoverSwap();     // each Swap: opens the game window once the title has drawn, lets the old instance go
 
 // achievement_pictures.cpp: the title's, for ImGui to draw. At boot, before a renderer takes ImGui's texture

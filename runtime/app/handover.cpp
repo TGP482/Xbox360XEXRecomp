@@ -47,6 +47,7 @@ std::wstring CommandLine(const std::filesystem::path& exe) {
 }  // namespace
 
 void HandOver(const std::filesystem::path& exe) {
+    if (g_carry_popup) g_carry_popup();
     std::wstring line = CommandLine(exe);
     STARTUPINFOW si{};
     si.cb = sizeof(si);

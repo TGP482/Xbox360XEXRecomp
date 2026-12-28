@@ -1,4 +1,5 @@
-# XDK 2.0.7978 data layout the host reads, emitted as XDK_<name> in image_symbols.h
+# XDK 2.0.7978 data layout the host reads, emitted as XDK_<name> in image_symbols.h. Addresses after
+# "other image" are a second title's, linked with the same library
 [layout]
 # the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
 # constants a draw must send (DrawIndexedVertices 82442CD8): vertex then pixel, a bit per 4 registers, top bit first
@@ -33,6 +34,8 @@ Device_DepthStencil = 0x30B0
 Device_StreamStrides = 0x30F8
 Device_PixelShader = 0x319C
 Device_VertexShader = 0x31A0
+# the command buffer BeginCommandBuffer (other image 825EA040) records into, cleared by EndCommandBuffer 825EA590
+Device_CommandBuffer = 0x34CC
 # BeginVertices 8243D7B8 leaves its draw packet's end here, DrawVerticesUP 8242F1D8 moves the ring write to it
 Device_VerticesEnd = 0x3484
 # the asynchronous resource locks (made 824A3B98, unlocked 824B1B60): the last one's number, a bit above for each held
@@ -53,6 +56,10 @@ Device_FlipQueue = 0x40BC
 Device_VblankLock = 0x4148
 # the present interval: Reset 82C36FE0 copies the present parameters, this 0x34 into them
 Device_PresentInterval = 0x351C
+# the behaviour flags CreateDevice (other image 825E1FA0) keeps, and the one that leaves out D3D's hardware threads
+# (825EE648)
+Device_CreateFlags = 0x5DAC
+Device_NoHardwareThreads = 0x100
 # predicated tiling: flags byte and its tiling bit, tile count, tile rects (16 bytes each) and their top left aligned
 # to 32 (8 bytes each); 8240B0C0 sizes to the extent (x then y) while the targets equal those saved at BeginTiling
 # (the first target, then colour 0 to 3 and depth)
@@ -65,12 +72,20 @@ Device_TileRectsAlignedStride = 8
 Device_TilingTargets = 0x31BC
 Device_TilingExtent = 0x3384
 Texture_FetchConstant = 0x1C
+# a 48 byte surface: its texture, which goes with it (Release, other image 825E6060)
+Surface_Texture = 0x18
 # shader objects: the block listing the float literals the library has the GPU load at the draw (82449948), and the
 # CPU address their data offsets count from
 PixelShader_Literals = 0x28
 PixelShader_LiteralBase = 0x18
 VertexShader_Literals = 0x368
 VertexShader_LiteralBase = 0x20
+# shader objects: the container's copy and the microcode (other image: pixel 825E14B8 and 825E1310, vertex 825E16A0
+# and 825E15A8); titles place their shaders with these, so the host reads the object at its first draw
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
 VertexDeclaration_Count = 0x18
 VertexDeclaration_Elements = 0x34
 # index buffer: format (bit 31 32 bit indices, endian at 29), CPU address

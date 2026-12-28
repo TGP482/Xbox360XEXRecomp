@@ -866,8 +866,7 @@ private:
                 if (c.capture) g_capture = true;
                 inner_->Present(c.front);
                 if (c.capture) g_capture = false;  // a renderer without a capture leaves it
-                // a title that polls only its oldest query each frame would never catch up on polls alone
-                std::erase_if(unanswered_, [&](const EndedQuery& q) { return Answer(q); });
+                AnswerEnded();
                 break;
             case Op::BeginQuery: inner_->BeginQuery(c.query); break;
             case Op::EndQuery:
@@ -942,6 +941,21 @@ private:
         });
         kept_count_ = 0;
         ran_.store(kept_last_, std::memory_order_release);
+    }
+
+    // a title that polls only its oldest query each frame would never catch up on polls alone
+    void AnswerEnded() {
+        {
+            std::lock_guard lock(queue_lock_);
+            std::erase_if(unanswered_, [&](const EndedQuery& q) {
+                uint32_t slot = q.query % kQuerySlots;
+                return ended_[slot] != q.ended || answered_[slot] == q.ended;
+            });
+        }
+        // the GPU counts them in order, so the first it still counts ends the walk
+        auto counted = [&](const EndedQuery& q) { return Answer(q); };
+        auto pending = std::find_if_not(unanswered_.begin(), unanswered_.end(), counted);
+        unanswered_.erase(unanswered_.begin(), pending);
     }
 
     // the renderer's result kept for the title, unless the query began again since. False while the GPU counts

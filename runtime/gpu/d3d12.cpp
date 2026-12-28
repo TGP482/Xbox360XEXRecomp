@@ -2470,7 +2470,8 @@ void D3D12Backend::TakeBuilt() {
     for (BuiltPipeline& b : built_) {
         uint64_t key = Hash64(&b.key, sizeof(b.key));
         building_.erase(key);
-        pipelines_[key] = std::move(b.pso);
+        // one made on the render thread meanwhile (F3 capture) stays, draws hold its pointer
+        pipelines_.try_emplace(key, std::move(b.pso));
     }
     built_.clear();
 }

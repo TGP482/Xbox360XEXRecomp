@@ -219,21 +219,19 @@ uint32_t NextPow2(uint32_t v) {
 uint32_t Log2(uint32_t v) { return v ? uint32_t(std::bit_width(v)) - 1 : 0; }
 
 Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_t h, uint32_t store_w,
-                uint32_t store_h, uint32_t address) {
+                uint32_t store_h, uint32_t address, bool mip) {
     bool volume = t.dimension == Dimension::D3;
+    // untiled too, but for level 0's pitch, which the title sets, and the rows of a flat level 0
+    bool whole_rows = t.tiled || mip;
+    bool whole_columns = t.tiled || volume || t.dimension == Dimension::Cube || (mip && t.dimension == Dimension::D2);
     Level l;
     l.width = w;
     l.height = h;
     l.pitch_blocks = DivUp(store_w, fi.block);
     l.rows_blocks = DivUp(store_h, fi.block);
-    if (t.tiled) {
-        l.pitch_blocks = Align(l.pitch_blocks, kTileBlocks);
-        l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
-    } else {
-        l.pitch_blocks = Align(l.pitch_blocks * fi.bytes, kLinearRowAlign) / fi.bytes;
-        // an untiled volume keeps its rows 32 at a time too
-        if (volume) l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
-    }
+    if (whole_rows) l.pitch_blocks = Align(l.pitch_blocks, kTileBlocks);
+    if (whole_columns) l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
+    if (!t.tiled) l.pitch_blocks = Align(l.pitch_blocks * fi.bytes, kLinearRowAlign) / fi.bytes;
     l.address = address;
     uint32_t slice = l.pitch_blocks * l.rows_blocks * fi.bytes;
     // a volume's slices follow each other unpadded
@@ -263,7 +261,7 @@ std::vector<Level> Levels(const TextureFetch& t) {
     uint32_t tail_length = std::max(w2, h2);  // its first level's long side
     std::vector<Level> levels;
     uint32_t pitch = t.pitch ? t.pitch : t.width;
-    Level base = MakeLevel(t, fi, t.width, t.height, pitch, t.height, t.base);
+    Level base = MakeLevel(t, fi, t.width, t.height, pitch, t.height, t.base, false);
     if (t.packed_mips && std::min(w2, h2) <= kPackedTexels) {
         PlaceInTail(base, fi, wide, tail_length, in_tail++);
         if (!t.tiled) base.rows_blocks += base.y;
@@ -281,7 +279,7 @@ std::vector<Level> Levels(const TextureFetch& t) {
         if (packed && t.dimension == Dimension::D3) break;
         uint32_t w = std::max(1u, t.width >> l);
         uint32_t h = std::max(1u, t.height >> l);
-        Level level = MakeLevel(t, fi, w, h, sw, sh, address);
+        Level level = MakeLevel(t, fi, w, h, sw, sh, address, true);
         if (in_tail) {
             level = levels.back();  // the same tile
             level.width = w;
@@ -291,7 +289,6 @@ std::vector<Level> Levels(const TextureFetch& t) {
         if (packed) {
             if (!in_tail) tail_length = std::max(sw, sh);
             PlaceInTail(level, fi, wide, tail_length, in_tail++);
-            if (!t.tiled && in_tail == 1) level.rows_blocks += level.y;
         } else if (t.dimension == Dimension::D3) {
             uint32_t slices = Align(std::max(1u, NextPow2(t.depth) >> l), kVolumeSlices);
             address += Align(level.face_stride * slices, kLevelAlign);

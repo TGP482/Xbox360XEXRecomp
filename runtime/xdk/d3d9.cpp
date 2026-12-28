@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/draw_lock.h"
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
@@ -116,7 +117,7 @@ constexpr uint32_t kResolveClearDepth = 0x200;
 constexpr uint32_t kQueryOcclusion = 9;
 constexpr uint32_t kHrPending = 1;  // S_FALSE
 
-std::recursive_mutex g_lock;
+DrawLock g_lock;
 std::unique_ptr<gpu::Backend> g_backend;
 
 // fences pass as the render thread runs past them where the library's waits on one are known

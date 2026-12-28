@@ -45,6 +45,7 @@ struct Shader;
 
 struct Rect {
     int32_t x1, y1, x2, y2;
+    bool operator==(const Rect&) const = default;
 };
 
 // a draw's state but its registers, which travel apart as the blocks that changed
@@ -140,6 +141,7 @@ struct ResolveArgs {
     float clear_color[4] = {};
     float clear_z = 1;
     uint32_t clear_stencil = 0;
+    bool operator==(const ResolveArgs&) const = default;
 };
 
 // a texture's level 0 copied into another's, as D3DX's surface copy does; an empty rect is the whole texture

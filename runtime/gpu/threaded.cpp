@@ -30,6 +30,7 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/memexport.h"
+#include "gpu/render_hooks.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -459,8 +460,15 @@ public:
         if (g_calls) g_calls.Add("resolve %u to %08X format %u clear %X", r.source, r.dst_base, r.dst_format, r.clear);
         std::unique_ptr<Command> c = New(Op::Resolve);
         recorded_banks_.Record(s, *c, kNoConstants, kNoFetches);
+        // titles end a pass with the same copy two or three times over; a game's hooks may count them
+        bool again = resolve_seq_ == recorded_ && c->changes.empty() && !r.clear && r == resolve_;
+        if (again && !s.tiled_width && !g_render_hooks) {
+            spare_.push_back(std::move(c));
+            return;
+        }
+        resolve_ = r;
         c->resolve = r;
-        Push(std::move(c));
+        resolve_seq_ = Push(std::move(c));
     }
     void HookCommand(const State& s, uint32_t id, const float* p, uint32_t n) override {
         if (g_calls) g_calls.Add("hook command %u", id);
@@ -1075,6 +1083,8 @@ private:
     std::vector<std::unique_ptr<Command>> spare_;
     std::vector<std::unique_ptr<Command>> pending_;  // recorded, not queued yet
     uint64_t recorded_ = 0;
+    ResolveArgs resolve_;  // the last one recorded, and its command
+    uint64_t resolve_seq_ = 0;
     std::unordered_set<uint32_t> exports_;  // where draws exported memory the title has not read yet
     uint64_t ended_[kQuerySlots] = {};  // the command that ends each query
     uint64_t answered_[kQuerySlots];    // the EndQuery each answer is for

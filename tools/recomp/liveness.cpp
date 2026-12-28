@@ -83,7 +83,10 @@ Needed CodeGen::AfterStep(Flow& flow, size_t k) {
         auto to = flows_.find(t);
         bool known = to != flows_.end() && !Replaced(t);
         if (to != flows_.end()) Add(after, to->second.in);
-        if (!known) Add(after, Needed{{}, kArguments, kPreserved});
+        if (!known) {
+            Add(after, Needed{{}, kArguments, kPreserved});
+            after.sure.lr = true;  // it saves the return address, which exceptions unwind by
+        }
         // it returns to this function's caller
         RegSet& results = known ? to->second.results : any_results_;
         RegSet before = results;

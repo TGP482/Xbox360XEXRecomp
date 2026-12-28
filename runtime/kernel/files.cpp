@@ -1008,8 +1008,13 @@ KERNEL_EXPORT(0xDB, NtFlushBuffersFile) {
     return kSuccess;
 }
 
-// (partition, pages): XSetFileCacheSize's file cache; the host OS caches reads itself
-KERNEL_EXPORT(0x21, FscSetCacheElementCount) { return kSuccess; }
+// (partition, pages): XSetFileCacheSize's file cache; the host OS caches reads itself, the title gets its size back
+static std::atomic<uint32_t> g_cache_pages{16};
+KERNEL_EXPORT(0x20, FscGetCacheElementCount) { return g_cache_pages; }
+KERNEL_EXPORT(0x21, FscSetCacheElementCount) {
+    g_cache_pages = uint32_t(a[1]);
+    return kSuccess;
+}
 
 // (handle): the volume is mounted again at its next open; a format took effect as it was written
 KERNEL_EXPORT(0x3C, IoDismountVolumeByFileHandle) { return kSuccess; }

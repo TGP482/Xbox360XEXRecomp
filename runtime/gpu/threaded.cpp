@@ -75,6 +75,7 @@ constexpr size_t kWakeBatch = 32;
 constexpr size_t kRunBatch = 32;  // commands the render thread takes per lock
 constexpr size_t kBatchDraws = 512;  // draws in a row it takes past that for a renderer recording them side by side
 constexpr uint32_t kSpins = 4096;  // pauses before a fence wait yields, about what a batch takes
+constexpr std::chrono::microseconds kBatchWait{200};  // the render thread stays awake this long for the next batch
 
 enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job, Hook };
 
@@ -838,6 +839,7 @@ private:
         {
             std::lock_guard lock(queue_lock_);
             for (std::unique_ptr<Command>& c : pending_) queue_.push_back(std::move(c));
+            queued_.store(recorded_, std::memory_order_release);
         }
         pending_.clear();
         ready_.notify_one();
@@ -981,6 +983,7 @@ private:
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
+                if (queue_.empty()) AwaitBatch(lock);
                 ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
                 if (queue_.empty()) return;
                 gather = inner_->BatchesDraws();
@@ -1002,6 +1005,15 @@ private:
             }
             DrawKept();
         }
+    }
+
+    // while the title draws the next batch comes within this wait, and it pays for every wake of a sleeping thread
+    void AwaitBatch(std::unique_lock<std::mutex>& lock) {
+        uint64_t last = queued_.load(std::memory_order_relaxed);
+        auto until = std::chrono::steady_clock::now() + kBatchWait;
+        lock.unlock();
+        while (queued_.load(std::memory_order_acquire) == last && std::chrono::steady_clock::now() < until) _mm_pause();
+        lock.lock();
     }
 
     // under queue_lock_; a present ends the batch, the title waits on it; with gather draws in a row run on past
@@ -1057,6 +1069,7 @@ private:
     std::condition_variable ready_;
     std::condition_variable presented_;
     std::deque<std::unique_ptr<Command>> queue_;
+    std::atomic<uint64_t> queued_{0};  // the last command queued
     std::vector<std::unique_ptr<Command>> free_;
     // recording's own, outside the lock: the caller records from one thread at a time
     std::vector<std::unique_ptr<Command>> spare_;

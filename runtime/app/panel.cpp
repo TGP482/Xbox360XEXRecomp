@@ -34,6 +34,7 @@
 #include "xam/achievements.h"
 #include "xam/system_ui.h"
 #include "xam/voice.h"
+#include "xam/xam.h"
 
 namespace app::panel {
 
@@ -90,6 +91,7 @@ enum class RowId {
     Aniso,
     PauseOnFocusLoss,
     AchievementNotification,
+    GameVersion,
     Language,
     AudioOutput,
     Microphone,
@@ -126,6 +128,7 @@ constexpr Row kRows[] = {
     {RowId::Heading, "GENERAL"},
     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
     {RowId::AchievementNotification, "ACHIEVEMENT NOTIFICATION"},
+    {RowId::GameVersion, "GAME VERSION"},
     {RowId::Language, "LANGUAGE"},
     {RowId::AudioOutput, "AUDIO OUTPUT"},
     {RowId::Microphone, "MICROPHONE"},
@@ -272,6 +275,7 @@ bool* ToggleFlag(Settings& s, RowId id) {
         case RowId::FpsCounter: return &s.fps_counter;
         case RowId::PauseOnFocusLoss: return &s.pause_on_focus_loss;
         case RowId::AchievementNotification: return &s.achievement_notification;
+        case RowId::GameVersion: return &s.trial_version;
         case RowId::PushToTalk: return &s.push_to_talk;
         case RowId::TextureReplacement: return &s.custom_textures;
         case RowId::TextureDumping: return &s.dump_textures;
@@ -418,6 +422,12 @@ std::string LanguageText(uint32_t language) {
     return ResolveLanguage(language) == BootLanguage() ? name : name + " (RESTART)";
 }
 
+// the same goes for its licence
+std::string VersionText(bool trial) {
+    std::string name = trial ? "TRIAL" : "FULL";
+    return trial == xam::InTrial() ? name : name + " (RESTART)";
+}
+
 std::string PlayerText(const Port& p) {
     bool keyboard = kGame.keyboard && p.keyboard;
     if (p.pad < 0) return keyboard ? "KEYBOARD" : "NOT CONNECTED";
@@ -428,6 +438,7 @@ std::string PlayerText(const Port& p) {
 
 std::string Text(RowId id, Settings& s) {
     if (id == RowId::HdrOutput && !gpu::HdrOn()) return "NOT SUPPORTED";
+    if (id == RowId::GameVersion) return VersionText(s.trial_version);
     if (bool* flag = ToggleFlag(s, id)) return *flag ? "ON" : "OFF";
     switch (id) {
         case RowId::RenderResolution: return RenderText(s);
@@ -518,10 +529,11 @@ bool Replaced(std::string_view label) {
                        [&](const Rows& rows) { return rows.instead && label == rows.after; });
 }
 
-// left out where the game colours the frame itself, has a fixed frame rate, one language or no voice chat
+// left out where the game colours the frame itself, has a fixed frame rate, no trial, one language or no voice chat
 bool Hidden(RowId id) {
     if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
     if (id == RowId::MaxFps) return kGame.title_frame_rate.value_or(false);
+    if (id == RowId::GameVersion) return !xam::TrialChoice();
     if (id == RowId::Language) return Languages().size() < 2;
     return (id == RowId::Microphone || id == RowId::PushToTalk) && !kGame.talk_key;
 }

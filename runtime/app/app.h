@@ -62,6 +62,7 @@ struct Settings {
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     bool achievement_notification = true;  // the F10 panel's popup, games with their own menu draw theirs
+    bool trial_version = false;        // an arcade game starts as its free trial
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
     std::string gamertag;                  // the profile's name, empty until the player gives one
     std::string join_ip;                   // system link: a host past the LAN the session search also asks

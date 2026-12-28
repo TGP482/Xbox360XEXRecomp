@@ -5,6 +5,7 @@
 #include <fstream>
 #include <vector>
 
+#include "app/app.h"
 #include "core/log.h"
 #include "xam/xam.h"
 #include "xex/package.h"
@@ -37,6 +38,7 @@ constexpr uint32_t kCreated = 1;
 constexpr uint32_t kOpened = 2;
 
 uint32_t g_license = 1;  // the title's licence bits, 1 the full version
+bool g_trial = false;    // set at boot, so a title that asks twice hears the same
 
 std::string Hex(uint64_t v, int digits) {
     char buf[20];
@@ -312,7 +314,7 @@ XAM_EXPORT(0x265, XamContentGetDeviceState) { return Complete(a[1], kErrorSucces
 
 // (mask out, overlapped): an arcade title asks whether it is the trial or the full version
 XAM_EXPORT(0x266, XamContentGetLicenseMask) {
-    W32(a[0], g_license);
+    W32(a[0], g_trial ? 0 : g_license);
     return Complete(a[1], kErrorSuccess);
 }
 
@@ -386,9 +388,17 @@ void ReadLicense(const std::string& dir) {
         if (!xex::ReadPackageInfo(path, info) || info.title_id != kernel::LoadedImage().title_id) continue;
         kernel::g_license = info.license;
         LOGR("content: %s has licence %X", path.filename().string().c_str(), info.license);
-        return;
+        break;
     }
+    kernel::g_trial = app::Get().trial_version && TrialChoice();
 }
+
+bool TrialChoice() {
+    constexpr uint32_t kArcadePublisher = 0x5841;  // XA, the top half of an arcade game's title id
+    return kernel::LoadedImage().title_id >> 16 == kArcadePublisher && (kernel::g_license & 1);
+}
+
+bool InTrial() { return kernel::g_trial; }
 
 void SplitContent(uint32_t type, const std::string& prefix, const std::string& host) {
     std::error_code ec;

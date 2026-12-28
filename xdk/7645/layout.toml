@@ -8,6 +8,8 @@ Device_FetchConstants = 0x480
 Device_VsConstants = 0x780
 Device_BoolConstants = 0x2780
 Device_LoopConstants = 0x27A0
+# as in 7978, the fields around it are the same: SetClipPlane keeps plane i, clip space, at +i * 16
+Device_ClipPlanes = 0x2820
 # the register shadow, a bank per 0x80 registers from 0x2000 (draw flush 82C4B938, Resolve 82C4C508)
 Device_Reg2000 = 0x2880
 Device_Reg2080 = 0x28C0

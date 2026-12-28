@@ -7,6 +7,7 @@
 #include "gpu/memexport.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
+#include "gpu/still_buffers.h"
 #include "gpu/texturedumper.h"
 #include "gpu/video_memory.h"
 #include "gpu/xenos_format.h"
@@ -500,6 +501,7 @@ struct UploadChunks {
 
 struct Frame {
     ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12CommandAllocator> still_alloc;
     UploadChunks texels;  // apart from the lanes' rings, as a draw's vertex view covers one ring chunk
     uint64_t fence = 0;
     std::vector<ComPtr<ID3D12Resource>> garbage;
@@ -572,13 +574,13 @@ void Recycle(UploadChunks& chunks) {
     chunks.at = 0;
 }
 
-// the vertex bytes: a whole ring chunk, raw
-D3D12_SHADER_RESOURCE_VIEW_DESC RawView(const UploadChunk& c) {
+// the vertex bytes: a whole buffer, raw
+D3D12_SHADER_RESOURCE_VIEW_DESC RawView(uint64_t size) {
     D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
     raw.Format = DXGI_FORMAT_R32_TYPELESS;
     raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    raw.Buffer.NumElements = UINT(c.size / 4);
+    raw.Buffer.NumElements = UINT(size / 4);
     raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     return raw;
 }
@@ -1089,6 +1091,11 @@ private:
     bool UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& topo, uint32_t& count, uint32_t& min,
                        uint32_t& max);
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
+    StillDraw PlaceStill(const DrawArgs& a, const ShaderInfo& vs);
+    bool MakeStillBuffer();
+    void StoreStill(uint32_t at, const void* bytes, uint32_t size);
+    void RunStillStores();
+    bool StillIndices(uint32_t& count, uint32_t& min, uint32_t& max);
     D3D12_GPU_VIRTUAL_ADDRESS UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
     void BindConstants(const State& s, D3D12_GPU_VIRTUAL_ADDRESS fetch, DrawConstants& c, const Target* rt,
                        uint32_t blend);
@@ -1310,6 +1317,7 @@ private:
         struct Stage {
             const ShaderInfo* info = nullptr;  // null: none kept
             uint32_t aniso = 0;
+            bool still = false;
             uint32_t fetch[kPsTextures][6] = {};
             uint32_t table = 0;
             uint32_t samplers[kPsTextures] = {};
@@ -1320,6 +1328,7 @@ private:
     struct Table {
         const ShaderInfo* info;
         uint32_t aniso;
+        bool still;  // a vertex table whose raw view is still_buffer_'s
         uint32_t fetch[kPsTextures][6];
         uint32_t table;
         uint32_t samplers[kPsTextures];
@@ -1379,12 +1388,19 @@ private:
         uint64_t upload_epoch = 1;
         ID3D12Resource* vertex_chunk = nullptr;  // the ring chunk the bound vertex view covers
         uint64_t draw_fences = 0;  // DrawArgs::fences of the last draw
+        StillDraw still;  // this draw's buffers in still_buffer_
     };
     static thread_local Lane* t_lane_;  // a batch lane's, null on the render thread
     static std::vector<std::unique_ptr<Lane>> MakeLanes();
     std::vector<std::unique_ptr<Lane>> lanes_ = MakeLanes();
     uint64_t unbinds_ = 0;  // the render thread's Unbinds, which lanes follow at their next batch
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
+    std::vector<StillDraw> batch_still_;
+    StillBuffers still_;
+    ComPtr<ID3D12Resource> still_buffer_;  // made on first use
+    ComPtr<ID3D12GraphicsCommandList> still_list_;  // stores into it, run before the draws recorded so far
+    bool still_failed_ = false;
+    bool still_open_ = false;
     std::atomic<uint32_t> views_used_[kFrames] = {};  // of each frame's descriptors, by every lane
     std::shared_mutex shared_lock_;  // variants, pipelines, samplers and texture views, which lanes find or make
     WorkPool lane_pool_;  // after what its jobs use, so it stops first
@@ -1614,15 +1630,19 @@ void D3D12Backend::CreateFrames() {
     for (int i = 0; i < kFrames; i++) {
         Frame& f = frames_[i];
         dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.alloc));
+        dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.still_alloc));
         UploadChunks& ring = lanes_[0]->rings[i];
         ring.list.push_back(MakeChunk(dev_.Get(), kUploadChunk));
-        D3D12_SHADER_RESOURCE_VIEW_DESC raw = RawView(ring.list[0]);
+        D3D12_SHADER_RESOURCE_VIEW_DESC raw = RawView(ring.list[0].size);
         dev_->CreateShaderResourceView(ring.list[0].res.Get(), &raw, CopyView(kPsTextures + i));
     }
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     latency_fence_ = std::make_shared<FenceWaiter>(fence_);
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&L().cl));
+    dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].still_alloc.Get(), nullptr,
+                            IID_PPV_ARGS(&still_list_));
+    still_list_->Close();
     for (size_t l = 1; l < lanes_.size(); l++) {
         Lane& lane = *lanes_[l];
         for (auto& alloc : lane.allocs) {
@@ -1746,6 +1766,7 @@ void D3D12Backend::Rebind() {
 
 void D3D12Backend::Submit(bool wait) {
     if (wait) PauseQueries();
+    RunStillStores();
     L().cl->Close();
     ID3D12CommandList* lists[] = {L().cl.Get()};
     latency::Executed();
@@ -1756,6 +1777,7 @@ void D3D12Backend::Submit(bool wait) {
     if (!wait) return;
     WaitFence(fence_value_);
     f.alloc->Reset();
+    f.still_alloc->Reset();
     FreeGarbage(f);
     RecycleLanes();
     Recycle(f.texels);
@@ -1767,6 +1789,7 @@ void D3D12Backend::Submit(bool wait) {
 // what the render thread recorded so far goes to the GPU, recording goes on in the same frame
 void D3D12Backend::Kick() {
     if (open_queries_) return Submit(true);
+    RunStillStores();
     L().cl->Close();
     ID3D12CommandList* lists[] = {L().cl.Get()};
     latency::Executed();
@@ -3131,6 +3154,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     Table t;
     t.info = &info;
     t.aniso = app::Get().aniso;
+    t.still = stage == ShaderStage::Vertex && L().still.vertices;
     for (uint32_t i = 0; i < used; i++) ReadFetch(s, info.textures[i].fetch, t.fetch[i]);
     size_t fetch_bytes = used * sizeof(t.fetch[0]);
     made = false;
@@ -3142,17 +3166,18 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     // the shader and fetch constants of the stage's last draw: its tables again
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
     Binds::Stage& kept = L().binds.stages[side];
-    bool same = reuse && kept.info == &info && kept.aniso == t.aniso;
+    bool same = reuse && kept.info == &info && kept.aniso == t.aniso && kept.still == t.still;
     if (same && std::memcmp(kept.fetch, t.fetch, fetch_bytes) == 0) {
         std::copy_n(kept.samplers, used, samplers);
         L().draw_resolves[side] = kept.resolves;
         return kept.table;
     }
     // or the tables an earlier draw made for them
-    uint64_t key = Hash64(t.fetch, fetch_bytes, uint64_t(uintptr_t(&info)) + t.aniso);
+    uint64_t key = Hash64(t.fetch, fetch_bytes, uint64_t(uintptr_t(&info)) + t.aniso * 2 + t.still);
     auto found = L().tables[side].find(key);
     bool hit = reuse && found != L().tables[side].end() && found->second.info == &info &&
-               found->second.aniso == t.aniso && std::memcmp(found->second.fetch, t.fetch, fetch_bytes) == 0;
+               found->second.aniso == t.aniso && found->second.still == t.still &&
+               std::memcmp(found->second.fetch, t.fetch, fetch_bytes) == 0;
     if (hit) {
         for (uint32_t i = 0; i < used; i++) {
             const Shown& shown = found->second.shown[i];
@@ -3189,6 +3214,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     }
     kept.info = &info;
     kept.aniso = t.aniso;
+    kept.still = t.still;
     std::memcpy(kept.fetch, t.fetch, fetch_bytes);
     kept.table = t.table;
     std::copy_n(t.samplers, used, kept.samplers);
@@ -3440,6 +3466,55 @@ IndexRange CopyIndices32(const uint8_t* in, uint32_t count, xenos::Endian e, uin
     }
 }
 
+bool D3D12Backend::MakeStillBuffer() {
+    if (still_buffer_) return true;
+    if (still_failed_) return false;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC bd = BufferDesc(kStillBytes);
+    HRESULT hr = dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               IID_PPV_ARGS(&still_buffer_));
+    if (SUCCEEDED(hr)) return true;
+    still_failed_ = true;
+    LOGR("D3D12: no memory for still buffers");
+    return false;
+}
+
+// on the render thread
+StillDraw D3D12Backend::PlaceStill(const DrawArgs& a, const ShaderInfo& vs) {
+    if (!MakeStillBuffer()) return {};
+    D3D12_PRIMITIVE_TOPOLOGY topo;
+    auto store = [this](uint32_t at, const void* bytes, uint32_t size) { StoreStill(at, bytes, size); };
+    return still_.Place(a, vs, DirectTopology(a.prim, topo), presents_, store);
+}
+
+void D3D12Backend::StoreStill(uint32_t at, const void* bytes, uint32_t size) {
+    Alloc stage = UploadTexels(size);
+    std::memcpy(stage.cpu, bytes, size);
+    if (!std::exchange(still_open_, true)) still_list_->Reset(CurrentFrame().still_alloc.Get(), nullptr);
+    still_list_->CopyBufferRegion(still_buffer_.Get(), at, stage.res, stage.offset, size);
+}
+
+// a submit of their own: the buffer is back in COMMON after it, which the draws read from without a barrier
+void D3D12Backend::RunStillStores() {
+    if (!std::exchange(still_open_, false)) return;
+    still_list_->Close();
+    ID3D12CommandList* lists[] = {still_list_.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+}
+
+// the draw's indices where PlaceStill put them, false when it didn't
+bool D3D12Backend::StillIndices(uint32_t& count, uint32_t& min, uint32_t& max) {
+    const StillDraw& d = L().still;
+    if (!d.indices) return false;
+    count = d.count;
+    min = d.min;
+    max = d.max;
+    D3D12_GPU_VIRTUAL_ADDRESS at = still_buffer_->GetGPUVirtualAddress() + d.index_at;
+    D3D12_INDEX_BUFFER_VIEW v{at, UINT(count) * 4, DXGI_FORMAT_R32_UINT};
+    L().cl->IASetIndexBuffer(&v);
+    return true;
+}
+
 // the title's indices straight into the upload ring, byte order fixed
 bool D3D12Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max) {
     uint32_t format = uint32_t(a.index32) | a.index_endian << 1;
@@ -3472,7 +3547,14 @@ bool D3D12Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
 bool D3D12Backend::UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& topo, uint32_t& count, uint32_t& min,
                                  uint32_t& max) {
     count = a.count;
-    if (a.indices && DirectTopology(a.prim, topo)) return count && UploadDirectIndices(a, min, max);
+    if (a.indices && DirectTopology(a.prim, topo)) {
+        return count && (StillIndices(count, min, max) || UploadDirectIndices(a, min, max));
+    }
+    // the only indices kept that aren't the title's
+    if (StillIndices(count, min, max)) {
+        topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        return true;
+    }
     std::vector<uint32_t>& src = L().index_src;
     src.resize(a.count);
     if (a.indices && a.index32) {
@@ -3591,6 +3673,11 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::UploadStreams(const DrawArgs& a, const S
         const StreamFetch& sf = a.streams[k];
         VertexFetchConstant c = sf.fetch;
         c.format |= sf.endian << 8;
+        if (L().still.vertices) {
+            c.address += L().still.streams[k];
+            fetch[k] = c;
+            continue;
+        }
         uint32_t stride = std::max(c.stride, 4u);
         auto key = std::make_pair(sf.data, stride);
         auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
@@ -3718,11 +3805,14 @@ void D3D12Backend::BindViews(const State& s, const ShaderInfo& vs, const ShaderI
     const UploadChunk& chunk = ring.list[ring.at];
     L().vertex_chunk = chunk.res.Get();
     // a vertex table made before holds the view: a new chunk unbinds
-    if (fresh && ring.at == 0 && OnRenderThread()) {
+    if (fresh && L().still.vertices) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC raw = RawView(kStillBytes);
+        dev_->CreateShaderResourceView(still_buffer_.Get(), &raw, ViewCpu(vs_views));
+    } else if (fresh && ring.at == 0 && OnRenderThread()) {
         uint32_t raw = kPsTextures + uint32_t(frame_ % kFrames);
         dev_->CopyDescriptorsSimple(1, ViewCpu(vs_views), CopyView(raw), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     } else if (fresh) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC raw = RawView(chunk);
+        D3D12_SHADER_RESOURCE_VIEW_DESC raw = RawView(chunk.size);
         dev_->CreateShaderResourceView(L().vertex_chunk, &raw, ViewCpu(vs_views));
     }
     if (Latch(L().binds.roots[kRootVsViews], ViewGuest(vs_views).ptr)) {
@@ -3874,6 +3964,7 @@ void D3D12Backend::RecordLane(Lane& lane, size_t base, size_t first, size_t end,
     lane.unbinds = unbinds_;
     for (size_t i = first; i < end; i++) {
         if (finish) finish(base + i);
+        lane.still = batch_still_[i];
         Draw(*batch_[i].first, *batch_[i].second);
     }
     lane.cl->Close();
@@ -3899,11 +3990,18 @@ size_t D3D12Backend::DrawOnLanes(size_t first, size_t left, const DrawSource& ge
     }
     // a lane cannot wait for the GPU: room for every draw's tables at their largest before the lanes start
     if (views_used_[frame_ % kFrames] + count * kDrawViews > kViewsPerFrame) Submit(true);
+    // placed here in draw order, as the lanes draw side by side
+    batch_still_.resize(count);
+    for (size_t i = 0; i < count; i++) {
+        const State& s = *batch_[i].first;
+        batch_still_[i] = s.vs ? PlaceStill(*batch_[i].second, s.vs->info) : StillDraw{};
+    }
     lane_pool_.Run(lanes, [&](size_t i) {
         RecordLane(*lanes_[i + 1], first, i * count / lanes, (i + 1) * count / lanes, finish);
     });
     // the render thread's list so far runs first, then each lane's share in draw order
     ID3D12CommandList* lists[kLanes] = {};
+    RunStillStores();
     L().cl->Close();
     lists[0] = L().cl.Get();
     for (size_t i = 0; i < lanes; i++) lists[i + 1] = lanes_[i + 1]->cl.Get();
@@ -3975,6 +4073,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     bool exporting = vs->info.memexport || ps_info.memexport;
     D3D12_GPU_VIRTUAL_ADDRESS exports = exporting ? ExportBuffer(s) : 0;
     if (exporting && !exports) return skip("no memory export stream");
+    if (!t_lane_) L().still = PlaceStill(a, s.vs->info);
     // the draw's vertices land in the chunk its vertex view covers
     uint64_t room = DrawRoom(a, vs->info);
     RingRoom(room, 16);
@@ -4964,9 +5063,11 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     WaitFence(next.fence);
     LandCpuReads();
     next.alloc->Reset();
+    next.still_alloc->Reset();
     FreeGarbage(next);
     RecycleLanes();
     Recycle(next.texels);
+    if (still_.Renew(presents_)) next.garbage.push_back(std::move(still_buffer_));
     if (texturedumper::Update()) ReleasePackTextures();
     L().cl->Reset(next.alloc.Get(), nullptr);
     Begin();

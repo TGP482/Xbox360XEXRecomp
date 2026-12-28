@@ -11,6 +11,7 @@
 #include "gpu/memexport.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
+#include "gpu/still_buffers.h"
 #include "gpu/texturedumper.h"
 #include "gpu/video_memory.h"
 #include "gpu/xenos_format.h"
@@ -612,6 +613,10 @@ private:
     bool UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo, uint32_t& count, uint32_t& min,
                        uint32_t& max);
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
+    StillDraw PlaceStill(const DrawArgs& a, const ShaderInfo& vs);
+    bool MakeStillBuffer();
+    bool StillIndices(uint32_t& count, uint32_t& min, uint32_t& max);
+    void SetIndexBuffer(ID3D11Buffer* buffer, uint32_t offset);
     void UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
     void BindConstants(const State& s, DrawConstants& c, const Target* rt, uint32_t blend);
     void BindFloats(ShaderStage stage, const uint8_t* be, const uint64_t (&read)[2]);
@@ -729,6 +734,10 @@ private:
     Ring data_;    // indices and vertex bytes
     Ring consts_;  // constant buffers
     ComPtr<ID3D11ShaderResourceView> vertices_view_;  // the data ring, raw, at the vertex bytes' slot
+    StillBuffers still_;
+    ComPtr<ID3D11Buffer> still_buffer_;  // made on first use
+    ComPtr<ID3D11ShaderResourceView> still_view_;
+    bool still_failed_ = false;
 
     std::unordered_map<uint64_t, Target> targets_;
     // a clear of a target's EDRAM range, held until the target is next drawn to, read or cleared
@@ -794,7 +803,9 @@ private:
         ID3D11VertexShader* vs = nullptr;
         ID3D11PixelShader* ps = nullptr;
         D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        ID3D11Buffer* index_buffer = nullptr;
         uint32_t index_offset = UINT32_MAX;
+        ID3D11ShaderResourceView* vertices = nullptr;
         uint32_t cb[2][kCbCount][2] = {};  // per stage and slot: offset and size, 0 none
         ID3D11ShaderResourceView* views[2][kPsTextures] = {};
         ID3D11SamplerState* samplers[2][kDxbcSamplers] = {};
@@ -833,12 +844,14 @@ private:
         uint64_t upload_epoch = 1;  // a new fence or the data ring starting over: kept uploads go
         uint64_t data_epoch = 0;  // data_.epoch as of its last batch
         std::unordered_map<uint64_t, void*> kept;  // what Shared found
+        StillDraw still;  // this draw's buffers in still_buffer_
         bool overflow = false;  // the rings ran out within its batch
     };
     static thread_local Lane* t_lane_;  // a batch lane's, null on the render thread
     Lane render_lane_;
     std::vector<std::unique_ptr<Lane>> lanes_;
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
+    std::vector<StillDraw> batch_still_;
     size_t batch_most_ = SIZE_MAX;  // draws recorded at once, fewer after their uploads outgrew the rings
     std::mutex shared_lock_;  // the maps lanes find shaders, variants, states, samplers and views in
     // the last draw's target registers and targets, and each slot's binding and fetch, readied for the batch
@@ -2000,6 +2013,57 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
     return true;
 }
 
+// raw, as the data ring
+bool D3D11Backend::MakeStillBuffer() {
+    if (still_buffer_) return true;
+    if (still_failed_) return false;
+    D3D11_BUFFER_DESC d{};
+    d.ByteWidth = kStillBytes;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE;
+    d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_SHADER_RESOURCE_VIEW_DESC raw{};
+    raw.Format = DXGI_FORMAT_R32_TYPELESS;
+    raw.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    raw.BufferEx.NumElements = kStillBytes / 4;
+    raw.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+    if (SUCCEEDED(dev_->CreateBuffer(&d, nullptr, &still_buffer_)) &&
+        SUCCEEDED(dev_->CreateShaderResourceView(still_buffer_.Get(), &raw, &still_view_))) {
+        return true;
+    }
+    still_buffer_.Reset();
+    still_failed_ = true;
+    LOGR("D3D11: no memory for still buffers");
+    return false;
+}
+
+// on the render thread
+StillDraw D3D11Backend::PlaceStill(const DrawArgs& a, const ShaderInfo& vs) {
+    if (!MakeStillBuffer()) return {};
+    D3D_PRIMITIVE_TOPOLOGY topo;
+    auto store = [this](uint32_t at, const void* bytes, uint32_t size) {
+        D3D11_BOX to{at, 0, 0, at + size, 1, 1};
+        ctx_->UpdateSubresource(still_buffer_.Get(), 0, &to, bytes, 0, 0);
+    };
+    return still_.Place(a, vs, DirectTopology(a.prim, topo), presents_, store);
+}
+
+void D3D11Backend::SetIndexBuffer(ID3D11Buffer* buffer, uint32_t offset) {
+    bool other = Latch(L().binds.index_buffer, buffer);
+    if (Latch(L().binds.index_offset, offset) || other) C()->IASetIndexBuffer(buffer, DXGI_FORMAT_R32_UINT, offset);
+}
+
+// the draw's indices where PlaceStill put them, false when it didn't
+bool D3D11Backend::StillIndices(uint32_t& count, uint32_t& min, uint32_t& max) {
+    const StillDraw& d = L().still;
+    if (!d.indices) return false;
+    count = d.count;
+    min = d.min;
+    max = d.max;
+    SetIndexBuffer(still_buffer_.Get(), d.index_at);
+    return true;
+}
+
 // the title's indices straight into the data ring, byte order fixed
 bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max) {
     uint32_t format = uint32_t(a.index32) | a.index_endian << 1;
@@ -2024,7 +2088,7 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
         offset = ib.offset;
         if (a.fenced) kept = {a.indices, a.count, format, L().upload_epoch, offset, min, max};
     }
-    if (Latch(L().binds.index_offset, offset)) C()->IASetIndexBuffer(data_.buffer.Get(), DXGI_FORMAT_R32_UINT, offset);
+    SetIndexBuffer(data_.buffer.Get(), offset);
     return true;
 }
 
@@ -2032,7 +2096,14 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
 bool D3D11Backend::UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo, uint32_t& count, uint32_t& min,
                                  uint32_t& max) {
     count = a.count;
-    if (a.indices && DirectTopology(a.prim, topo)) return count && UploadDirectIndices(a, min, max);
+    if (a.indices && DirectTopology(a.prim, topo)) {
+        return count && (StillIndices(count, min, max) || UploadDirectIndices(a, min, max));
+    }
+    // the only indices kept that aren't the title's
+    if (StillIndices(count, min, max)) {
+        topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        return true;
+    }
     std::vector<uint32_t>& src = L().index_src;
     src.resize(a.count);
     if (a.indices && a.index32) {
@@ -2099,9 +2170,7 @@ bool D3D11Backend::UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo
     Alloc ib = Upload(data_, uint32_t(list.size() * 4), 4);
     if (!ib.cpu) return false;
     std::memcpy(ib.cpu, list.data(), list.size() * 4);
-    if (Latch(L().binds.index_offset, ib.offset)) {
-        C()->IASetIndexBuffer(data_.buffer.Get(), DXGI_FORMAT_R32_UINT, ib.offset);
-    }
+    SetIndexBuffer(data_.buffer.Get(), ib.offset);
     return true;
 }
 
@@ -2115,6 +2184,11 @@ void D3D11Backend::UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32
         const StreamFetch& sf = a.streams[k];
         VertexFetchConstant c = sf.fetch;
         c.format |= sf.endian << 8;
+        if (L().still.vertices) {
+            c.address += L().still.streams[k];
+            fetch[k] = c;
+            continue;
+        }
         uint32_t stride = std::max(c.stride, 4u);
         auto key = std::make_pair(sf.data, stride);
         auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
@@ -2298,6 +2372,7 @@ void D3D11Backend::RecordLane(size_t i, size_t first, size_t end, const DrawFini
     lane.ctx->VSSetShaderResources(kDxbcVertexSlot, 1, vertices_view_.GetAddressOf());
     for (size_t d = first; d < end && !lane.overflow; d++) {
         if (finish) finish(d);
+        lane.still = batch_still_[d];
         Draw(*batch_[d].first, *batch_[d].second);
     }
     lane.ctx->FinishCommandList(FALSE, &lane.list);
@@ -2318,6 +2393,12 @@ void D3D11Backend::DrawRange(size_t first, size_t end, bool exports, const DrawF
     if (lanes < 2) {
         serial();
         return;
+    }
+    // placed here in draw order, as the lanes draw side by side
+    batch_still_.resize(batch_.size());
+    for (size_t d = first; d < end; d++) {
+        const State& s = *batch_[d].first;
+        batch_still_[d] = s.vs ? PlaceStill(*batch_[d].second, s.vs->info) : StillDraw{};
     }
     Reserve(data_, kBatchData);
     Reserve(consts_, kBatchConsts);
@@ -2428,6 +2509,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (!bound.ds) k.depth_control = 0;
     uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
     if (hooks_) EditStates(*hooks_, s, k, stencil_ref);
+    if (!t_lane_) L().still = PlaceStill(a, s.vs->info);
     // the draw's uploads fit before either ring starts over
     Reserve(data_, kDrawData);
     Reserve(consts_, kDrawConsts);
@@ -2488,6 +2570,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (Latch(L().binds.vs, vso)) C()->VSSetShader(vso, nullptr, 0);
     if (Latch(L().binds.ps, pso)) C()->PSSetShader(pso, nullptr, 0);
     if (Latch(L().binds.topology, topo)) C()->IASetPrimitiveTopology(topo);
+    ID3D11ShaderResourceView* vertices = L().still.vertices ? still_view_.Get() : vertices_view_.Get();
+    if (Latch(L().binds.vertices, vertices)) C()->VSSetShaderResources(kDxbcVertexSlot, 1, &vertices);
     Unmap();
     if (exports) SetExports(exports);
     ComPtr<ID3D11Query> counted;
@@ -3160,6 +3244,10 @@ void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
     } else {
         DrawFront(t, shown, bb_rtv_.Get());
         RenderUi(bb_rtv_.Get());
+    if (still_.Renew(presents_)) {
+        still_buffer_.Reset();
+        Unbind();
+    }
     }
     bool vsync = app::Get().vsync;
     HRESULT hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);

@@ -12,6 +12,7 @@
 #include "gpu/memexport.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
+#include "gpu/still_buffers.h"
 #include "gpu/texturedumper.h"
 #include "gpu/video_memory.h"
 #include "gpu/vulkan_api.h"
@@ -928,6 +929,8 @@ private:
     void DestroyGarbage(Garbage& g);
     Alloc Take(ChunkRing& ring, VkDeviceSize size, VkDeviceSize align, VkDeviceSize reach = 0);
     void ReserveData(VkDeviceSize size);
+    StillDraw PlaceStill(const DrawArgs& a, const ShaderInfo& vs);
+    void StoreStill(uint32_t at, const void* bytes, uint32_t size);
     VkImageView View(Image& img, VkImageViewType type, uint32_t swizzle, VkFormat format = VK_FORMAT_UNDEFINED);
     VkImageView AttachView(Image& img, uint32_t level, uint32_t layer);
     VkImageView StencilView(Image& img);
@@ -1055,6 +1058,7 @@ private:
     void FillKeyStates(const State& s, float scale, StateKey& k) const;
     bool UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, uint32_t& count, uint32_t& min, uint32_t& max);
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
+    bool StillIndices(uint32_t& count, uint32_t& min, uint32_t& max);
     void UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
     void BindConstants(const State& s, DrawConstants& c, const Target* rt, uint32_t blend);
     void BindFloats(ShaderStage stage, const uint8_t* be, const uint64_t (&read)[2]);
@@ -1306,9 +1310,13 @@ private:
         VkPipeline last_pipeline = VK_NULL_HANDLE;
         Binds binds;
         StageSet stage_sets[2];
-        // set 0 for the chunks in use: made again when either moves on
-        VkDescriptorSet draw_set = VK_NULL_HANDLE;
-        VkBuffer draw_set_buffers[2] = {};
+        StillDraw still;  // this draw's buffers in still_buffer_
+        // set 0 for the chunks in use, then with the vertices in still_buffer_: made again when either moves on
+        struct DrawSet {
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            VkBuffer consts = VK_NULL_HANDLE;
+            VkBuffer data = VK_NULL_HANDLE;
+        } draw_sets[2];
         // each stage's last float constant blocks, used again while the blocks its shader reads hold
         uint8_t const_last[2][kConstBytes] = {};
         uint32_t const_offset[2] = {};
@@ -1345,6 +1353,11 @@ private:
     Lane render_lane_;
     std::vector<std::unique_ptr<Lane>> lanes_;
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
+    std::vector<StillDraw> batch_still_;
+    StillBuffers still_;
+    Buffer still_buffer_;  // made on first use
+    bool still_failed_ = false;
+    bool still_stored_ = false;  // by the upload commands being recorded
     uint64_t images_gone_ = 0;  // images destroyed or retired, whose views lanes may have kept
     std::mutex shared_lock_;  // the maps and allocator lanes find or make pipelines, variants, samplers and views in
     // the last draw's target registers and targets, and each slot's binding and fetch, readied for the batch
@@ -1416,6 +1429,7 @@ VulkanBackend::~VulkanBackend() {
             for (Buffer& b : read.staging) DestroyBuffer(b);
         }
         for (auto& [base, x] : exports_) DestroyBuffer(x.buffer);
+        DestroyBuffer(still_buffer_);
         for (auto& lane : lanes_) {
             for (Frame& f : lane->frames) {
                 DestroyGarbage(f.garbage);
@@ -2214,7 +2228,7 @@ Alloc VulkanBackend::Take(ChunkRing& ring, VkDeviceSize size, VkDeviceSize align
         at = 0;
         if (&ring == &f.data) L().upload_epoch++;
         if (&ring == &f.consts) L().const_epoch_now++;
-        L().draw_set = VK_NULL_HANDLE;
+        for (auto& d : L().draw_sets) d = {};
     }
     ring.used = at + size;
     Buffer& b = ring.chunks[ring.at];
@@ -2226,6 +2240,30 @@ void VulkanBackend::ReserveData(VkDeviceSize size) {
     ChunkRing& ring = CurrentFrame().data;
     if (!ring.chunks.empty() && ring.used + size <= ring.size) return;
     Take(ring, 0, 1, size);
+}
+
+// on the render thread
+StillDraw VulkanBackend::PlaceStill(const DrawArgs& a, const ShaderInfo& vs) {
+    constexpr VkBufferUsageFlags kUsage = kChunkUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (still_failed_) return {};
+    constexpr VkMemoryPropertyFlags kVideoMemory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (!still_buffer_.buffer && !CreateBuffer(kStillBytes, kUsage, kVideoMemory, still_buffer_)) {
+        still_failed_ = true;
+        LOGR("Vulkan: no memory for still buffers");
+        return {};
+    }
+    D3D_PRIMITIVE_TOPOLOGY topo;
+    auto store = [this](uint32_t at, const void* bytes, uint32_t size) { StoreStill(at, bytes, size); };
+    return still_.Place(a, vs, DirectTopology(a.prim, topo), presents_, store);
+}
+
+void VulkanBackend::StoreStill(uint32_t at, const void* bytes, uint32_t size) {
+    Alloc stage = Take(CurrentFrame().stage, size, 4);
+    if (!stage.cpu) return;
+    std::memcpy(stage.cpu, bytes, size);
+    VkBufferCopy c{stage.offset, at, size};
+    vkCmdCopyBuffer(UploadCmd(), stage.buffer, still_buffer_.buffer, 1, &c);
+    still_stored_ = true;
 }
 
 // Recording
@@ -2256,6 +2294,17 @@ void VulkanBackend::Begin() {
 void VulkanBackend::Submit(bool wait, const Presenting* p) {
     EndRendering();
     Frame& f = CurrentFrame();
+    if (std::exchange(still_stored_, false)) {
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(f.upload, &di);
+    }
     vkEndCommandBuffer(f.upload);
     vkEndCommandBuffer(f.cmd);
     VkCommandBufferSubmitInfo cbs[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.upload, 0},
@@ -2310,7 +2359,7 @@ void VulkanBackend::ResetFrame(Frame& f) {
     }
     for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(device_, p, 0);
     f.pool_at = 0;
-    L().draw_set = VK_NULL_HANDLE;
+    for (auto& d : L().draw_sets) d = {};
     L().upload_epoch++;
     L().const_epoch_now++;
 }
@@ -3648,6 +3697,18 @@ bool VulkanBackend::BindTargets(const State& s, const ShaderInfo& ps, Bound& b, 
     return true;
 }
 
+// the draw's indices where PlaceStill put them, false when it didn't
+bool VulkanBackend::StillIndices(uint32_t& count, uint32_t& min, uint32_t& max) {
+    const StillDraw& d = L().still;
+    if (!d.indices) return false;
+    count = d.count;
+    min = d.min;
+    max = d.max;
+    L().index_buffer = still_buffer_.buffer;
+    L().index_offset = d.index_at;
+    return true;
+}
+
 // the title's indices straight into the data chunk, byte order fixed
 bool VulkanBackend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max) {
     uint32_t format = uint32_t(a.index32) | a.index_endian << 1;
@@ -3690,7 +3751,12 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
             case kPrimTriangleStrip: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
             default: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
         }
-        return count && UploadDirectIndices(a, min, max);
+        return count && (StillIndices(count, min, max) || UploadDirectIndices(a, min, max));
+    }
+    // the only indices kept that aren't the title's
+    if (StillIndices(count, min, max)) {
+        topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        return true;
     }
     std::vector<uint32_t>& src = L().index_src;
     src.resize(a.count);
@@ -3773,6 +3839,11 @@ void VulkanBackend::UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint3
         const StreamFetch& sf = a.streams[k];
         VertexFetchConstant c = sf.fetch;
         c.format |= sf.endian << 8;
+        if (L().still.vertices) {
+            c.address += L().still.streams[k];
+            fetch[k] = c;
+            continue;
+        }
         uint32_t stride = std::max(c.stride, 4u);
         auto key = std::make_pair(sf.data, stride);
         auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
@@ -3877,12 +3948,14 @@ void VulkanBackend::BindConstants(const State& s, DrawConstants& c, const Target
     BindBuffer(kCbDraw, &c, sizeof(c));
 }
 
-// set 0 over the constant and data chunks in use, written once for each pair
+// set 0 over the constant chunk in use and the buffer holding the draw's vertices, written once for each pair
 VkDescriptorSet VulkanBackend::DrawSet() {
     Frame& f = CurrentFrame();
+    bool still = L().still.vertices;
     VkBuffer consts = f.consts.chunks[f.consts.at].buffer;
-    VkBuffer data = f.data.chunks[f.data.at].buffer;
-    if (L().draw_set && L().draw_set_buffers[0] == consts && L().draw_set_buffers[1] == data) return L().draw_set;
+    VkBuffer data = still ? still_buffer_.buffer : f.data.chunks[f.data.at].buffer;
+    Lane::DrawSet& last = L().draw_sets[still];
+    if (last.set && last.consts == consts && last.data == data) return last.set;
     VkDescriptorSet set = NewSet(draw_layouts_[0]);
     if (!set) return VK_NULL_HANDLE;
     VkDescriptorBufferInfo buffers[kDrawBuffers];
@@ -3902,9 +3975,7 @@ VkDescriptorSet VulkanBackend::DrawSet() {
     w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     w[1].pBufferInfo = &vertices;
     vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
-    L().draw_set = set;
-    L().draw_set_buffers[0] = consts;
-    L().draw_set_buffers[1] = data;
+    last = {set, consts, data};
     return set;
 }
 
@@ -4082,6 +4153,7 @@ void VulkanBackend::RecordLane(size_t i, size_t first, size_t end, const DrawFin
     lane.open[kColorSlots] = open.depth;
     for (size_t d = first; d < end; d++) {
         if (finish) finish(d);
+        lane.still = batch_still_[d];
         Draw(*batch_[d].first, *batch_[d].second);
     }
     vkEndCommandBuffer(f.cmd);
@@ -4101,6 +4173,12 @@ void VulkanBackend::DrawRange(size_t first, size_t end, const DrawFinish& finish
     if (lanes < 2 || !open.Any()) {
         serial();
         return;
+    }
+    // placed here in draw order, as the lanes draw side by side
+    batch_still_.resize(batch_.size());
+    for (size_t d = first; d < end; d++) {
+        const State& s = *batch_[d].first;
+        batch_still_[d] = s.vs ? PlaceStill(*batch_[d].second, s.vs->info) : StillDraw{};
     }
     lane_pool_.Run(lanes, [&](size_t i) {
         RecordLane(i, first + i * count / lanes, first + (i + 1) * count / lanes, finish, open);
@@ -4202,6 +4280,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     VkDescriptorSet exports = exporting ? ExportSet(s) : VK_NULL_HANDLE;
     if (exporting && !exports) return skip("no memory export stream");
 
+    if (!t_lane_) L().still = PlaceStill(a, s.vs->info);
     // the draw's uploads fit before either chunk moves on
     ReserveData(DrawReach(a, vs->info));
     Take(CurrentFrame().consts, 0, 1, kDrawConsts);
@@ -4973,6 +5052,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     Begin();
     LandCpuReads();
     if (texturedumper::Update()) ReleasePackTextures();
+    if (still_.Renew(presents_)) Retire(still_buffer_);
     if (presents_ % kKeptUnused == 0) ReleaseUnused();
 
     fps_frames_++;

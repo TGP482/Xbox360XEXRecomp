@@ -1,4 +1,5 @@
 #include "gpu/shaders.h"
+#include "app/app.h"
 #include "gpu/xenos_format.h"
 
 #include <algorithm>
@@ -340,7 +341,9 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, 
     float2 at = floor(g_pixel) - q;
     float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 back = dx * sub.x + dy * sub.y;
-    float2 title = floor((uv - back) * size / s + 1.0 / 1024);
+    // a pass moved onto its pixels' edge took its uv along
+    float2 slid = dx * g_slide.x + dy * g_slide.y;
+    float2 title = floor((uv - back + slid) * size / s + 1.0 / 1024);
     return (title * s + 0.5 + q) / size + back;
 }
 )";
@@ -649,6 +652,7 @@ private:
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
     bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ != ShaderTarget::Dxbc; }
     uint32_t Inputs() const { return opt_.trim ? (opt_.trim & kTrimInputs) - 1u : kInterpolators; }
+    bool Slides() const { return app::kGame.half_pixel_offset && Inputs(); }
     bool Sprite() const { return !opt_.trim || (opt_.trim & kTrimSprite); }
     // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
     std::string Slot(char kind, uint32_t i) const {
@@ -1659,6 +1663,7 @@ void CommitAlu() {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);
     }
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
+    if (resolve_fetches_) s += "static float2 g_slide;  // host pixels\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kTitleSpan) + kFloat10Bits + kPointTexel + kWideTap;
     if (ReadsBits()) s += kHalfBits;
@@ -1734,6 +1739,7 @@ struct VOut {
     if (inputs) s += F("    float4 o[%u] : TEXCOORD0;\n", inputs);
     if (Sprite()) s += "    float2 sprite : TEXCOORD16;\n";
     if (motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
+    if (Slides()) s += "    float2 slide : TEXCOORD19;\n";
     if (clips) s += "    float4 clip0 : SV_ClipDistance0;\n    float2 clip1 : SV_ClipDistance1;\n";
     s += R"(};
 
@@ -1762,6 +1768,7 @@ VOut main(uint id : SV_VertexID) {
              "dot(pos, g_clip[3]));\n    v.clip1 = float2(dot(pos, g_clip[4]), dot(pos, g_clip[5]));\n";
     }
     if (motion) s += "    float4 title = pos;\n";
+    if (Slides()) s += "    v.slide = 0;\n";
     s += R"(    pos.xyz = pos.xyz * g_ndc_scale.xyz + g_ndc_offset.xyz * pos.w;
     // the console fills whole pixels from an edge through their centres: a screen vertex there moves half a title
     // pixel up and left, onto their edge
@@ -1777,8 +1784,8 @@ VOut main(uint id : SV_VertexID) {
         to = lerp(to, min(to, first), step(abs(to - first), 0.5));
         to = lerp(to, max(to, last_host), step(abs(to - last), 0.5));
         pos.xy += (to - at) * float2(1, -1) * g_point_ndc;
-    }
-)" + std::string(Sprite() ? "    v.sprite = 0;\n" : "") + R"(    if (g_points) {
+)" + std::string(Slides() ? "        v.slide = to - at;\n" : "") + "    }\n" +
+         std::string(Sprite() ? "    v.sprite = 0;\n" : "") + R"(    if (g_points) {
         float2 size = )" + std::string(info_.writes_point_size ? "clamp(o_pts.x, g_point_limit.x, g_point_limit.y)"
                                                              : "g_point_size") + R"(;
         pos.xy += kCorners[corner] * size * 0.5 * g_point_ndc * pos.w;
@@ -1807,6 +1814,7 @@ std::string Translator::Entry() const {
     }
     if (Sprite()) s += "    float2 sprite : TEXCOORD16;\n";
     if (opt_.motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
+    if (Slides()) s += "    float2 slide : TEXCOORD19;\n";
     s += R"(    bool front : SV_IsFrontFace;
 };
 
@@ -1849,6 +1857,7 @@ POut main(PIn i) {
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }
     if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
+    if (resolve_fetches_) s += Slides() ? "    g_slide = i.slide / g_vpos_scale;\n" : "    g_slide = 0;\n";
     s += "    Run();\n";
     s += Hooks().Output();
     if (opt_.alpha_test) {

@@ -1284,7 +1284,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         // a resolve holds s host texels per title texel: coordinates and offsets in title texels, and its texel i
         // read (s - 1) / 2 back, where the console's texel i would be
         bool planar = (dim == kDim2D && !deep) || (dim == kDim3D && opt_.flat[t & 31]);
-        bool title_texels = Pixel() && planar && t < 32;
+        bool title_texels = Pixel() && planar && t < 32 && !opt_.plain[t];
         std::string at = cube ? "CubeDir(tc)" : "uv";
         std::string smp = Sampler(t);
         std::string fetch;
@@ -1358,7 +1358,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                     Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - (h - q) / size;", t, point.c_str()));
                 }
             } else {
-                if (f.Unnormalized() && !cube) Line("uv /= size;");
+                // a pixel fetch rounds as a resolve's, which a divide does not
+                if (f.Unnormalized() && !cube) Line(Pixel() && planar ? "uv *= 1 / size;" : "uv /= size;");
                 if (!cube && (ox || oy || oz)) {
                     Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
                                 : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));

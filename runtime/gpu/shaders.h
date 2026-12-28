@@ -92,6 +92,7 @@ struct ShaderOptions {
     int8_t exp[32] = {};  // per ShaderInfo::textures entry: its fetch constant's exponent adjust, the texel times 2 to it
     uint8_t biased[32] = {};  // per ShaderInfo::textures entry: the fetched components read as twice the texel less 1
     uint8_t first_mip[32] = {};  // per ShaderInfo::textures entry: the mip whose texels unnormalized fetches count in
+    bool plain[32] = {};  // pixel, per ShaderInfo::textures entry: its texture is no resolve, fetched as it is
     bool half[32] = {};  // per ShaderInfo::textures entry: an integer fetch of 16 bit texels (xenos::Integer16)
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots

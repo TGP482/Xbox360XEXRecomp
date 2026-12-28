@@ -581,6 +581,7 @@ private:
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage, uint32_t slot);
+    void PlainFetches(const State& s, const ShaderInfo& info, bool plain[32]);
     void TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]);
     ID3D11ShaderResourceView* TextureView(const TextureBinding& b, const uint32_t fetch[6], ShaderStage stage,
                                           uint32_t slot, const Resolved** resolve = nullptr);
@@ -1592,6 +1593,15 @@ Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const Texture
     return fits && !blocks ? r : nullptr;
 }
 
+// the pixel shader's fetches that read no resolve
+void D3D11Backend::PlainFetches(const State& s, const ShaderInfo& info, bool plain[32]) {
+    for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
+        uint32_t fetch[6];
+        ReadFetch(s, info.textures[i].fetch, fetch);
+        plain[i] = !FindResolved(xenos::DecodeTextureFetch(fetch), info.textures[i], ShaderStage::Pixel, i);
+    }
+}
+
 // what the hooks' Sampled makes of each texture the stage binds
 void D3D11Backend::TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]) {
     for (uint32_t i = 0; i < info.textures.size() && i < 32; i++) {
@@ -2385,6 +2395,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
+    if (s.ps && !ps_opt.variant) PlainFetches(s, s.ps->info, ps_opt.plain);
     TrimPair(s, vs_opt, ps_opt);
     FillFetchLayouts(a, s.vs->info, L().draw_layouts);
     Variant* vs = EnsureVariant(s.vs, vs_opt, L().draw_layouts);

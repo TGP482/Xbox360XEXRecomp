@@ -112,3 +112,29 @@ VertexInfo_Elements = 0x24
 # 82685E50 beside the D3D9I copy)
 XAudio2_VoiceDetailsChannels = 0x4
 XAudio2_VoiceDetailsRate = 0x8
+# titles that link the first XAudio too (XAUD 8276 in Modern Warfare 3): source voice types past 1 (16 bit PCM), float,
+# 8 bit PCM, XMA (824709C0). The first two as in 15574
+XAudio_SourceFloat = 0
+XAudio_SourcePcm8 = 2
+XAudio_SourceXma = 4
+# a packet starts at the place set before it plays (8248D060)
+XAudio_PlaceBeforeStart = 1
+# voices as guest objects: vtable slots read from the wrappers (82469300 to 82469920), the source part at +0x4C
+XAudio_VoiceSourcePart = 0x4C
+XAudioVoiceSlot_AddRef = 0x4
+XAudioVoiceSlot_Release = 0x8
+XAudioVoiceSlot_SetEffectState = 0x18
+XAudioVoiceSlot_SetEffectParam = 0x20
+XAudioVoiceSlot_SetVoiceOutput = 0x24
+XAudioVoiceSlot_SetVoiceOutputVolume = 0x28
+XAudioVoiceSlot_GetVoiceState = 0x30
+XAudioVoiceSlot_Stop = 0x3C
+XAudioVoiceSlot_SetVolume = 0x5C
+XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_SubmitBuffer = 0x24
+XAudioSourceSlot_Discontinuity = 0x38
+XAudioSourceSlot_GetPacketPosition = 0x3C
+XAudioSourceSlot_SetPacketPosition = 0x40
+XAudioSourceSlot_SetPacketLoopCount = 0x48
+XAudioSourceSlot_GetStreamPosition = 0x50
+XAudioSourceSlot_SetPitch = 0x60

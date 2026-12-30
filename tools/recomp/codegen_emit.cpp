@@ -649,7 +649,8 @@ bool CodeGen::BeginFunction(uint32_t entry) {
     CollectLabels(body);
     labels_.insert(resume_at_.begin(), resume_at_.end());
     to_context_ = LoadsContext();
-    bool entry_first = !body.empty() && body.front() == entry;
+    // a switch's impossible case leads to padding, an entry with no body
+    bool entry_first = body.empty() || body.front() == entry;
     if (!entry_first) labels_.insert(entry);
     return entry_first;
 }

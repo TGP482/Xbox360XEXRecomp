@@ -79,7 +79,7 @@ Another release of the same game can run on the same exe:
 If more than one release is found, the player picks which one to start.
 
 ### Supported XDK Versions
-Games built with the following XDK versions are supported: 2099, 2417, 2920, 3215, 3424, 3529, 6132, 6274, 7645, 7776, 7978, 8276, 9328, 15574, 20135, 20209, 20500, 20764, 21173, 21250, 21256.
+Games built with the following XDK versions are supported: 2099, 2417, 2920, 3215, 3424, 3529, 6132, 6274, 7645, 7776, 7978, 8276, 9328, 11775, 15574, 20135, 20209, 20500, 20764, 21173, 21250, 21256.
 
 With any other version, `xex_symbols` works out where Direct3D keeps its data from the closest version it knows, and writes it to `[layout]` in `config\game.toml`. It lists the values it isn't sure about, which you should check by hand.
 

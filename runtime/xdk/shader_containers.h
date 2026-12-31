@@ -1,5 +1,5 @@
 #pragma once
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -16,19 +16,13 @@ struct ContainerLayout {
     uint32_t code_size = kNone;  // in the container, else in its info
     uint32_t info_code = kNone;
     uint32_t info_code_size = kNone;
-    uint32_t program_control = kNone;
-    uint32_t context_misc = kNone;
-    uint32_t interpolators = kNone;
-    uint32_t inputs = kNone;
 
     bool operator==(const ContainerLayout&) const = default;
 };
 
 struct ContainedShader {
     bool vertex = false;
-    int8_t vpos = -1;
     std::vector<uint32_t> code;
-    std::vector<uint32_t> inputs;  // a pixel shader's interpolators
 };
 
 // calls add for each container in the bytes, as ReadContainer reads one in memory (d3d9.cpp)
@@ -61,11 +55,6 @@ void EachContainer(const std::vector<uint8_t>& bytes, const ContainerLayout& l, 
         s.vertex = be(c) & 1;
         s.code.resize(code_bytes / 4);
         for (size_t i = 0; i < s.code.size(); i++) s.code[i] = be(code_at + i * 4);
-        if (!s.vertex) {
-            s.inputs.resize(std::min<uint32_t>(be(info + l.interpolators) >> 5 & 31, 16));
-            for (size_t i = 0; i < s.inputs.size(); i++) s.inputs[i] = be(info + l.inputs + i * 4);
-            if (be(info + l.program_control) >> 18 & 1) s.vpos = int8_t(be(info + l.context_misc) >> 8 & 0xFF);
-        }
         add(std::move(s));
     }
 }

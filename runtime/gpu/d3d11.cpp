@@ -575,7 +575,6 @@ private:
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts = {});
     Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
-    void LoadShaders();
     void RecordRecipe(const State& s, const Variant* vs, const Variant* ps, const ShaderOptions& vs_opt,
                       const ShaderOptions& ps_opt, const RecipeState& r);
     ID3D11VertexShader* VertexShader(const Variant& v);
@@ -931,7 +930,6 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     scale_ = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
-    LoadShaders();
     C()->IASetInputLayout(nullptr);
     C()->VSSetShaderResources(kDxbcVertexSlot, 1, vertices_view_.GetAddressOf());
     Unbind();
@@ -1450,16 +1448,6 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, const Fe
     return v.get();
 }
 
-// every shader the recipes know is made before the first frame
-void D3D11Backend::LoadShaders() {
-    auto start = std::chrono::steady_clock::now();
-    auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
-    Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Dxbc, false, run);
-    auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    LOGR("D3D11: %zu shaders ahead (%zu compiled) in %lld ms", set.built.size(), set.compiled,
-         static_cast<long long>(took.count()));
-}
-
 // Direct3D 11 has no pipelines: kept for the other renderers
 void D3D11Backend::RecordRecipe(const State& s, const Variant* vs, const Variant* ps, const ShaderOptions& vs_opt,
                                 const ShaderOptions& ps_opt, const RecipeState& r) {
@@ -1472,7 +1460,7 @@ void D3D11Backend::RecordRecipe(const State& s, const Variant* vs, const Variant
         std::lock_guard lock(recorded_lock_);
         if (!recorded_.insert(key).second) return;
     }
-    Recipes::Shared().Record({0, 0, vs_opt, ps_opt, r, L().draw_layouts}, *s.vs, s.ps);
+    Record({0, 0, vs_opt, ps_opt, r, L().draw_layouts}, *s.vs, s.ps);
 }
 
 // from the cache, else on a build thread when async

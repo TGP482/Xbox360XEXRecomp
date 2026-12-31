@@ -36,6 +36,7 @@ constexpr wchar_t kNoRenderer[] =
 // a renderer's check: whether it runs, and what was found
 struct Check {
     bool ok = false;
+    bool barycentrics = false;
     std::string found;
 };
 
@@ -74,6 +75,9 @@ Check CheckD3D12() {
     dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
     bool tier = o.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2;
     c.ok = dxil && tier;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3{};
+    dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3));
+    c.barycentrics = o3.BarycentricsSupported && !app::OnWine();
     char text[192];
     std::snprintf(text, sizeof(text), "%s, shader model 6.0 %s, binding tier %d", name.c_str(), dxil ? "yes" : "no",
                   int(o.ResourceBindingTier));
@@ -128,6 +132,7 @@ Check CheckVulkan() {
         if ((usable && !c.ok) || (usable == c.ok && rank > best)) {
             best = rank;
             c.ok = usable;
+            c.barycentrics = VulkanBarycentrics(pd);
             char text[256];
             std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u%s%s", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
                           VK_API_VERSION_MINOR(p.apiVersion), usable ? "" : ", lacks ", missing.c_str());
@@ -154,6 +159,8 @@ const Check& Checked(app::Renderer r) {
 }  // namespace
 
 bool Supported(app::Renderer r) { return Checked(r).ok; }
+
+bool Barycentrics(app::Renderer r) { return Checked(r).barycentrics; }
 
 void LogSupport() {
     for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {

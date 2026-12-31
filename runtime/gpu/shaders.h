@@ -172,9 +172,6 @@ struct FirstFetch {
 };
 FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords);
 
-// ShaderOptions::trim of a pixel shader, null for none
-uint8_t TrimOf(const ShaderInfo* ps, int vpos);
-
 // b1, shared by both stages: one bool bank of 256 and 32 loop constants (count, start, step bytes)
 struct FlowConstants {
     uint32_t bools[8];

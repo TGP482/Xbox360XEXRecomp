@@ -23,7 +23,6 @@ namespace kernel {
 namespace {
 
 xex::Image g_image;
-xex::Package g_update;
 bool g_updated = false;
 
 void LogImage(const xex::Image& img) {
@@ -80,28 +79,20 @@ const xex::Image& LoadedImage() { return g_image; }
 
 bool TitleUpdated() { return g_updated; }
 
-// once, kept for Boot when the shaders were read first
-bool LoadTitleImage(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, const std::string& xex_name) {
-    if (!g_image.memory.empty()) return true;
-    std::string err;
-    xex::Image image;
-    if (!image.Load(xex, err)) {
-        LOGE("boot: %s: %s", xex_name.c_str(), err.c_str());
-        return false;
-    }
-    if (!update.empty() && (!g_update.Load(update, err) || !xex::ApplyUpdate(g_update, xex_name, image, err))) {
-        LOGE("boot: title update: %s", err.c_str());
-        return false;
-    }
-    g_image = std::move(image);
-    return true;
-}
-
 bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, const std::string& xex_name,
           const std::string& game_dir, const std::string& data_dir) {
     if (!mem::Init()) return false;
     g_base = mem::Base();
-    if (!LoadTitleImage(xex, update, xex_name)) return false;
+    std::string err;
+    xex::Package package;
+    if (!g_image.Load(xex, err)) {
+        LOGE("boot: %s: %s", xex_name.c_str(), err.c_str());
+        return false;
+    }
+    if (!update.empty() && (!package.Load(update, err) || !xex::ApplyUpdate(package, xex_name, g_image, err))) {
+        LOGE("boot: title update: %s", err.c_str());
+        return false;
+    }
     const xex::Image& img = g_image;
     if (img.entry != dispatch::EntryPoint()) {
         LOGE("boot: %s entry %08X does not match the recompiled entry %08X, wrong executable", xex_name.c_str(),
@@ -121,9 +112,8 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     if (app::kGame.picture_font) app::LoadUiFont(app::kGame.picture_font());
     if (app::kGame.achievements) app::LoadAchievementPictures();
     if (app::kGame.picture_font) app::DrawUiFont();
-    if (!update.empty()) MountUpdate(g_update, data_dir);
+    if (!update.empty()) MountUpdate(package, data_dir);
     g_updated = !update.empty();
-    g_update = {};
     xam::InstallContent(game_dir);
     xam::ReadLicense(game_dir);
     SetTlsTemplate(img.tls.raw_data, img.tls.raw_size, img.tls.data_size);

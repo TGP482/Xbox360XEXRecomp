@@ -35,10 +35,8 @@ Shaders ShadersIn(const std::vector<uint8_t>& bytes, const Layouts& layouts) {
         uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a
         auto add = [&](uint32_t w) { h = (h ^ w) * 0x100000001B3ull; };
         add(s.vertex);
-        add(uint8_t(s.vpos));
         add(uint32_t(s.code.size()));
         for (uint32_t w : s.code) add(w);
-        for (uint32_t w : s.inputs) add(w);
         found.insert(h);
     };
     d3d::EachPart(bytes, [&](const std::vector<uint8_t>& part) {

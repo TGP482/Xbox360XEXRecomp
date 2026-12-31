@@ -1929,11 +1929,4 @@ FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords) {
     return {};
 }
 
-uint8_t TrimOf(const ShaderInfo* ps, int vpos) {
-    int inputs = ps ? ps->inputs : 0;
-    // VPOS takes the register past the title's interpolators
-    if (vpos >= 0 && inputs == vpos + 1) inputs--;
-    return uint8_t((inputs + 1) | (vpos >= 0 ? kTrimSprite : 0));
-}
-
 }  // namespace gpu

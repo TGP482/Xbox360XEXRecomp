@@ -117,7 +117,7 @@ std::string Sha1(const std::vector<uint8_t>& data);  // lower case hex
 // the recompiled code, <exe>.dll, built from the game in assets when missing or out of date (game_code.cpp) and
 // loaded; false after telling the player why the game cannot start, or when they chose not to start it yet
 bool PrepareGameCode(const GameFiles& game);
-// every renderer's shaders that a recipe needs and the cache lacks, built before the game starts (game_code.cpp)
+// the first start builds the shaders config\pipelines.txt lists for the chosen renderer, behind a progress window
 void PrepareShaders(const GameFiles& game);
 // a launch question in the first start window's look: the heading over a button per choice, a controller's A, X and
 // Y on the first three; the index picked, -1 when the player closed it

@@ -2,24 +2,20 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <iterator>
-#include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "gpu/shader_object.h"
 #include "gpu/shaders.h"
 #include "gpu/state.h"
 
-// The pipelines the title's draws used, by their microcode's hash, made before the first frame: those of
-// config\pipelines.txt and those recorded in cache\ since, with the microcode the title's files lack
+// The pipelines the title's draws used, by their microcode's hash (config\pipelines.txt). The first start builds those
+// whose shaders are in the game's files into the renderer's own caches, which every later start reads instead
 namespace gpu {
 
-// written by CMake, all of the title's shaders the executable knows
+// written by CMake
 extern const char kPipelines[];                          // config\pipelines.txt
 extern const std::vector<const char*> kGameShaderFiles;  // the config's shader_files
 
@@ -50,83 +46,39 @@ struct Recipe {
     FetchLayouts layouts;
 };
 
-uint64_t KeyOf(const Recipe& r);
+// microcode by Shader::hash
+using GameShaders = std::unordered_map<uint64_t, std::vector<uint32_t>>;
 
-// a recipe's shader for one renderer
-struct ShaderBuild {
-    ShaderTarget target = ShaderTarget::Dxil;
-    const wchar_t* profile = nullptr;
-    std::string hlsl;
-    bool Run() const;  // any thread
-};
-
-class Recipes {
-public:
+// the recipes whose shaders the game's files have, for one renderer
+struct RecipeSet {
     struct Built {
-        const Recipe* recipe = nullptr;
-        ShaderStage stage = ShaderStage::Vertex;
-        std::vector<uint8_t> code;
+        const wchar_t* profile = nullptr;
+        std::string hlsl;
+        std::vector<uint8_t> code;  // empty until built
     };
     // each recipe's shaders, as places in built
     struct Use {
         size_t vs = SIZE_MAX;
         size_t ps = SIZE_MAX;
     };
-    struct Set {
-        std::vector<Recipe> recipes;
-        std::vector<Built> built;
-        std::vector<Use> uses;
-        size_t compiled = 0;  // those the cache did not hold
-    };
-    using Runner = std::function<void(size_t count, const std::function<void(size_t)>& job)>;
+    ShaderTarget target = ShaderTarget::Dxil;
+    std::vector<Recipe> recipes;
+    std::vector<Use> uses;
+    std::vector<Built> built;
 
-    static Recipes& Shared();
-    // every renderer's, with and without barycentrics so the cache holds them for any GPU; first's come first.
-    // missing: only those it lacks
-    std::vector<ShaderBuild> Builds(ShaderTarget first, bool missing);
-    // every recipe with its shaders for target
-    Set Build(ShaderTarget target, bool barycentrics, const Runner& run);
-    // a shader of the game's files. What the recipes don't draw a pixel shader with is guessed from those of shaders
-    // with the same inputs, its container's semantics
-    void AddVertexSource(std::vector<uint32_t> code);
-    void AddPixelSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos);
-    // a shader the title made, so the next start builds it ahead even when it is not drawn. Any thread
-    void Keep(ShaderStage stage, const std::vector<uint32_t>& code);
-    // any thread
-    void Record(Recipe r, const Shader& vs, const Shader* ps);
-
-private:
-    struct Microcode {
-        ShaderStage stage = ShaderStage::Vertex;
-        std::vector<uint32_t> code;
-    };
-    struct Source {
-        std::vector<uint32_t> code;
-        std::vector<uint32_t> inputs;
-        int8_t vpos = -1;
-        uint8_t trim = 0;
-        bool samples = false;
-    };
-    // vs 0: only the pixel shader is known, for want of a shader like it in the recipes
-    struct Guesses {
-        std::vector<Recipe> recipes;
-        std::vector<Recipe> alone;
-    };
-    Guesses Guess() const;
-    const std::vector<uint32_t>& CodeOf(uint64_t hash) const;
-    void Read();
-    void ReadMicrocode();
-    void AddKnown(std::vector<Recipe> recipes);
-    bool Knows(const Recipe& r) const;
-    void KeepLocked(uint64_t hash, ShaderStage stage, const std::vector<uint32_t>& code);
-
-    std::mutex lock_;
-    bool read_ = false;
-    std::vector<Recipe> recipes_;
-    std::unordered_set<uint64_t> known_;
-    std::unordered_map<uint64_t, Microcode> microcode_;
-    std::unordered_map<uint64_t, Source> sources_;  // by hash, never written to the cache
+    bool Build(size_t i);  // built[i], from the cache or compiled; any thread
 };
+
+// an earlier start of this executable went through the list for target
+bool RecipesDone(ShaderTarget target);
+void SetRecipesDone(ShaderTarget target);
+RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders);
+// from the start to the renderer, which makes the pipelines; an empty set for another target
+void HandOver(RecipeSet set);
+RecipeSet TakeRecipes(ShaderTarget target);
+
+// a draw's, written to cache\recipes_all.bin unless it is known; build.bat adds those to the list. Any thread
+void Record(Recipe r, const Shader& vs, const Shader* ps);
 
 constexpr uint32_t kSrgb8888 = 29;  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, xex_symbols builds without DXGI
 

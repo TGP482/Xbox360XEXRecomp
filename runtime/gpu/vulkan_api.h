@@ -184,6 +184,7 @@ constexpr VkFormat kVulkanDepthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;  // the ti
 // swap chain, push descriptors for its passes, BC textures, independent blending, clip distances, a stencilled float
 // depth to draw and sample, and descriptor limits past the title's 32 textures a stage; why not in missing
 bool VulkanUsable(VkPhysicalDevice pd, std::string& missing);
+bool VulkanBarycentrics(VkPhysicalDevice pd);
 // the dedicated GPU first on hybrid laptops, as Direct3D asks for the high performance one
 int VulkanDeviceRank(VkPhysicalDeviceType t);
 

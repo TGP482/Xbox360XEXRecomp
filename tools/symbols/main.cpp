@@ -1124,11 +1124,8 @@ d3d::ContainerLayout ShaderLayout(const std::map<std::string, uint32_t>& layout)
         auto it = layout.find(name);
         return it == layout.end() ? d3d::ContainerLayout::kNone : it->second;
     };
-    return {at("Shader_Magic"),          at("Shader_Info"),
-            at("Shader_CodeSize"),       at("ShaderInfo_Code"),
-            at("ShaderInfo_CodeSize"),   at("ShaderInfo_ProgramControl"),
-            at("ShaderInfo_ContextMisc"), at("ShaderInfo_Interpolators"),
-            at("PixelInfo_Inputs")};
+    return {at("Shader_Magic"), at("Shader_Info"), at("Shader_CodeSize"), at("ShaderInfo_Code"),
+            at("ShaderInfo_CodeSize")};
 }
 
 // the config's shader_files. Every build's containers are tried: a layout made for an unknown build may be wrong

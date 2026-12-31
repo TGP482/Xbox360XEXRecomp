@@ -264,8 +264,6 @@ void PutTitleModule(const xex::Image& img);  // the module XexExecutableModuleHa
 void BindImportVariables(const xex::Image& img);
 uint32_t XexHeaderField(uint32_t key);  // as RtlImageXexHeaderField on the title's header, 0 when absent
 
-// the image Boot starts, patched by the update, loaded ahead of it for what reads it first
-bool LoadTitleImage(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, const std::string& xex_name);
 // boot: the image, patched by the title update package when there is one, into guest memory, its imports bound, its
 // first thread started
 bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, const std::string& xex_name,

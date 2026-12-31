@@ -263,8 +263,8 @@ function(add_xex_modules target config game_dir)
     endforeach()
 endfunction()
 
-# A source with config/pipelines.txt and the config's shader_files: what the executable knows of the game's shaders, which
-# it builds from the player's own copy (runtime/gpu/recipes.h)
+# A source with config/pipelines.txt and the config's shader_files: what the executable knows of the game's shaders
+# (runtime/gpu/recipes.h)
 function(xex_pipelines out target config)
     set(pipelines)
     file(GLOB path CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/pipelines.txt)

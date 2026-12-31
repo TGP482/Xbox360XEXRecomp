@@ -104,6 +104,19 @@ const char* LoadDeviceFunctions(VkDevice device) {
     return missing;
 }
 
+bool VulkanBarycentrics(VkPhysicalDevice pd) {
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ext(n);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, ext.data());
+    if (!HasExtension(ext, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) return false;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &bary};
+    vkGetPhysicalDeviceFeatures2(pd, &f);
+    return bary.fragmentShaderBarycentric;
+}
+
 bool VulkanUsable(VkPhysicalDevice pd, std::string& missing) {
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(pd, &p);

@@ -1136,7 +1136,7 @@ std::string ShaderFiles(const fs::path& xex, const Image& img, const fs::path& x
         std::map<std::string, uint32_t> keys;
         if (!fs::exists(e.path() / "layout.toml") || !LoadLayout(e.path() / "layout.toml", keys)) continue;
         d3d::ContainerLayout l = ShaderLayout(keys);
-        if (std::find(layouts.begin(), layouts.end(), l) == layouts.end()) layouts.push_back(l);
+        if (std::none_of(layouts.begin(), layouts.end(), [&](auto& o) { return o == l; })) layouts.push_back(l);
     }
     std::optional<std::vector<std::string>> files = FindShaderFiles(xex, img.x.memory, layouts);
     if (!files) return {};

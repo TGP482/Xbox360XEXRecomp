@@ -9,9 +9,8 @@ library = "Game.dll"  # <exe>.dll, which the executable delay loads
 partitions = 128
 
 # Optional fixes, added by hand:
-# shader_files = ["media/shaders.bin"]  # in [xex]: game files holding compiled shaders, built into the executable.
+# shader_files = ["media/shaders.bin"]  # in [xex]: game files holding compiled shaders, built on the first start.
 #                                       # The first build searches the game for them and writes this line
-# half_pixel_offset = true  # in [xex]: the same as in game_info.cpp, for the shaders built with the executable
 # data_ranges = [[0x82150000, 0x82150040]]  # in [xex]: words in code sections that are never code, end exclusive
 #
 # [[hook]]                   # calls void FixSomething(PPCContext& ctx, uint8_t* base), defined by the game

@@ -24,7 +24,6 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "cpu/dispatch.h"
-#include "gpu/embedded.h"
 #include "gpu/recipes.h"
 #include "xdk/shader_files.h"
 #include "hook_exports.h"  // exports the [[hook]] functions the DLL imports
@@ -1054,14 +1053,13 @@ bool ReadShaderFile(const GameFiles& game, const char* path, std::vector<uint8_t
 }
 
 void AddGameShaders(const GameFiles& game) {
-    const gpu::Embedded& own = gpu::EmbeddedCache();
     std::vector<uint8_t> bytes;
-    for (const char* path : own.files) {
+    for (const char* path : gpu::kGameShaderFiles) {
         if (ReadShaderFile(game, path, bytes)) d3d::AddShaders(bytes);
         else LOGR("Shaders: %s not found", path);
     }
     // Boot tells the player when it does not load
-    if (own.xex && kernel::LoadTitleImage(game.xex, game.update, IMAGE_XEX)) {
+    if (kernel::LoadTitleImage(game.xex, game.update, IMAGE_XEX)) {
         d3d::AddShaders(kernel::LoadedImage().memory);
     }
 }
@@ -1070,10 +1068,6 @@ void AddGameShaders(const GameFiles& game) {
 
 void PrepareShaders(const GameFiles& game) {
     int64_t start = NowMs();
-    gpu::g_half_pixel_offset = kGame.half_pixel_offset;
-    if (gpu::EmbeddedCache().half_pixel_offset != kGame.half_pixel_offset) {
-        LOGE("Shaders: half_pixel_offset is not the same in game.toml and game_info.cpp, the executable's go unused");
-    }
     AddGameShaders(game);
     int64_t read = NowMs() - start;
     Renderer r = Get().renderer;

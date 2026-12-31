@@ -155,7 +155,6 @@ struct ShaderHooks {
     virtual std::string Pixel(std::string hlsl, uint8_t /*variant*/) const { return hlsl; }
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
-inline bool g_half_pixel_offset = false;  // GameInfo's
 
 // DXBC also reads b4, a uint4 per four textures: each texture's swizzle, 3 bits per component as the fetch
 // constant numbers them, which Direct3D 11's views can't apply. layouts, one per vertex fetch, makes a shader for those

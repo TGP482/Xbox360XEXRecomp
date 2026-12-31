@@ -7,19 +7,16 @@
 #include <fstream>
 #include <string>
 
+#include "app/app.h"
 #include "core/log.h"
 #include "gpu/compiler.h"
-#include "gpu/embedded.h"
 #include "gpu/recipe_text.h"
 
 namespace gpu {
 namespace {
 
-// raise when a record's layout changes
-constexpr uint32_t kRecipeHeader[4] = {0x34525058, sizeof(RecipeState), sizeof(ShaderOptions), sizeof(FetchLayout)};
 constexpr uint32_t kMicrocodeHeader[1] = {0x31434D58};
 constexpr uint32_t kMaxDwords = 1 << 18;
-constexpr uint32_t kMaxLayouts = 256;
 constexpr size_t kGuessedStates = 16;  // a shader's most, the states most shaders share first
 
 struct MicrocodeRecord {
@@ -28,19 +25,8 @@ struct MicrocodeRecord {
     uint32_t dwords = 0;
 };
 
-// what a recipe's record holds before its layouts
-struct RecipeRecord {
-    uint64_t vs = 0;
-    uint64_t ps = 0;
-    ShaderOptions vs_opt;
-    ShaderOptions ps_opt;
-    RecipeState state;
-    uint32_t layouts = 0;
-    uint32_t unused = 0;
-};
-
-std::filesystem::path MicrocodePath() { return CacheDir() / "microcode_all.bin"; }
-std::filesystem::path RecipesPath() { return CacheDir() / "recipes_all.bin"; }
+std::filesystem::path MicrocodePath() { return app::ExeDir() / "cache" / "microcode_all.bin"; }
+std::filesystem::path RecipesPath() { return app::ExeDir() / "cache" / "recipes_all.bin"; }
 
 std::vector<char> ReadWhole(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -49,11 +35,6 @@ std::vector<char> ReadWhole(const std::filesystem::path& path) {
     f.seekg(0);
     f.read(bytes.data(), std::streamsize(bytes.size()));
     return bytes;
-}
-
-template <size_t N>
-bool HasHeader(const std::vector<char>& file, const uint32_t (&header)[N]) {
-    return file.size() >= sizeof(header) && std::memcmp(file.data(), header, sizeof(header)) == 0;
 }
 
 // cuts off what follows the good records; good is 0 when the file starts over
@@ -128,28 +109,21 @@ Recipes& Recipes::Shared() {
     return *r;
 }
 
-size_t Recipes::AddMicrocode(const uint8_t* bytes, size_t size) {
-    if (size < sizeof(kMicrocodeHeader) || std::memcmp(bytes, kMicrocodeHeader, sizeof(kMicrocodeHeader))) return 0;
+void Recipes::ReadMicrocode() {
+    std::vector<char> file = ReadWhole(MicrocodePath());
     size_t good = sizeof(kMicrocodeHeader);
-    while (size - good >= sizeof(MicrocodeRecord)) {
+    if (file.size() < good || std::memcmp(file.data(), kMicrocodeHeader, good)) good = 0;
+    while (good && file.size() - good >= sizeof(MicrocodeRecord)) {
         MicrocodeRecord r;
-        std::memcpy(&r, bytes + good, sizeof(r));
+        std::memcpy(&r, &file[good], sizeof(r));
         size_t length = size_t(r.dwords) * 4;
-        if (r.stage > 1 || r.dwords > kMaxDwords || size - good - sizeof(r) < length) break;
+        if (r.stage > 1 || !r.dwords || r.dwords > kMaxDwords || file.size() - good - sizeof(r) < length) break;
         Microcode m{ShaderStage(r.stage), std::vector<uint32_t>(r.dwords)};
-        std::memcpy(m.code.data(), bytes + good + sizeof(r), length);
+        std::memcpy(m.code.data(), &file[good + sizeof(r)], length);
         if (Hash64(m.code.data(), length) != r.hash) break;
         microcode_.try_emplace(r.hash, std::move(m));
         good += sizeof(r) + length;
     }
-    return good;
-}
-
-void Recipes::ReadMicrocode() {
-    std::vector<uint8_t> own;
-    if (Unpack(EmbeddedCache().microcode, own)) AddMicrocode(own.data(), own.size());
-    std::vector<char> file = ReadWhole(MicrocodePath());
-    size_t good = AddMicrocode(reinterpret_cast<const uint8_t*>(file.data()), file.size());
     Repair(MicrocodePath(), file.size(), good, kMicrocodeHeader);
 }
 
@@ -158,39 +132,30 @@ bool Recipes::Knows(const Recipe& r) const {
     return known(r.vs) && (!r.ps || known(r.ps));
 }
 
-void Recipes::ReadEmbeddedRecipes() {
-    std::vector<uint8_t> text;
-    if (!Unpack(EmbeddedCache().recipes, text)) return;
-    for (Recipe& r : ReadRecipeText(std::string(text.begin(), text.end())).recipes) {
+// those whose shaders the game's files or the cache have
+void Recipes::AddKnown(std::vector<Recipe> recipes) {
+    for (Recipe& r : recipes) {
         if (Knows(r) && known_.insert(KeyOf(r)).second) recipes_.push_back(std::move(r));
     }
-}
-
-void Recipes::ReadRecipes() {
-    std::vector<char> file = ReadWhole(RecipesPath());
-    size_t good = HasHeader(file, kRecipeHeader) ? sizeof(kRecipeHeader) : 0;
-    while (good && file.size() - good >= sizeof(RecipeRecord)) {
-        RecipeRecord h;
-        std::memcpy(&h, &file[good], sizeof(h));
-        size_t bytes = size_t(h.layouts) * sizeof(FetchLayout);
-        if (h.layouts > kMaxLayouts || file.size() - good - sizeof(h) < bytes) break;
-        Recipe r{h.vs, h.ps, h.vs_opt, h.ps_opt, h.state, FetchLayouts(h.layouts)};
-        if (bytes) std::memcpy(r.layouts.data(), &file[good + sizeof(h)], bytes);
-        good += sizeof(h) + bytes;
-        if (Knows(r) && known_.insert(KeyOf(r)).second) recipes_.push_back(std::move(r));
-    }
-    Repair(RecipesPath(), file.size(), good, kRecipeHeader);
 }
 
 // under lock_
 void Recipes::Read() {
     if (read_) return;
     read_ = true;
+    std::error_code ec;
+    std::filesystem::create_directories(RecipesPath().parent_path(), ec);
     ReadMicrocode();
-    ReadEmbeddedRecipes();
-    size_t embedded = recipes_.size();
-    ReadRecipes();
-    LOGR("recipes: %zu in the executable, %zu more in cache", embedded, recipes_.size() - embedded);
+    std::vector<Recipe> own = ReadRecipeText(kPipelines).recipes;
+    size_t total = own.size();
+    AddKnown(std::move(own));
+    size_t known = recipes_.size();
+    std::vector<char> file = ReadWhole(RecipesPath());
+    size_t good = 0;
+    AddKnown(ReadRecipeRecords(file, good));
+    Repair(RecipesPath(), file.size(), good, kRecipeHeader);
+    LOGR("recipes: %zu in the executable, the shaders of %zu known, %zu more in cache", total, known,
+         recipes_.size() - known);
 }
 
 // under lock_
@@ -205,41 +170,6 @@ void Recipes::Keep(ShaderStage stage, const std::vector<uint32_t>& code) {
     std::lock_guard lock(lock_);
     Read();
     KeepLocked(Hash64(code.data(), code.size() * 4), stage, code);
-}
-
-std::vector<Recipe> Recipes::All() {
-    std::lock_guard lock(lock_);
-    Read();
-    return recipes_;
-}
-
-std::vector<uint8_t> Recipes::OwnMicrocode(bool all) {
-    std::lock_guard lock(lock_);
-    Read();
-    std::vector<uint8_t> out;
-    auto add = [&](const void* p, size_t n) {
-        const auto* b = static_cast<const uint8_t*>(p);
-        out.insert(out.end(), b, b + n);
-    };
-    std::vector<uint64_t> wanted;
-    if (all) {
-        for (const auto& [hash, m] : microcode_) wanted.push_back(hash);
-        std::sort(wanted.begin(), wanted.end());
-    } else {
-        for (const Recipe& r : recipes_) wanted.insert(wanted.end(), {r.vs, r.ps});
-    }
-    std::unordered_set<uint64_t> done;
-    for (uint64_t hash : wanted) {
-        auto it = microcode_.find(hash);
-        if (it == microcode_.end() || it->second.in_files || sources_.contains(hash)) continue;
-        if (!done.insert(hash).second) continue;
-        if (out.empty()) add(kMicrocodeHeader, sizeof(kMicrocodeHeader));
-        const std::vector<uint32_t>& code = it->second.code;
-        MicrocodeRecord m{hash, uint32_t(it->second.stage), uint32_t(code.size())};
-        add(&m, sizeof(m));
-        add(code.data(), code.size() * 4);
-    }
-    return out;
 }
 
 void Recipes::Record(Recipe r, const Shader& vs, const Shader* ps) {
@@ -266,7 +196,7 @@ const std::vector<uint32_t>& Recipes::CodeOf(uint64_t hash) const {
 void Recipes::AddVertexSource(std::vector<uint32_t> code) {
     uint64_t hash = Hash64(code.data(), code.size() * 4);
     std::lock_guard lock(lock_);
-    microcode_.try_emplace(hash, Microcode{ShaderStage::Vertex, std::move(code)}).first->second.in_files = true;
+    microcode_.try_emplace(hash, Microcode{ShaderStage::Vertex, std::move(code)});
 }
 
 void Recipes::AddPixelSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos) {

@@ -6,7 +6,6 @@
 #include <cstring>
 #include <map>
 #include <sstream>
-#include <unordered_set>
 #include <utility>
 
 namespace gpu {
@@ -128,6 +127,23 @@ size_t PlaceIn(std::vector<T>& list, std::map<std::string, size_t>& at, const T&
 
 }  // namespace
 
+std::vector<Recipe> ReadRecipeRecords(const std::vector<char>& file, size_t& good) {
+    std::vector<Recipe> recipes;
+    good = sizeof(kRecipeHeader);
+    if (file.size() < good || std::memcmp(file.data(), kRecipeHeader, good)) good = 0;
+    while (good && file.size() - good >= sizeof(RecipeRecord)) {
+        RecipeRecord h;
+        std::memcpy(&h, &file[good], sizeof(h));
+        size_t bytes = size_t(h.layouts) * sizeof(FetchLayout);
+        if (h.layouts > kMaxLayouts || file.size() - good - sizeof(h) < bytes) break;
+        Recipe r{h.vs, h.ps, h.vs_opt, h.ps_opt, h.state, FetchLayouts(h.layouts)};
+        if (bytes) std::memcpy(r.layouts.data(), &file[good + sizeof(h)], bytes);
+        good += sizeof(h) + bytes;
+        recipes.push_back(std::move(r));
+    }
+    return recipes;
+}
+
 RecipeText ReadRecipeText(const std::string& text) {
     RecipeText t;
     std::istringstream lines(text);
@@ -168,16 +184,16 @@ RecipeText ReadRecipeText(const std::string& text) {
 std::string WriteRecipeText(RecipeText t, const std::vector<Recipe>& recipes) {
     std::map<std::string, size_t> states, options, layouts;
     std::map<std::pair<uint64_t, uint64_t>, std::string> pairs;
-    std::unordered_set<uint64_t> seen;
     for (const auto* list : {&std::as_const(t.recipes), &recipes}) {
         for (const Recipe& r : *list) {
-            if (!seen.insert(KeyOf(r)).second) continue;
-            size_t at[] = {PlaceIn(t.states, states, r.state, StateText), PlaceIn(t.options, options, r.vs_opt, OptionsText),
+            size_t at[] = {PlaceIn(t.states, states, r.state, StateText),
+                           PlaceIn(t.options, options, r.vs_opt, OptionsText),
                            PlaceIn(t.options, options, r.ps_opt, OptionsText),
                            PlaceIn(t.layouts, layouts, r.layouts, LayoutText)};
             char b[96];
             std::snprintf(b, sizeof(b), " %zu,%zu,%zu,%zu", at[0], at[1], at[2], at[3]);
-            pairs[{r.vs, r.ps}] += b;
+            std::string& uses = pairs[{r.vs, r.ps}];
+            if ((uses + " ").find(std::string(b) + " ") == std::string::npos) uses += b;
         }
     }
     std::string text = "# The pipelines the game draws with, made before its first frame. Recorded while playing,\n"

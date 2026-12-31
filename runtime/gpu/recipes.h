@@ -15,9 +15,13 @@
 #include "gpu/shaders.h"
 #include "gpu/state.h"
 
-// The pipelines the title's draws used, by their microcode's hash, made before the first frame: those built into the
-// executable (config\pipelines.txt) and those recorded in cache\ since, with the microcode the title's files lack
+// The pipelines the title's draws used, by their microcode's hash, made before the first frame: those of
+// config\pipelines.txt and those recorded in cache\ since, with the microcode the title's files lack
 namespace gpu {
+
+// written by CMake, all of the title's shaders the executable knows
+extern const char kPipelines[];                          // config\pipelines.txt
+extern const std::vector<const char*> kGameShaderFiles;  // the config's shader_files
 
 // the title's own values: no renderer, render scale or MSAA setting in them
 struct RecipeState {
@@ -86,11 +90,6 @@ public:
     // with the same inputs, its container's semantics
     void AddVertexSource(std::vector<uint32_t> code);
     void AddPixelSource(std::vector<uint32_t> code, std::vector<uint32_t> inputs, int8_t vpos);
-    // microcode_all.bin's bytes; how many of them are good
-    size_t AddMicrocode(const uint8_t* bytes, size_t size);
-    // the microcode the game's files lack, as microcode_all.bin: what the recipes use, or all of it
-    std::vector<uint8_t> OwnMicrocode(bool all = false);
-    std::vector<Recipe> All();
     // a shader the title made, so the next start builds it ahead even when it is not drawn. Any thread
     void Keep(ShaderStage stage, const std::vector<uint32_t>& code);
     // any thread
@@ -100,7 +99,6 @@ private:
     struct Microcode {
         ShaderStage stage = ShaderStage::Vertex;
         std::vector<uint32_t> code;
-        bool in_files = false;
     };
     struct Source {
         std::vector<uint32_t> code;
@@ -118,8 +116,7 @@ private:
     const std::vector<uint32_t>& CodeOf(uint64_t hash) const;
     void Read();
     void ReadMicrocode();
-    void ReadEmbeddedRecipes();
-    void ReadRecipes();
+    void AddKnown(std::vector<Recipe> recipes);
     bool Knows(const Recipe& r) const;
     void KeepLocked(uint64_t hash, ShaderStage stage, const std::vector<uint32_t>& code);
 
@@ -131,7 +128,7 @@ private:
     std::unordered_map<uint64_t, Source> sources_;  // by hash, never written to the cache
 };
 
-constexpr uint32_t kSrgb8888 = 29;  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, xex_shaders builds without DXGI
+constexpr uint32_t kSrgb8888 = 29;  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, xex_symbols builds without DXGI
 
 // a draw's; K and B: a renderer's state key and Bound, strip: its topology is one
 template <class K, class B>

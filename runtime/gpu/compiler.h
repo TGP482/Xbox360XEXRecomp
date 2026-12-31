@@ -2,7 +2,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -10,7 +9,7 @@
 #include "gpu/shaders.h"
 
 // HLSL to DXIL or SPIR-V through dxcompiler.dll and dxil.dll beside the exe, or to DXBC through Windows'
-// d3dcompiler_47.dll; each target's results in the executable or a file of its own under cache
+// d3dcompiler_47.dll; each target's results kept in a file of its own under cache
 namespace gpu {
 
 bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code,
@@ -19,16 +18,13 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
 bool FindHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code,
               ShaderTarget target = ShaderTarget::Dxil);
 
-// a translation's place in the cache, so its DXIL is found again without the HLSL
+// a translation's place in cache\shaders.bin, so its DXIL is found again without the HLSL
 struct HlslKey {
     uint64_t key = 0;
     uint64_t check = 0;
 };
 HlslKey KeyHlsl(const std::string& hlsl, const wchar_t* profile);
 bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target = ShaderTarget::Dxil);
-
-// cache beside the exe: what the executable lacks, and the drivers' files
-std::filesystem::path CacheDir();
 
 // runs job on a shader build thread; first puts it ahead of the jobs waiting
 void Post(std::function<void()> job, bool first = false);

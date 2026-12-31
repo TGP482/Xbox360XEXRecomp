@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu/recipe_text.h"
 #include "shader_search.h"
 #include "xex/package.h"
 #include "xex/xex.h"
@@ -1145,7 +1146,7 @@ std::string ShaderFiles(const fs::path& xex, const Image& img, const fs::path& x
     if (files->empty()) return "[]  # the search found none outside the xex";
     std::string s;
     for (const std::string& f : *files) s += (s.empty() ? "[\"" : ", \"") + f + "\"";
-    return s + "]  # hold compiled shaders, built into the executable";
+    return s + "]  # hold compiled shaders";
 }
 
 // the layout only for an XDK build the SDK does not have
@@ -1402,6 +1403,30 @@ int WriteImage(const fs::path& xex, const fs::path& update, const fs::path& out)
 
 }  // namespace
 
+// the pipelines the game recorded while playing, added to config/pipelines.txt
+int Record(const fs::path& recorded, const fs::path& out) {
+    auto read = [](const fs::path& path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::vector<char>(std::istreambuf_iterator<char>(f), {});
+    };
+    size_t good = 0;
+    std::vector<gpu::Recipe> recipes = gpu::ReadRecipeRecords(read(recorded), good);
+    if (!good) {
+        std::fprintf(stderr, "  %s is missing or another version's\n", recorded.string().c_str());
+        return 1;
+    }
+    std::vector<char> old = read(out);
+    std::erase(old, '\r');
+    std::string before(old.begin(), old.end());
+    std::string text = gpu::WriteRecipeText(gpu::ReadRecipeText(before), recipes);
+    std::fprintf(stderr, "  %zu pipelines in %s, %zu before\n", gpu::ReadRecipeText(text).recipes.size(),
+                 out.string().c_str(), gpu::ReadRecipeText(before).recipes.size());
+    if (text == before) return 0;
+    std::ofstream f(out, std::ios::binary | std::ios::trunc);
+    f << text;
+    return f ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> a(argv + 1, argv + argc);
     auto opt = [&](const char* k) {
@@ -1420,11 +1445,13 @@ int main(int argc, char** argv) {
     if (add) a.erase(add_flag);
     if (!a.empty() && a[0] == "--sign" && a.size() >= 2 && !out.empty())
         return Sign(out, std::vector<fs::path>(a.begin() + 1, a.end()), add);
+    if (a.size() == 2 && a[0] == "--record" && !out.empty()) return Record(a[1], out);
     if (a.size() == 2 && a[0] == "--image" && !out.empty()) return WriteImage(a[1], update, out);
     if (a.size() != 2) {
         std::fprintf(stderr,
                      "usage: xex_symbols <game.xex> <sdk>/xdk [--library <exe>.dll] [--out config/game.toml] [--name game]\n"
                      "       xex_symbols --sign <config.toml>... --out xdk/<build>/signatures.toml [--add]\n"
+                     "       xex_symbols --record cache/recipes_all.bin --out config/pipelines.txt\n"
                      "       xex_symbols --image <game.xex> [--update <title update package>] --out image.bin\n");
         return 1;
     }

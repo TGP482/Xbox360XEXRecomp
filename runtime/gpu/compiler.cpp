@@ -27,7 +27,6 @@
 
 #include "app/app.h"
 #include "core/log.h"
-#include "gpu/embedded.h"
 
 namespace gpu {
 
@@ -45,11 +44,17 @@ constexpr uint32_t kFileVersions[kShaderTargets] = {kCacheVersion, kCacheVersion
 const wchar_t* const kShaderFiles[kShaderTargets] = {L"shaders.bin", L"shaders_dxbc.bin", L"shaders_spirv.bin"};
 constexpr uint64_t kMaxShaderFile = 2ull << 30;  // a bigger file is started over, a whole ReadFile stays under 4 GB
 
-// cache\shaders.bin (shaders_dxbc.bin, shaders_spirv.bin): the header, then a ShaderRecord and its code per shader as
-// it is compiled, by every process sharing the folder; a cut off tail is dropped at the next start
+// cache\shaders.bin (shaders_dxbc.bin, shaders_spirv.bin): the header, then a Record and its code per shader as it is
+// compiled, by every process sharing the folder; a cut off tail is dropped at the next start
 struct FileHeader {
     uint32_t magic;
     uint32_t version;
+};
+struct Record {
+    uint64_t key;
+    uint64_t check;
+    uint32_t size;
+    uint32_t sum;  // low half of Hash64 over the DXIL
 };
 
 struct Shaders {
@@ -60,7 +65,7 @@ struct Shaders {
     };
     std::mutex lock;
     bool opened = false;
-    std::vector<uint8_t> data;  // the executable's records, the file's, then those added this run
+    std::vector<uint8_t> data;  // the file's records, then those added this run
     std::unordered_map<uint64_t, Entry> index;
     HANDLE file = INVALID_HANDLE_VALUE;
     ShaderTarget target = ShaderTarget::Dxil;
@@ -374,55 +379,52 @@ void Append(HANDLE h, const void* p, size_t n) {
     WriteFile(h, p, DWORD(n), &done, &at);
 }
 
-// the records of s.data from at on, up to a broken one; where they end
-size_t Index(Shaders& s, size_t at) {
-    while (s.data.size() - at >= sizeof(ShaderRecord)) {
-        ShaderRecord r;
-        std::memcpy(&r, s.data.data() + at, sizeof(r));
-        size_t code = at + sizeof(r);
-        if (r.size > s.data.size() - code || uint32_t(Hash64(s.data.data() + code, r.size)) != r.sum) break;
-        s.index[r.key] = {r.check, code, r.size};
-        at = code + r.size;
+// the good records of s.data indexed; where they end, 0 without a valid header
+size_t Index(Shaders& s) {
+    FileHeader want{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
+    if (s.data.size() < sizeof(want) || std::memcmp(s.data.data(), &want, sizeof(want)) != 0) return 0;
+    size_t good = sizeof(want);
+    while (s.data.size() - good >= sizeof(Record)) {
+        Record r;
+        std::memcpy(&r, s.data.data() + good, sizeof(r));
+        size_t at = good + sizeof(r);
+        if (r.size > s.data.size() - at || uint32_t(Hash64(s.data.data() + at, r.size)) != r.sum) break;
+        s.index[r.key] = {r.check, at, r.size};
+        good = at + r.size;
     }
-    return at;
+    return good;
 }
 
 // under s.lock, at the first look
 void Open(Shaders& s) {
     s.opened = true;
-    Unpack(EmbeddedCache().shaders[size_t(s.target)], s.data);
-    s.data.resize(Index(s, 0));
-    const size_t embedded = s.index.size();
-
-    std::filesystem::path path = CacheDir() / kShaderFiles[size_t(s.target)];
+    std::filesystem::path path = app::ExeDir() / "cache" / kShaderFiles[size_t(s.target)];
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
     s.file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (s.file == INVALID_HANDLE_VALUE) {
         LOGE("shader cache: %s cannot be opened (%lu)", path.string().c_str(), GetLastError());
         return;
     }
-    const FileHeader want{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
-    std::vector<uint8_t> file;
-    size_t good = 0;
-    if (ReadAll(s.file, file) && file.size() >= sizeof(want) && !std::memcmp(file.data(), &want, sizeof(want))) {
-        size_t start = s.data.size();
-        s.data.insert(s.data.end(), file.begin() + sizeof(want), file.end());
-        s.data.resize(Index(s, start));
-        good = sizeof(want) + s.data.size() - start;
-    }
-    if (good < file.size()) {
+    size_t good = ReadAll(s.file, s.data) ? Index(s) : 0;
+    if (good < s.data.size() || !good) {
         LARGE_INTEGER end;
         end.QuadPart = LONGLONG(good);
         SetFilePointerEx(s.file, end, nullptr, FILE_BEGIN);
         SetEndOfFile(s.file);
+        s.data.resize(good);
     }
-    if (!good) Append(s.file, &want, sizeof(want));
-    LOGR("shader cache %ls: %zu shaders in the executable, %zu more in the file, %.1f MB",
-         kShaderFiles[size_t(s.target)], embedded, s.index.size() - embedded, s.data.size() / 1048576.0);
+    if (!good) {
+        s.index.clear();
+        FileHeader fh{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
+        Append(s.file, &fh, sizeof(fh));
+    }
+    LOGR("shader cache %ls: %zu shaders, %.1f MB", kShaderFiles[size_t(s.target)], s.index.size(), good / 1048576.0);
 }
 
 void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<uint8_t>& dxil) {
-    ShaderRecord r{key, check, uint32_t(dxil.size()), uint32_t(Hash64(dxil.data(), dxil.size()))};
+    Record r{key, check, uint32_t(dxil.size()), uint32_t(Hash64(dxil.data(), dxil.size()))};
     Shaders& s = S(target);
     std::lock_guard lock(s.lock);
     size_t at = s.data.size();
@@ -569,13 +571,6 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
     if (!made) return false;
     Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
     return true;
-}
-
-std::filesystem::path CacheDir() {
-    std::filesystem::path dir = app::ExeDir() / "cache";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir;
 }
 
 void Post(std::function<void()> job, bool first) { Queue(Job{std::move(job)}, first); }

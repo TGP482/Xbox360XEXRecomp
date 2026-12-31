@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -6,6 +8,20 @@
 
 // config\pipelines.txt: the recipes as text, without any of the title's microcode
 namespace gpu {
+
+// cache\recipes_all.bin: the header, raised when a record's layout changes, then per recipe its record and layouts
+constexpr uint32_t kRecipeHeader[4] = {0x34525058, sizeof(RecipeState), sizeof(ShaderOptions), sizeof(FetchLayout)};
+constexpr uint32_t kMaxLayouts = 256;
+struct RecipeRecord {
+    uint64_t vs = 0;
+    uint64_t ps = 0;
+    ShaderOptions vs_opt;
+    ShaderOptions ps_opt;
+    RecipeState state;
+    uint32_t layouts = 0;
+    uint32_t unused = 0;
+};
+std::vector<Recipe> ReadRecipeRecords(const std::vector<char>& file, size_t& good);  // good: where the whole ones end
 
 struct RecipeText {
     // each kept once, in the file's order, so new recipes change few lines

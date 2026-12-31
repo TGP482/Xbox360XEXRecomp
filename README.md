@@ -145,17 +145,16 @@ Signatures only store the length and hashes of each function, never any library 
 - **Full CPU Support** - Translates the Xbox 360's integer, floating point, VMX and VMX128 instructions, with the same rounding as the console. C++ exceptions and the ones the game raises itself work as they do on the Xbox 360.
 - **Replaceable Functions** - Any function in the game can be replaced or hooked without editing the generated code.
 - **Faster Rebuilds** - Only files that changed are written again, so small config changes don't rebuild the whole game.
-- **No Recompiled Code in Releases** - Releases ship without the game's recompiled code. The first start compiles it from the player's own copy. The game's shaders, translated and compiled, are inside the exe.
+- **No Game Code in Releases** - Releases ship without any of the game's code. The first start compiles it from the player's own copy.
 
 ### Xbox 360 Support
 - **XEX Loading** - Reads retail `.xex` files as they are on the disc, so they don't need to be decrypted or unpacked first.
 - **Kernel and XAM** - Implements the threads, fibers, files, memory, crypto, saves and profiles that games use.
 - **Direct3D 9** - Implements the Xbox 360's version of Direct3D 9. The game's shaders are translated to HLSL, and drawing runs on its own thread.
-- **Shaders Built Ahead** - The build compiles the shaders in the `.xex` and in the game's files into the exe for all three renderers. The first build searches the game for the files that hold them, plain or gzipped and up to 64 MB, and lists them in `shader_files` under `[xex]` in `config/game.toml`. Change that list by hand if it misses one, or delete the line to search again. `config/pipelines.txt` lists the pipelines the game draws with, so they are ready before the first frame. New ones, and any shader the exe lacks, are recorded in the `cache` folder beside the exe as you play. The next `build.bat` adds the pipelines to the list and builds both into the exe.
-  - `generated/game/shader_cache.cpp` holds the game's translated shaders: keep `generated` out of your repository.
-  - Shaders the game compiles itself, from HLSL in its `.xex`, are in no file. The first run keeps them in `cache`, and the next build puts them in the exe.
-  - `half_pixel_offset`, when set in `game_info.cpp`, also goes under `[xex]` in `config/game.toml`.
-  - Shader changes made through `gpu::ShaderHooks` are unknown to the build, so a port with them compiles its shaders on the first start instead.
+- **Shaders Ready Before the First Frame** - The first start builds the game's shaders from the player's own copy, so none is missing the first time it is drawn. The exe only carries `config/pipelines.txt`, the pipelines the game draws with as hashes and render states, and the names of the files that hold the shaders.
+  - `build.bat` searches the game for those files, plain or gzipped and up to 64 MB, and lists them in `shader_files` under `[xex]` in `config/game.toml`. Change that list by hand if it misses one, or delete the line to search again.
+  - New pipelines are recorded in the `cache` folder beside the exe as you play. The next `build.bat` adds them to `config/pipelines.txt`, which holds no game code and can be committed.
+  - Shaders the game compiles itself are in no file, so they are built the first time they are drawn and ready from the next start.
 - **Custom Rendering** - Your port can add its own passes, render targets and shader changes on every renderer through `gpu::RenderHooks`.
 - **XAudio and XAudio2** - Implements both of the Xbox 360's audio engines, with XMA decoded through FFmpeg.
 - **Switching Between XEXs** - Starts the matching exe when the game loads another `.xex`, and keeps the picture on screen while it does.

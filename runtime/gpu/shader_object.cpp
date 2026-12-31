@@ -68,11 +68,7 @@ void TrimPair(const State& s, ShaderOptions& vs_opt, ShaderOptions& ps_opt) {
     // bits 0 to 5 enable the user planes, 16 turns clipping off
     uint32_t clip = s.Reg(kPaClClipCntl);
     bool planes = (clip & 0x3F) && !(clip >> 16 & 1);
-    int vpos = s.link.vpos_reg;
-    int inputs = s.ps ? s.ps->info.inputs : 0;
-    // VPOS takes the register past the title's interpolators
-    if (vpos >= 0 && inputs == vpos + 1) inputs--;
-    ps_opt.trim = uint8_t((inputs + 1) | (vpos >= 0 ? kTrimSprite : 0));
+    ps_opt.trim = TrimOf(s.ps ? &s.ps->info : nullptr, s.link.vpos_reg);
     vs_opt.trim = uint8_t(ps_opt.trim | (planes ? kTrimClip : 0));
 }
 

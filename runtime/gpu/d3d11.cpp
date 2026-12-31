@@ -9,6 +9,7 @@
 #include "gpu/hooks_common.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
+#include "gpu/recipes.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/still_buffers.h"
@@ -574,6 +575,9 @@ private:
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts = {});
     Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
+    void LoadShaders();
+    void RecordRecipe(const State& s, const Variant* vs, const Variant* ps, const ShaderOptions& vs_opt,
+                      const ShaderOptions& ps_opt, const RecipeState& r);
     ID3D11VertexShader* VertexShader(const Variant& v);
     ID3D11PixelShader* PixelShader(const Variant& v);
     bool Async() { return app::Get().async_shaders && !cap_ && !L().exporting; }
@@ -829,6 +833,12 @@ private:
         ComPtr<ID3D11DeviceContext1> ctx;
         ComPtr<ID3D11CommandList> list;
         LastVariant last_variants[2];
+        // the last draw recorded in the recipes
+        struct {
+            const Variant* vs = nullptr;
+            const Variant* ps = nullptr;
+            RecipeState state;
+        } last_recipe;
         bool exporting = false;  // the draw writes guest memory the title reads back: it waits for its shaders
         FetchLayouts draw_layouts;  // the draw's, kept from draw to draw for its memory
         Binds binds;
@@ -860,6 +870,8 @@ private:
     std::vector<std::pair<const State*, const DrawArgs*>> batch_;
     std::vector<StillDraw> batch_still_;
     size_t batch_most_ = SIZE_MAX;  // draws recorded at once, fewer after their uploads outgrew the rings
+    std::unordered_set<uint64_t> recorded_;  // the draws recorded in the recipes, by hash; under recorded_lock_
+    std::mutex recorded_lock_;
     std::mutex shared_lock_;  // the maps lanes find shaders, variants, states, samplers and views in
     // the last draw's target registers and targets, and each slot's binding and fetch, readied for the batch
     std::array<uint32_t, 10> prepared_regs_{};
@@ -919,6 +931,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     scale_ = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
+    LoadShaders();
     C()->IASetInputLayout(nullptr);
     C()->VSSetShaderResources(kDxbcVertexSlot, 1, vertices_view_.GetAddressOf());
     Unbind();
@@ -1435,6 +1448,31 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, const Fe
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
     Build(*v, std::move(hlsl), profile);
     return v.get();
+}
+
+// every shader the recipes know is made before the first frame
+void D3D11Backend::LoadShaders() {
+    auto start = std::chrono::steady_clock::now();
+    auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
+    Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Dxbc, false, run);
+    auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    LOGR("D3D11: %zu shaders ahead (%zu compiled) in %lld ms", set.built.size(), set.compiled,
+         static_cast<long long>(took.count()));
+}
+
+// Direct3D 11 has no pipelines: kept for the other renderers
+void D3D11Backend::RecordRecipe(const State& s, const Variant* vs, const Variant* ps, const ShaderOptions& vs_opt,
+                                const ShaderOptions& ps_opt, const RecipeState& r) {
+    auto& last = L().last_recipe;
+    if (last.vs == vs && last.ps == ps && std::memcmp(&last.state, &r, sizeof(r)) == 0) return;
+    last = {vs, ps, r};
+    uint64_t key = Hash64(&r, sizeof(r), Hash64(&vs_opt, sizeof(vs_opt), s.vs->hash));
+    key = Hash64(&ps_opt, sizeof(ps_opt), key ^ (s.ps ? s.ps->hash : 0));
+    {
+        std::lock_guard lock(recorded_lock_);
+        if (!recorded_.insert(key).second) return;
+    }
+    Recipes::Shared().Record({0, 0, vs_opt, ps_opt, r, L().draw_layouts}, *s.vs, s.ps);
 }
 
 // from the cache, else on a build thread when async
@@ -2571,6 +2609,10 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     }
     BindConstants(s, c, bound.rt, k.blend[0]);
     g_perf.draws++;
+    bool strip = topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    bool line = topo == D3D_PRIMITIVE_TOPOLOGY_LINELIST || topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
+    uint32_t topology = topo == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? 1 : line ? 2 : 3;
+    RecordRecipe(s, vs, ps, vs_opt, ps_opt, RecipeOf(s, k, bound, topology, strip));
 
     float factor[4];
     for (uint32_t i = 0; i < 4; i++) factor[i] = s.RegF(kRbBlendRed + i);

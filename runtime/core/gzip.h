@@ -1,0 +1,7 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+// one gzip member at p, of up to n bytes, into out; false when it is none, broken or larger than most unpacked
+bool Gunzip(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most);

@@ -1,5 +1,4 @@
 #include "gpu/shaders.h"
-#include "app/app.h"
 #include "gpu/xenos_format.h"
 
 #include <algorithm>
@@ -652,7 +651,7 @@ private:
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
     bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ != ShaderTarget::Dxbc; }
     uint32_t Inputs() const { return opt_.trim ? (opt_.trim & kTrimInputs) - 1u : kInterpolators; }
-    bool Slides() const { return app::kGame.half_pixel_offset && Inputs(); }
+    bool Slides() const { return g_half_pixel_offset && Inputs(); }
     bool Sprite() const { return !opt_.trim || (opt_.trim & kTrimSprite); }
     // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
     std::string Slot(char kind, uint32_t i) const {
@@ -1927,6 +1926,13 @@ FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords) {
         return {int8_t(f.Src()), uint8_t(f.CoordComponent(0)), uint8_t(f.CoordComponent(1))};
     }
     return {};
+}
+
+uint8_t TrimOf(const ShaderInfo* ps, int vpos) {
+    int inputs = ps ? ps->inputs : 0;
+    // VPOS takes the register past the title's interpolators
+    if (vpos >= 0 && inputs == vpos + 1) inputs--;
+    return uint8_t((inputs + 1) | (vpos >= 0 ? kTrimSprite : 0));
 }
 
 }  // namespace gpu

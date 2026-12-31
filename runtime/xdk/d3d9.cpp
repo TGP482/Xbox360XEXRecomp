@@ -32,6 +32,7 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
+#include "gpu/recipes.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
 #include "xdk/d3d9.h"
@@ -270,7 +271,7 @@ std::vector<uint32_t> ReadWords(uint32_t at, uint32_t n) {
 
 // a shader container: a virtual block (header, constant table, info) then the physical block holding the microcode,
 // or that block at object_code where a shader object keeps it; the info's code offset counts from the block either way
-bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e) {
+bool ReadCode(uint32_t c, uint32_t object_code, std::vector<uint32_t>& code) {
     constexpr uint32_t kMaxBytes = 0x100000;
     uint32_t virtual_size = R32(c + 4);
     if (R32(c) >> 8 != XDK_Shader_Magic || virtual_size > kMaxBytes) return false;
@@ -284,7 +285,14 @@ bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e
         code_bytes = R32(c + XDK_Shader_CodeSize);
     }
     if (code_bytes > kMaxBytes) return false;
-    std::vector<uint32_t> code = ReadWords(code_at, code_bytes / 4);
+    code = ReadWords(code_at, code_bytes / 4);
+    return true;
+}
+
+bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e) {
+    std::vector<uint32_t> code;
+    if (!ReadCode(c, object_code, code)) return false;
+    uint32_t info = c + R32(c + XDK_Shader_Info);
     if (vertex) {
         uint32_t elements = info + XDK_VertexInfo_Elements + R32(info + XDK_VertexInfo_Skip) * 4;
         uint32_t count = std::min<uint32_t>(R32(info + XDK_VertexInfo_ElementCount), 64);
@@ -312,7 +320,13 @@ bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e
 
 void CreateShader(uint32_t container, uint32_t object, bool vertex) {
     // read from the object at its first draw instead
-    if (HasShaderObjects()) return;
+    if (HasShaderObjects()) {
+        std::vector<uint32_t> code;
+        if (container && ReadCode(container, 0, code)) {
+            gpu::Recipes::Shared().Keep(vertex ? gpu::ShaderStage::Vertex : gpu::ShaderStage::Pixel, code);
+        }
+        return;
+    }
     if (!object) return;
     std::lock_guard lock(g_lock);
     std::lock_guard shader_lock(g_shader_lock);

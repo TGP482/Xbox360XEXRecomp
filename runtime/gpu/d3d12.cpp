@@ -5,6 +5,7 @@
 #include "gpu/hooks_common.h"
 #include "gpu/latency.h"
 #include "gpu/memexport.h"
+#include "gpu/recipes.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/still_buffers.h"
@@ -456,22 +457,12 @@ struct PipelineKey {
     uint32_t unused = 0;  // no padding: the key is hashed and compared as bytes
 };
 
-// cache/pipelines.bin: the header, then per pipeline its record, the shaders' DXIL and the driver's blob
-constexpr uint32_t kPipelineCacheMagic = 0x34505358;
+// cache/pipelines.bin: the header, then per pipeline its key's hash and the driver's blob; what to make is the recipes'
+constexpr uint32_t kPipelineCacheMagic = 0x35505358;
 struct PipelineRecord {
-    PipelineKey key;
-    uint32_t vs_size = 0;
-    uint32_t ps_size = 0;
+    uint64_t key = 0;
     uint32_t blob_size = 0;
     uint32_t unused = 0;  // no padding: written as bytes
-};
-
-// a pipeline read from the cache, pointing into the file's bytes
-struct CachedPipeline {
-    PipelineKey key;
-    D3D12_SHADER_BYTECODE vs{};
-    D3D12_SHADER_BYTECODE ps{};
-    D3D12_CACHED_PIPELINE_STATE blob{};
 };
 
 // a pipeline for a build thread to make, handed back with what it made
@@ -480,6 +471,7 @@ struct BuiltPipeline {
     D3D12_SHADER_BYTECODE vs{};
     D3D12_SHADER_BYTECODE ps{};
     ComPtr<ID3D12PipelineState> pso;
+    D3D12_CACHED_PIPELINE_STATE blob{};  // the driver's from an earlier run
 };
 
 
@@ -982,9 +974,9 @@ private:
     void CreateHeaps();
     bool CreateRootSignature();
     void CreateFrames();
-    void LoadPipelineCache();
-    void StorePipeline(const PipelineKey& k, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps,
-                       ID3D12PipelineState* pso);
+    void LoadPipelines();
+    void StorePipeline(const PipelineKey& k, ID3D12PipelineState* pso);
+    PipelineKey KeyOf(const RecipeState& r) const;
 
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
     void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want);
@@ -1033,8 +1025,14 @@ private:
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts = {});
     Variant* FindVariant(Shader* s, const ShaderOptions& opt, const FetchLayouts& layouts);
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
-    ID3D12PipelineState* EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps);
-    ID3D12PipelineState* FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps);
+    struct Bound;
+    // s and bound: the title's draw, a recipe when its pipeline is new; null for the host's own
+    ID3D12PipelineState* EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps,
+                                        const State* s = nullptr, const Bound* bound = nullptr);
+    ID3D12PipelineState* FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps, const State* s,
+                                      const Bound* bound);
+    static void RecordRecipe(const State& s, const Bound& b, const PipelineKey& k, const Variant& vs,
+                             const Variant* ps);
     ComPtr<ID3D12PipelineState> MakePipeline(const BuiltPipeline& b) const;
     void TakeBuilt();
     bool Async() const { return app::Get().async_shaders && !cap_ && !L().exporting; }
@@ -1456,12 +1454,12 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     CreateHeaps();
     if (!CreateRootSignature()) return false;
     CreateFrames();
-    LoadPipelineCache();
     ImGui_ImplDX12_Init(dev_.Get(), kFrames, kSwapFormat, ui_heap_.Get(),
                         ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
     scale_ = app::RenderScale(guest_h_);
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
+    LoadPipelines();
     Begin();
     hooks_ = g_render_hooks.get();
     if (hooks_) {
@@ -1679,51 +1677,67 @@ std::vector<char> ReadWhole(const std::filesystem::path& path) {
     return bytes;
 }
 
-// the whole records; at is left past the last
-std::vector<CachedPipeline> ParsePipelines(const std::vector<char>& file, size_t& at) {
-    std::vector<CachedPipeline> cached;
+// each whole record's blob by its pipeline key's hash, pointing into file; at is left past the last
+std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE> ParseBlobs(const std::vector<char>& file, size_t& at) {
+    std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE> blobs;
     while (file.size() - at >= sizeof(PipelineRecord)) {
         PipelineRecord r;
         std::memcpy(&r, &file[at], sizeof(r));
-        size_t size = sizeof(r) + size_t(r.vs_size) + r.ps_size + r.blob_size;
-        if (file.size() - at < size) break;
-        const char* p = &file[at + sizeof(r)];
-        CachedPipeline c{r.key};
-        c.vs = {p, r.vs_size};
-        if (r.ps_size) c.ps = {p + r.vs_size, r.ps_size};
-        c.blob = {p + r.vs_size + r.ps_size, r.blob_size};
-        cached.push_back(c);
-        at += size;
+        if (file.size() - at - sizeof(r) < r.blob_size) break;
+        blobs[r.key] = {file.data() + at + sizeof(r), r.blob_size};
+        at += sizeof(r) + r.blob_size;
     }
-    return cached;
+    return blobs;
 }
 
-// every pipeline earlier runs made is made again before the first frame, so none is made mid game; a driver change
-// makes them from the DXIL and writes the file again
-void D3D12Backend::LoadPipelineCache() {
+// every pipeline the recipes know is made before the first frame, so none is made mid game; the driver's blobs from
+// earlier runs make that quick, and a driver change drops them
+void D3D12Backend::LoadPipelines() {
     auto start = std::chrono::steady_clock::now();
+    auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
+    Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Dxil, barycentrics_, run);
+    std::lock_guard shared(shared_lock_);
+    std::unique_lock cache_lock(pipeline_cache_lock_);
+    pipeline_cache_.close();
     std::filesystem::path path = PipelineCachePath();
     std::vector<char> file = ReadWhole(path);
     const uint32_t header[2] = {kPipelineCacheMagic, sizeof(PipelineRecord)};
     size_t at = sizeof(header);
     bool known = file.size() >= at && std::memcmp(file.data(), header, at) == 0;
-    std::vector<CachedPipeline> cached;
-    if (known) cached = ParsePipelines(file, at);
+    std::unordered_map<uint64_t, D3D12_CACHED_PIPELINE_STATE> blobs;
+    if (known) blobs = ParseBlobs(file, at);
 
-    std::vector<ComPtr<ID3D12PipelineState>> made(cached.size());
+    std::vector<BuiltPipeline> making;
+    std::unordered_set<uint64_t> seen;
+    for (size_t i = 0; i < set.recipes.size(); i++) {
+        const std::vector<uint8_t>& vs = set.built[set.uses[i].vs].code;
+        const std::vector<uint8_t>* ps = set.recipes[i].ps ? &set.built[set.uses[i].ps].code : nullptr;
+        if (vs.empty() || (ps && ps->empty())) continue;
+        PipelineKey k = KeyOf(set.recipes[i].state);
+        k.vs = Hash64(vs.data(), vs.size());
+        k.ps = ps ? Hash64(ps->data(), ps->size()) : 0;
+        uint64_t key = Hash64(&k, sizeof(k));
+        if (pipelines_.contains(key) || !seen.insert(key).second) continue;
+        BuiltPipeline b{k, {vs.data(), vs.size()}};
+        if (ps) b.ps = {ps->data(), ps->size()};
+        if (auto blob = blobs.find(key); blob != blobs.end()) b.blob = blob->second;
+        making.push_back(b);
+    }
     std::atomic<bool> stale = false;
-    std::function<void(size_t)> make = [&](size_t i) {
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-        FillPipelineDesc(cached[i].key, d);
-        d.VS = cached[i].vs;
-        d.PS = cached[i].ps;
-        d.CachedPSO = cached[i].blob;
-        if (SUCCEEDED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made[i])))) return;
-        stale = true;
-        d.CachedPSO = {};
-        dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made[i]));
-    };
-    pool_.Run(cached.size(), make);
+    pool_.Run(making.size(), [&](size_t i) {
+        BuiltPipeline& b = making[i];
+        if (b.blob.CachedBlobSizeInBytes) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+            FillPipelineDesc(b.key, d);
+            d.VS = b.vs;
+            d.PS = b.ps;
+            d.CachedPSO = b.blob;
+            if (SUCCEEDED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&b.pso)))) return;
+            stale = true;
+            b.blob = {};
+        }
+        b.pso = MakePipeline(b);
+    });
 
     // a cut off record or a stale blob: written again from what was made
     bool rewrite = !known || at != file.size() || stale;
@@ -1731,30 +1745,63 @@ void D3D12Backend::LoadPipelineCache() {
     std::filesystem::create_directories(path.parent_path(), ec);
     pipeline_cache_.open(path, std::ios::binary | (rewrite ? std::ios::trunc : std::ios::app));
     if (rewrite) pipeline_cache_.write(reinterpret_cast<const char*>(header), sizeof(header));
+    cache_lock.unlock();
     size_t count = 0;
-    for (size_t i = 0; i < cached.size(); i++) {
-        if (!made[i]) continue;
-        pipelines_[Hash64(&cached[i].key, sizeof(PipelineKey))] = made[i];
-        if (rewrite) StorePipeline(cached[i].key, cached[i].vs, cached[i].ps, made[i].Get());
+    for (BuiltPipeline& b : making) {
+        if (!b.pso) continue;
+        if (rewrite || !b.blob.CachedBlobSizeInBytes) StorePipeline(b.key, b.pso.Get());
+        pipelines_[Hash64(&b.key, sizeof(b.key))] = std::move(b.pso);
         count++;
     }
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    LOGR("D3D12: %zu pipelines made from the cache in %lld ms%s", count, static_cast<long long>(took.count()),
-         stale ? ", driver changed" : "");
+    LOGR("D3D12: %zu shaders ahead (%zu compiled), %zu pipelines made in %lld ms%s", set.built.size(),
+         set.compiled, count, static_cast<long long>(took.count()), stale ? ", driver changed" : "");
 }
 
 // flushed per pipeline, so an exit or a crash keeps every one before it
-void D3D12Backend::StorePipeline(const PipelineKey& k, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps,
-                                 ID3D12PipelineState* pso) {
+void D3D12Backend::StorePipeline(const PipelineKey& k, ID3D12PipelineState* pso) {
     ComPtr<ID3DBlob> blob;
-    if (!pipeline_cache_.is_open() || FAILED(pso->GetCachedBlob(&blob))) return;
+    if (FAILED(pso->GetCachedBlob(&blob))) return;
     std::lock_guard lock(pipeline_cache_lock_);
-    PipelineRecord r{k, uint32_t(vs.BytecodeLength), uint32_t(ps.BytecodeLength), uint32_t(blob->GetBufferSize())};
+    if (!pipeline_cache_.is_open()) return;
+    PipelineRecord r{Hash64(&k, sizeof(k)), uint32_t(blob->GetBufferSize())};
     pipeline_cache_.write(reinterpret_cast<const char*>(&r), sizeof(r));
-    pipeline_cache_.write(static_cast<const char*>(vs.pShaderBytecode), std::streamsize(vs.BytecodeLength));
-    pipeline_cache_.write(static_cast<const char*>(ps.pShaderBytecode), std::streamsize(ps.BytecodeLength));
     pipeline_cache_.write(static_cast<const char*>(blob->GetBufferPointer()), std::streamsize(blob->GetBufferSize()));
     pipeline_cache_.flush();
+}
+
+// the key a draw of the recipe gets at the current render scale and MSAA, without its shaders
+PipelineKey D3D12Backend::KeyOf(const RecipeState& r) const {
+    PipelineKey k;
+    std::copy(std::begin(r.blend), std::end(r.blend), k.blend);
+    k.color_mask = r.color_mask;
+    k.color_control = r.color_control;
+    k.depth_control = r.depth_control;
+    k.stencil = r.stencil;
+    k.su_mode = r.su_mode;
+    k.poly_offset[0] = r.poly_offset[0] * scale_;
+    k.poly_offset[1] = r.poly_offset[1];
+    bool bound = false;
+    for (uint32_t i = 4; i-- > 0;) {
+        if (r.colors[i]) k.rt_formats[i] = r.colors[i];
+        else if (bound) k.rt_formats[i] = kNullRtvFormat;
+        bound = bound || r.colors[i];
+    }
+    k.ds_format = r.depth ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : 0;
+    k.samples = HostSamples(r.samples);
+    k.topology = r.topology;
+    k.strip_cut = r.strip_cut ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF : 0;
+    return k;
+}
+
+void D3D12Backend::RecordRecipe(const State& s, const Bound& b, const PipelineKey& k, const Variant& vs,
+                                const Variant* ps) {
+    Recipe r;
+    r.vs_opt = vs.opt;
+    if (ps) r.ps_opt = ps->opt;
+    r.layouts = vs.layouts;
+    r.state = RecipeOf(s, k, b, k.topology, k.strip_cut != 0);
+    Recipes::Shared().Record(std::move(r), *vs.source, ps ? ps->source : nullptr);
 }
 
 void D3D12Backend::Begin() {
@@ -2442,7 +2489,8 @@ void D3D12Backend::FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELIN
     d.SampleDesc.Count = k.samples;
 }
 
-ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps) {
+ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps,
+                                                  const State* s, const Bound* bound) {
     Lane& lane = L();
     if (lane.last_pso && std::memcmp(&k, &lane.last_key, sizeof(k)) == 0) return lane.last_pso;
     lane.last_key = k;
@@ -2453,13 +2501,14 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PipelineKey& k, const Va
         return lane.last_pso;
     }
     std::lock_guard lock(shared_lock_);
-    lane.last_pso = FindPipeline(k, vs, ps);
+    lane.last_pso = FindPipeline(k, vs, ps, s, bound);
     // a pipeline still building comes back null, so it is looked for again
     if (lane.last_pso) lane.pipelines.emplace(key, lane.last_pso);
     return lane.last_pso;
 }
 
-ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps) {
+ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps,
+                                                const State* s, const Bound* bound) {
     if (built_ready_.load(std::memory_order_acquire)) TakeBuilt();
     uint64_t key = Hash64(&k, sizeof(k));
     auto it = pipelines_.find(key);
@@ -2469,12 +2518,13 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
     if (Async()) {
         if (!building_.insert(key).second) return nullptr;
         g_perf.pipelines++;
+        if (s) RecordRecipe(*s, *bound, k, vs, ps);
         // ahead of the queued shaders: its own are built and its draws wait on it alone
         Post([this, b]() mutable {
             std::shared_lock lock(g_d3d12_lock);
             if (g_d3d12 != this) return;
             b.pso = MakePipeline(b);
-            if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
+            if (b.pso) StorePipeline(b.key, b.pso.Get());
             std::lock_guard built(built_lock_);
             built_.push_back(std::move(b));
             built_ready_.store(true, std::memory_order_release);
@@ -2482,8 +2532,9 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
         return nullptr;
     }
     g_perf.pipelines++;
+    if (s) RecordRecipe(*s, *bound, k, vs, ps);
     b.pso = MakePipeline(b);
-    if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
+    if (b.pso) StorePipeline(b.key, b.pso.Get());
     pipelines_[key] = b.pso;
     return b.pso.Get();
 }
@@ -4139,7 +4190,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     bool strip = topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
     // PA_SU_SC_MODE_CNTL multi_prim_ib_ena: strips restart at an all ones index
     if (strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1)) k.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
-    ID3D12PipelineState* pso = EnsurePipeline(k, *vs, ps);
+    ID3D12PipelineState* pso = EnsurePipeline(k, *vs, ps, &s, &bound);
     if (!pso) {
         Flag(bound, &Target::waited);
         return skip("pipeline still building or failed");
@@ -5127,6 +5178,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         msaa_ = Samples(msaa_set_);
         remade = true;
     }
+    if (remade) LoadPipelines();
     if (!hooks_) return;
     if (hooks_->Settings()) {
         Submit(true);

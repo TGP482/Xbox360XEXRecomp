@@ -279,6 +279,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!app::FindGame(game)) return 1;
     if (!app::PrepareGameCode(game)) return 1;
     if (!capture.empty()) return MixDropped(capture);
+    app::PrepareShaders(game);
 
     app::HoldHandedFrame();
     bool splash = app::OpenSplash();

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "shader_search.h"
 #include "xex/package.h"
 #include "xex/xex.h"
 
@@ -1117,9 +1118,39 @@ std::vector<std::string> AddNames(ConfigFile& file, const std::string& section,
     return added;
 }
 
+d3d::ContainerLayout ShaderLayout(const std::map<std::string, uint32_t>& layout) {
+    auto at = [&](const char* name) {
+        auto it = layout.find(name);
+        return it == layout.end() ? d3d::ContainerLayout::kNone : it->second;
+    };
+    return {at("Shader_Magic"),          at("Shader_Info"),
+            at("Shader_CodeSize"),       at("ShaderInfo_Code"),
+            at("ShaderInfo_CodeSize"),   at("ShaderInfo_ProgramControl"),
+            at("ShaderInfo_ContextMisc"), at("ShaderInfo_Interpolators"),
+            at("PixelInfo_Inputs")};
+}
+
+// the config's shader_files. Every build's containers are tried: a layout made for an unknown build may be wrong
+std::string ShaderFiles(const fs::path& xex, const Image& img, const fs::path& xdk) {
+    std::vector<d3d::ContainerLayout> layouts;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(xdk, ec)) {
+        std::map<std::string, uint32_t> keys;
+        if (!fs::exists(e.path() / "layout.toml") || !LoadLayout(e.path() / "layout.toml", keys)) continue;
+        d3d::ContainerLayout l = ShaderLayout(keys);
+        if (std::find(layouts.begin(), layouts.end(), l) == layouts.end()) layouts.push_back(l);
+    }
+    std::optional<std::vector<std::string>> files = FindShaderFiles(xex, img.x.memory, layouts);
+    if (!files) return {};
+    if (files->empty()) return "[]  # the search found none outside the xex";
+    std::string s;
+    for (const std::string& f : *files) s += (s.empty() ? "[\"" : ", \"") + f + "\"";
+    return s + "]  # hold compiled shaders, built into the executable";
+}
+
 // the layout only for an XDK build the SDK does not have
 int AddToConfig(const fs::path& path, uint16_t build, const std::map<std::string, uint32_t>& symbols,
-                const std::map<std::string, uint32_t>& data, const NewLayout& layout) {
+                const std::map<std::string, uint32_t>& data, const NewLayout& layout, const std::string& shader_files) {
     Config cfg;
     if (!LoadConfig(path, cfg)) return 1;
     ConfigFile file(path);
@@ -1140,7 +1171,11 @@ int AddToConfig(const fs::path& path, uint16_t build, const std::map<std::string
     }
     if (fields) PrintLayout(layout);
     std::fprintf(stderr, "  %zu names and %zu layout fields added to %s\n", added, fields, path.string().c_str());
-    bool changed = added || fields || (!cfg.xdk && build);
+    if (!shader_files.empty()) {
+        file.Set("xex", "shader_files", shader_files);
+        std::fprintf(stderr, "  added shader_files\n");
+    }
+    bool changed = added || fields || (!cfg.xdk && build) || !shader_files.empty();
     return !changed || file.Save(path) ? 0 : 1;
 }
 
@@ -1280,7 +1315,7 @@ struct ScanArgs {
     std::string title;
 };
 
-std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build) {
+std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build, const std::string& shader_files) {
     std::string s = "# Recompiler input for " + args.xex.filename().string() + ", written by xex_symbols\n\n[xex]\n";
     // the folder the xex was given in, so two games of one repository keep their own
     std::string folder = args.xex.parent_path().filename().string();
@@ -1291,6 +1326,7 @@ std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build) {
     s += "partitions = " + std::to_string(Partitions(img)) + "\n";
     s += "title_name = \"" + args.title + "\"  # shown in the window and message boxes\n";
     s += "library = \"" + args.library + "\"  # <exe>.dll, which the executable delay loads\n";
+    if (!shader_files.empty()) s += "shader_files = " + shader_files + "\n";
     return s;
 }
 
@@ -1300,10 +1336,12 @@ int Scan(ScanArgs args) {
     PrintLibraries(args.xex, img.x);
     // a config without [symbols] is the template's placeholder
     bool written = false;
+    bool search = true;  // once, the player's own list stays
     if (fs::exists(args.out)) {
         std::optional<toml::table> config = ParseToml(args.out);
         if (!config) return 1;
         written = config->contains("symbols");
+        search = !written || !(*config)["xex"]["shader_files"];
         if (written && (*config)["xex"]["entry"].value_or(int64_t(img.x.entry)) != int64_t(img.x.entry)) {
             std::fprintf(stderr, "  %s was written for another xex\n", args.out.string().c_str());
             return 1;
@@ -1332,13 +1370,14 @@ int Scan(ScanArgs args) {
             if (!OtherXAudio(img.x, k)) symbols.try_emplace(k, 0);
     NewLayout layout;
     if (!build) layout = MakeLayout(img, sets, found);
+    std::string shader_files = search ? ShaderFiles(args.xex, img, args.xdk) : std::string();
     if (written) {
         for (auto& r : report) std::fprintf(stderr, "%s\n", r.c_str());
-        return AddToConfig(args.out, build, symbols, data, layout);
+        return AddToConfig(args.out, build, symbols, data, layout, shader_files);
     }
     PrintScan(symbols, data, report);
     if (!build) PrintLayout(layout);
-    std::string s = XexTable(args, img, build);
+    std::string s = XexTable(args, img, build, shader_files);
     s += "\n# extra entry points\n[functions]\n";
     s += "\n# functions the host replaces or calls by name, 0 where the image has none\n[symbols]\n" + Table(symbols);
     s += "\n[data]\n" + Table(data);

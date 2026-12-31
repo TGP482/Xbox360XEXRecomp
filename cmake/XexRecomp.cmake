@@ -89,8 +89,9 @@ target_compile_definitions(xex_recomp PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xex_recomp PRIVATE tomlplusplus::tomlplusplus)
 
 # XDK signature scanner that writes a new title's config
-add_executable(xex_symbols ${XEX_SDK_DIR}/tools/symbols/main.cpp ${XEX_SDK_DIR}/runtime/xex/xex.cpp
-    ${XEX_SDK_DIR}/runtime/xex/lzx.cpp ${XEX_SDK_DIR}/runtime/xex/package.cpp)
+add_executable(xex_symbols ${XEX_SDK_DIR}/tools/symbols/main.cpp ${XEX_SDK_DIR}/tools/symbols/shader_search.cpp
+    ${XEX_SDK_DIR}/runtime/xex/xex.cpp ${XEX_SDK_DIR}/runtime/xex/lzx.cpp ${XEX_SDK_DIR}/runtime/xex/package.cpp
+    ${XEX_SDK_DIR}/runtime/core/gzip.cpp)
 target_include_directories(xex_symbols PRIVATE ${XEX_SDK_DIR}/runtime)
 target_compile_definitions(xex_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xex_symbols PRIVATE tomlplusplus::tomlplusplus)
@@ -262,6 +263,66 @@ function(add_xex_modules target config game_dir)
     endforeach()
 endfunction()
 
+# The game's shaders to generated/<game>/shader_cache.cpp, part of the executable: those in the xex and in the config's
+# [xex] shader_files, drawn as config/pipelines.txt says, and those the game compiled itself on this PC's last runs
+function(add_xex_shaders target config xex xex_file update_file)
+    set(tool xex_shaders)
+    if(TARGET ${tool})
+        set(tool xex_shaders_${target})  # the generated headers are the image's
+    endif()
+    file(GLOB sources CONFIGURE_DEPENDS ${XEX_SDK_DIR}/tools/shaders/*.cpp ${XEX_SDK_DIR}/runtime/xex/*.cpp)
+    set(runtime ${XEX_SDK_DIR}/runtime)
+    add_executable(${tool} ${sources} ${runtime}/gpu/shaders.cpp ${runtime}/gpu/xenos_format.cpp
+        ${runtime}/gpu/compiler.cpp ${runtime}/gpu/recipes.cpp ${runtime}/gpu/recipe_text.cpp
+        ${runtime}/gpu/embedded.cpp ${runtime}/xdk/shader_files.cpp ${runtime}/core/gzip.cpp
+        ${runtime}/kernel/crypto.cpp)
+    add_dependencies(${tool} recompile_${target})
+    target_include_directories(${tool} PRIVATE ${runtime} ${GEN})
+    target_compile_options(${tool} PRIVATE -fno-strict-aliasing)
+    target_compile_definitions(${tool} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(${tool} PRIVATE tomlplusplus::tomlplusplus d3dcompiler ole32)
+    add_custom_command(TARGET ${tool} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XEX_DXC_DIR}/dxcompiler.dll ${XEX_DXC_DIR}/dxil.dll
+                $<TARGET_FILE_DIR:${tool}>)
+
+    xex_assets_dir(assets ${config})
+    set(files ${update_file})
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} text)
+    string(REGEX REPLACE "#[^\n]*" "" text "${text}")
+    if(text MATCHES "\nshader_files *= *\\[([^]]*)\\]")
+        string(REGEX MATCHALL "\"[^\"]+\"" paths "${CMAKE_MATCH_1}")
+        foreach(path ${paths})
+            string(REPLACE "\"" "" path ${path})
+            list(APPEND files ${assets}/${path})
+        endforeach()
+    endif()
+    set(pipelines ${CMAKE_CURRENT_SOURCE_DIR}/config/pipelines.txt)
+    set(microcode ${CMAKE_BINARY_DIR}/cache/microcode_all.bin)
+    set(depends)
+    foreach(file ${files} ${pipelines} ${microcode})
+        if(EXISTS ${file})
+            list(APPEND depends ${file})
+        endif()
+    endforeach()
+    set(update_arg)
+    if(update_file)
+        set(update_arg --update ${update_file})
+    endif()
+    # its folder keeps what is compiled, so later builds only do what changed
+    add_custom_command(
+        OUTPUT ${GEN}/shader_cache.stamp
+        BYPRODUCTS ${GEN}/shader_cache.cpp
+        COMMAND ${tool} --config ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} --assets ${assets} --xex ${assets}/${xex}
+                ${update_arg} --pipelines ${pipelines} --microcode ${microcode}
+                --folder ${CMAKE_BINARY_DIR}/shaders_${target} --out ${GEN}/shader_cache.cpp
+        COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/shader_cache.stamp
+        DEPENDS ${tool} ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${xex_file} ${depends}
+        COMMENT "Building the game's shaders, some minutes the first time"
+        USES_TERMINAL VERBATIM)
+    add_custom_target(shaders_${target} DEPENDS ${GEN}/shader_cache.stamp)
+    set_source_files_properties(${GEN}/shader_cache.cpp PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-O0;-g0")
+endfunction()
+
 # One executable per recompiled image: the SDK runtime, XEX_HOST_SOURCES shared by every image of the game, and
 # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
 # loads: built here from config/<config> (partitions as that config sets them, library = "<target>.dll"), while a
@@ -306,9 +367,10 @@ function(add_xex_image target xex config partitions game_dir)
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
     # the recompiled bodies the executable calls, through the DLL's PPCBodies, and the SHA-1 of the xex they came from
     set_source_files_properties(${GEN}/host_bodies.cpp ${GEN}/image_sha1.cpp PROPERTIES GENERATED TRUE)
+    add_xex_shaders(${target} ${config} ${xex} "${xex_file}" "${update_file}")
     add_executable(${target} WIN32 ${XEX_RUNTIME_SOURCES} ${XEX_HOST_SOURCES} ${GAME_SOURCES} ${XEX_IMGUI_SOURCES}
-        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp)
-    add_dependencies(${target} recompile_${target} compiler_files)
+        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp ${GEN}/shader_cache.cpp)
+    add_dependencies(${target} recompile_${target} shaders_${target} compiler_files)
     # the import library of what the executable exports to its DLL goes to the compiler folder
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON ARCHIVE_OUTPUT_DIRECTORY ${XEX_COMPILER_DIR})
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XEX_SDK_DIR}/runtime ${GEN})

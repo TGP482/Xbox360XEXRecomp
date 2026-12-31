@@ -47,6 +47,10 @@ rem symbols
 :symbols
 echo [2/3] XDK symbols
 if not exist config mkdir config
+rem the pipelines recorded while playing go to config\pipelines.txt, read by the tool of the build that recorded them
+if exist "%OUT%\xex_shaders.exe" if exist "%OUT%\cache\recipes_all.bin" (
+    "%OUT%\xex_shaders.exe" --record --xex "assets\%GAME_XEX%" | findstr /c:" recipes, " || echo       the recorded pipelines were not added
+)
 cmake --preset release "-DGAME_XEX=%GAME_XEX%" >nul || goto :fail
 cmake --build out\build\release --target xex_symbols >nul || goto :fail
 rem writes config\game.toml, later builds add what a newer SDK finds
@@ -54,7 +58,7 @@ cmake --build out\build\release --target symbols || goto :fail
 
 rem game
 :game
-echo [3/3] Game code
+echo [3/3] Game code and shaders
 echo       first build recompiles %GAME_XEX%, expect 30 to 90 minutes ...
 cmake --build out\build\release || goto :fail
 rem the configure step wrote the exe's name from config\game.toml

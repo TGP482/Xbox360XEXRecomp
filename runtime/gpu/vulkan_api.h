@@ -72,6 +72,7 @@ namespace gpu {
     X(vkCreateImage)                    \
     X(vkDestroyImage)                   \
     X(vkGetImageMemoryRequirements)     \
+    X(vkGetImageMemoryRequirements2)    \
     X(vkBindImageMemory)                \
     X(vkCreateImageView)                \
     X(vkDestroyImageView)               \

@@ -295,7 +295,9 @@ public:
         vkGetPhysicalDeviceMemoryProperties(pd, &props_);
         dev_ = dev;
     }
-    bool Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want, bool linear, Allocation& out);
+    // alone: an image that gets memory of its own
+    bool Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want, bool linear, Allocation& out,
+                  VkImage alone = VK_NULL_HANDLE);
     void Free(Allocation& a);
     void Release();
 
@@ -309,7 +311,7 @@ private:
         Ranges free;
     };
     int Type(uint32_t bits, VkMemoryPropertyFlags want) const;
-    int NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own);
+    int NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own, VkImage alone);
 
     VkDevice dev_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties props_{};
@@ -324,8 +326,10 @@ int Memory::Type(uint32_t bits, VkMemoryPropertyFlags want) const {
 }
 
 // an empty slot is used again
-int Memory::NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own) {
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+int Memory::NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own, VkImage alone) {
+    VkMemoryDedicatedAllocateInfo only{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    only.image = alone;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, alone ? &only : nullptr};
     ai.allocationSize = size;
     ai.memoryTypeIndex = type;
     Block b;
@@ -348,10 +352,11 @@ int Memory::NewBlock(uint32_t type, VkDeviceSize size, bool linear, bool own) {
     return int(blocks_.size() - 1);
 }
 
-bool Memory::Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want, bool linear, Allocation& out) {
+bool Memory::Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want, bool linear, Allocation& out,
+                      VkImage alone) {
     int type = Type(r.memoryTypeBits, want);
     if (type < 0) return false;
-    bool own = r.size > kBlockBytes / 2;
+    bool own = alone || r.size > kBlockBytes / 2;
     VkDeviceSize at = 0;
     int index = -1;
     for (size_t i = 0; !own && i < blocks_.size(); i++) {
@@ -363,7 +368,7 @@ bool Memory::Allocate(const VkMemoryRequirements& r, VkMemoryPropertyFlags want,
         }
     }
     if (index < 0) {
-        index = NewBlock(uint32_t(type), own ? r.size : kBlockBytes, linear, own);
+        index = NewBlock(uint32_t(type), own ? r.size : kBlockBytes, linear, own, alone);
         if (index < 0) return false;
         if (!own && !blocks_[size_t(index)].free.Take(r.size, r.alignment, at)) return false;
     }
@@ -2028,7 +2033,13 @@ bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
     bool depth = d.format == kDepthFormat;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = d.cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
-    if (d.mutable_format) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // drivers may drop compression unless the views' formats are named
+    constexpr VkFormat kPair[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+    VkImageFormatListCreateInfo formats{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, kPair};
+    if (d.mutable_format) {
+        ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        ci.pNext = &formats;
+    }
     ci.imageType = d.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ci.format = d.format;
     ci.extent = {std::max(d.w, 1u), std::max(d.h, 1u), std::max(d.depth, 1u)};
@@ -2042,9 +2053,15 @@ bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
         out.image = VK_NULL_HANDLE;
         return false;
     }
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(device_, out.image, &req);
-    bool bound = memory_.Allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, out.mem) &&
+    // drivers compress some targets only in memory of their own, and ask for it here
+    VkMemoryDedicatedRequirements wish{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 req{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &wish};
+    VkImageMemoryRequirementsInfo2 of{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, out.image};
+    vkGetImageMemoryRequirements2(device_, &of, &req);
+    bool attachment = d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    VkImage alone = attachment && wish.prefersDedicatedAllocation ? out.image : VK_NULL_HANDLE;
+    constexpr VkMemoryPropertyFlags kVideoMemory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    bool bound = memory_.Allocate(req.memoryRequirements, kVideoMemory, false, out.mem, alone) &&
                  vkBindImageMemory(device_, out.image, out.mem.memory, out.mem.offset) == VK_SUCCESS;
     out.format = d.format;
     out.aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2064,7 +2081,6 @@ bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
     VkImageAspectFlags read = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     vi.subresourceRange = {read, 0, d.levels, 0, d.layers};
     bool viewed = bound && vkCreateImageView(device_, &vi, nullptr, &out.view) == VK_SUCCESS;
-    bool attachment = d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     if (viewed && attachment) {
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vi.subresourceRange = {out.aspect, 0, 1, 0, 1};

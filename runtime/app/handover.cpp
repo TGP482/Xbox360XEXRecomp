@@ -44,9 +44,22 @@ std::wstring CommandLine(const std::filesystem::path& exe) {
     return line;
 }
 
+bool IsThisExecutable(const std::filesystem::path& exe) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::error_code ec;
+    return std::filesystem::equivalent(exe, self, ec);
+}
+
 }  // namespace
 
 void HandOver(const std::filesystem::path& exe) {
+    // a boot that fails restarts itself, without end
+    if (g_handing && IsThisExecutable(exe)) {
+        LOGE("handover: the game restarts itself again before it drew, closing");
+        logx::Flush();
+        std::_Exit(1);
+    }
     if (g_carry_popup) g_carry_popup();
     std::wstring line = CommandLine(exe);
     STARTUPINFOW si{};

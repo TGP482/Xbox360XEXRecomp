@@ -18,4 +18,8 @@ void SendState(uint32_t dev, const StatePart& part, const void* data);
 // n values for RenderHooks::Command, reached in order with dev's draws; a command buffer records them like the draws
 void Post(uint32_t dev, uint32_t id, const float* p = nullptr, uint32_t n = 0);
 
+// bytes of guest memory moved once the GPU ran dev's commands so far: for a title that copies memory with draws whose
+// shader writes it, which the host would have to wait for its GPU to read back
+void MoveBytes(uint32_t dev, uint32_t to, uint32_t from, uint32_t bytes);
+
 }  // namespace d3d

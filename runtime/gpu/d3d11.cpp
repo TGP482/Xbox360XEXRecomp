@@ -498,7 +498,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override;
     void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
-    bool BatchesDraws() const override { return !lanes_.empty() && !hooks_ && !cap_ && !open_queries_; }
+    bool BatchesDraws() const override { return !lanes_.empty() && !draw_hooks_ && !cap_ && !open_queries_; }
     void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
@@ -720,6 +720,7 @@ private:
     uint32_t max_size_ = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 
     RenderHooks* hooks_ = nullptr;
+    RenderHooks* draw_hooks_ = nullptr;  // hooks_ when they act on draws
     HookedConstants hooked_constants_;
     std::vector<std::unique_ptr<Pic>> pictures_;  // MakePicture's
     std::deque<Pic> lent_;                        // until the present
@@ -922,6 +923,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     if (hooks_) {
         hooks_->Settings();
         hooks_->Reset(*this);
+        if (hooks_->OnDraws()) draw_hooks_ = hooks_;
     }
     LOGR("D3D11: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
@@ -2306,7 +2308,7 @@ void D3D11Backend::BindFloats(ShaderStage stage, const uint8_t* be, const uint64
 // blend: colour 0's RB_BLENDCONTROL
 void D3D11Backend::BindConstants(const State& s, DrawConstants& c, const Target* rt, uint32_t blend) {
     static const uint64_t kNone[2] = {};
-    const uint8_t* floats = hooks_ ? hooked_constants_.Edit(*hooks_, s, c, rt, blend) : s.consts;
+    const uint8_t* floats = draw_hooks_ ? hooked_constants_.Edit(*draw_hooks_, s, c, rt, blend) : s.consts;
     BindFloats(ShaderStage::Vertex, floats, s.vs->info.constants);
     BindFloats(ShaderStage::Pixel, floats + kConstBytes, s.ps ? s.ps->info.constants : kNone);
     uint32_t flow[sizeof(FlowConstants) / 4];
@@ -2474,14 +2476,14 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
     if (OnRenderThread()) HoldForms(s, true);  // Prepare did a batch's
     L().exporting = s.vs->info.memexport || (s.ps && s.ps->info.memexport);
-    DrawEnd draw_end{hooks_};
+    DrawEnd draw_end{draw_hooks_};
     DrawArgs edited;
-    if (hooks_) {
-        hooks_->BeginDraw(s);
+    if (draw_hooks_) {
+        draw_hooks_->BeginDraw(s);
         edited = given;
-        if (!hooks_->Geometry(s, edited)) return skip("the game's hooks");
+        if (!draw_hooks_->Geometry(s, edited)) return skip("the game's hooks");
     }
-    const DrawArgs& a = hooks_ ? edited : given;
+    const DrawArgs& a = draw_hooks_ ? edited : given;
     ShaderOptions vs_opt;
     std::copy(std::begin(s.link.export_map), std::end(s.link.export_map), vs_opt.export_map);
     ShaderOptions ps_opt;
@@ -2491,7 +2493,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (s.ps) FlatFetches(s, s.ps->info, ps_opt.flat, ps_opt.deep, ps_opt.gamma);
     FetchAdjust(s, vs_opt, ps_opt);
     PickVariants(s, vs_opt, ps_opt);
-    if (hooks_) {
+    if (draw_hooks_) {
         TexFlags(s, s.vs->info, ShaderStage::Vertex, vs_opt.tex_flags);
         if (s.ps) TexFlags(s, s.ps->info, ShaderStage::Pixel, ps_opt.tex_flags);
     }
@@ -2517,7 +2519,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     StateKey k;
     Bound bound;
     if (!BindTargets(s, ps_info, k, bound)) return skip("no target written");
-    if (hooks_ && hooks_->Bound(*this, s, TargetsOf(bound)) && !BindTargets(s, ps_info, k, bound)) {
+    if (draw_hooks_ && draw_hooks_->Bound(*this, s, TargetsOf(bound)) && !BindTargets(s, ps_info, k, bound)) {
         return skip("no target written");
     }
     // saving the last target drew passes over what this draw set
@@ -2527,7 +2529,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (a.prim == kPrimPointList || a.both_faces) k.su_mode &= ~3u;
     if (!bound.ds) k.depth_control = 0;
     uint32_t stencil_ref = Bits(s.Reg(kRbStencilRefMask), 0, 8);
-    if (hooks_) EditStates(*hooks_, s, k, stencil_ref);
+    if (draw_hooks_) EditStates(*draw_hooks_, s, k, stencil_ref);
     if (!t_lane_) L().still = PlaceStill(a, s.vs->info);
     // the draw's uploads fit before either ring starts over
     Reserve(data_, kDrawData);
@@ -2582,7 +2584,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     if (Latch(L().binds.raster, raster)) C()->RSSetState(raster);
     float view[4] = {0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale)};
     RECT sc = HostRect(GuestScissor(s, bound.w, bound.h), bound.scale);
-    if (hooks_) hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
+    if (draw_hooks_) draw_hooks_->Viewport(s, bound.rt ? *bound.rt : *bound.ds, view, sc);
     D3D11_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
     if (Latch(L().binds.viewport, vp)) C()->RSSetViewports(1, &vp);
     if (Latch(L().binds.scissor, sc)) C()->RSSetScissorRects(1, &sc);
@@ -2639,9 +2641,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
             if (!resolve) CapTexture(cap_dir_, t);
         }
     }
-    if (!hooks_) return;
+    if (!draw_hooks_) return;
     last_draw_ = {&s, &ps_opt, bound.rt ? bound.rt : bound.ds, count};
-    hooks_->Drawn(*this, s);
+    draw_hooks_->Drawn(*this, s);
     last_draw_ = {};
 }
 

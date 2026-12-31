@@ -257,11 +257,10 @@ struct ShaderEntry {
     std::vector<uint8_t> decl_bytes;
     std::vector<int32_t> decl_elements;
 };
-// g_shaders and their entries; taken after g_lock, never before it. Locks taken every draw are shared_mutex,
-// a slim lock, taken whole
-std::shared_mutex g_shader_lock;
+// g_shaders and their entries; taken after g_lock, never before it
+std::mutex g_shader_lock;
 std::unordered_map<uint32_t, ShaderEntry> g_shaders;  // by the library's shader object
-uint32_t g_shader_serial = 0;
+std::atomic<uint32_t> g_shader_serial = 0;            // the last entry's
 
 std::vector<uint32_t> ReadWords(uint32_t at, uint32_t n) {
     std::vector<uint32_t> v(n);
@@ -333,41 +332,60 @@ bool SameObject(const ShaderEntry& e, uint32_t object, bool vertex) {
     return e.code == R32(object + (vertex ? kVsCode : kPsCode)) && e.bound == BoundShader(object, vertex);
 }
 
-// a shader object however the title made it, read again once it holds other microcode
-ShaderEntry* ObjectShader(uint32_t object, bool vertex) {
-    uint32_t code = R32(object + (vertex ? kVsCode : kPsCode));
-    auto it = g_shaders.find(object);
-    if (it != g_shaders.end() && SameObject(it->second, object, vertex)) {
-        return it->second.shader ? &it->second : nullptr;
-    }
+// a shader object however the title made it
+void ReadObject(uint32_t object, bool vertex) {
     ShaderEntry e;
     e.serial = ++g_shader_serial;
-    e.code = code;
+    e.code = R32(object + (vertex ? kVsCode : kPsCode));
     e.bound = BoundShader(object, vertex);
     uint32_t container = object + (vertex ? kVsContainer : kPsContainer);
-    if (!ReadContainer(container, code, vertex, e)) {
+    if (!ReadContainer(container, e.code, vertex, e)) {
         LOGR("d3d: %s shader object %08X not understood", vertex ? "vertex" : "pixel", object);
     }
-    ShaderEntry& kept = g_shaders[object] = std::move(e);
-    return kept.shader ? &kept : nullptr;
+    g_shaders[object] = std::move(e);
 }
 
-// true when the device's shaders were read before, so reading them makes nothing on the renderer
-bool ShadersKnown(uint32_t dev) {
-    if (!HasShaderObjects()) return true;
-    auto known = [](uint32_t object, bool vertex) {
-        if (!object) return true;
-        auto it = g_shaders.find(object);
-        return it != g_shaders.end() && SameObject(it->second, object, vertex);
-    };
-    return known(R32(dev + kDevVertexShader), true) && known(R32(dev + kDevPixelShader), false);
-}
+// a drawing thread's own copy, so threads recording side by side neither wait on a lock nor undo each other's links
+struct KeptShader {
+    ShaderEntry entry;
+    uint32_t serial = UINT32_MAX;  // g_shader_serial when last looked up
+};
 
-ShaderEntry* FindShader(uint32_t object, bool vertex) {
-    if (!object) return nullptr;
-    if (HasShaderObjects()) return ObjectShader(object, vertex);
+// under g_shader_lock; false for an object not read yet
+bool CopyShader(uint32_t object, bool vertex, KeptShader& k) {
     auto it = g_shaders.find(object);
-    return it != g_shaders.end() && it->second.shader ? &it->second : nullptr;
+    bool found = it != g_shaders.end();
+    if (HasShaderObjects() && !(found && SameObject(it->second, object, vertex))) return false;
+    k.serial = g_shader_serial;
+    if (!found) {
+        k.entry = {};
+    } else if (it->second.serial != k.entry.serial) {
+        k.entry = it->second;
+    }
+    return true;
+}
+
+// the calling thread's copy, looked up again once a shader was made or the object holds other microcode
+ShaderEntry* FindShader(uint32_t object, bool vertex) {
+    thread_local std::unordered_map<uint32_t, KeptShader> kept;
+    if (!object) return nullptr;
+    KeptShader& k = kept[object];
+    bool same = k.serial == g_shader_serial.load(std::memory_order_acquire) &&
+                (!HasShaderObjects() || SameObject(k.entry, object, vertex));
+    if (!same) {
+        std::unique_lock shader_lock(g_shader_lock);
+        if (!CopyShader(object, vertex, k)) {
+            // a shader read the first time is made on the renderer, which is g_lock's
+            shader_lock.unlock();
+            std::lock_guard lock(g_lock);
+            shader_lock.lock();
+            if (!CopyShader(object, vertex, k)) {
+                ReadObject(object, vertex);
+                CopyShader(object, vertex, k);
+            }
+        }
+    }
+    return k.entry.shader ? &k.entry : nullptr;
 }
 
 // D3D links the pair as the library's linker does (827448F8): both lists sorted by semantic, each pixel input takes
@@ -997,7 +1015,7 @@ private:
     SentState* state_;
 };
 
-// a draw's shaders and their link, under g_shader_lock; false when the vertex shader is not known
+// a draw's shaders and their link; false when the vertex shader is not known
 bool ReadShaders(uint32_t dev, gpu::State& s, ShaderEntry*& vs) {
     vs = FindShader(R32(dev + kDevVertexShader), true);
     if (!vs) return false;
@@ -1107,7 +1125,7 @@ struct Recorded {
 
 // a list's commands; slots stay made when a recording starts over, so recording allocates nothing once warm
 struct Commands {
-    std::vector<Recorded> slots;
+    std::deque<Recorded> slots;  // a Recorded is 14 KB, growing moves none
     size_t used = 0;
 
     Recorded& Add() {
@@ -1226,41 +1244,23 @@ void PointBanks(Recorded& r) {
     r.state.fetch = from + kConstBytes + kBoolBytes + kLoopBytes;
 }
 
-// a draw's state read whole as the device has it now; false when its shaders are not known. Only the shaders are
-// shared, so the title's recording threads draw side by side as on the console; g_lock only for a shader's first read
+// a draw's state read whole as the device has it now; false when its shaders are not known. Nothing in it is shared,
+// so the title's recording threads draw side by side as on the console
 bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes, uint32_t up_stride,
               Recorded& r) {
     uint64_t read[4] = {};  // vertex then pixel, as ShaderInfo::constants
-    auto shaders = [&] {
-        gpu::Backend* backend = Backend();
-        ShaderEntry* vs = nullptr;
-        if (!ReadShaders(dev, r.state, vs)) return false;
-        const gpu::ShaderInfo& vs_info = backend->Info(r.state.vs);
-        read[0] = vs_info.constants[0];
-        read[1] = vs_info.constants[1];
-        if (r.state.ps) {
-            const gpu::ShaderInfo& ps_info = backend->Info(r.state.ps);
-            read[2] = ps_info.constants[0];
-            read[3] = ps_info.constants[1];
-        }
-        Streams(dev, *vs, up_data, up_bytes, up_stride, r.streams);
-        if (vs_info.control_points) r.streams.back() = a.corners;
-        return true;
-    };
-    bool known = false;
-    bool ok = false;
-    {
-        std::lock_guard shader_lock(g_shader_lock);
-        known = ShadersKnown(dev);
-        if (known) ok = shaders();
+    ShaderEntry* vs = nullptr;
+    if (!ReadShaders(dev, r.state, vs)) return false;
+    const gpu::ShaderInfo& vs_info = g_backend->Info(r.state.vs);
+    read[0] = vs_info.constants[0];
+    read[1] = vs_info.constants[1];
+    if (r.state.ps) {
+        const gpu::ShaderInfo& ps_info = g_backend->Info(r.state.ps);
+        read[2] = ps_info.constants[0];
+        read[3] = ps_info.constants[1];
     }
-    if (!known) {
-        // a shader read the first time is made on the renderer, which is g_lock's
-        std::lock_guard lock(g_lock);
-        std::lock_guard shader_lock(g_shader_lock);
-        ok = shaders();
-    }
-    if (!ok) return false;
+    Streams(dev, *vs, up_data, up_bytes, up_stride, r.streams);
+    if (vs_info.control_points) r.streams.back() = a.corners;
     const std::vector<GpuLoad>* loads = DeviceLoads(dev);
     SentInPlace sent(dev);
     ReadRecordedDevice(dev, r.state);
@@ -1592,13 +1592,10 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     static std::vector<GpuLoad> loads;  // kept from draw to draw, under g_lock
     static std::vector<gpu::StreamFetch> streams;  // kept from draw to draw, under g_lock
     static std::vector<uint8_t> quads;  // a rect list's, under g_lock
-    {
-        std::lock_guard shader_lock(g_shader_lock);
-        ShaderEntry* vs = nullptr;
-        if (!ReadShaders(dev, s, vs)) return NoteLeftOut(dev, a);
-        Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
-        if (backend->Info(vs->shader).control_points) streams.back() = a.corners;
-    }
+    ShaderEntry* vs = nullptr;
+    if (!ReadShaders(dev, s, vs)) return NoteLeftOut(dev, a);
+    Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
+    if (backend->Info(vs->shader).control_points) streams.back() = a.corners;
     SentInPlace sent(dev);
     ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
@@ -1836,6 +1833,12 @@ void Post(uint32_t dev, uint32_t id, const float* p, uint32_t n) {
         return;
     }
     g_backend->HookCommand(s, id, p, n);
+}
+
+void MoveBytes(uint32_t dev, uint32_t to, uint32_t from, uint32_t bytes) {
+    std::lock_guard lock(g_lock);
+    FlushVertices(dev);
+    Backend()->MoveBytes(to, from, bytes);
 }
 
 // Shaders: the library makes its object, the host translates the container's microcode as created
@@ -2280,19 +2283,26 @@ HLE_FUNC(D3DDevice_Swap) {
     app::HandoverSwap();
     DropCorners();
     if (g_backend) g_backend->WaitForGates();
+    bool shown = a[1] != 0;
     {
         std::lock_guard lock(g_lock);
         // another thread may swap while the title writes them
         if (VerticesEnded(a[0])) FlushVertices(a[0]);
         UseCpuFences(a[0]);
-        if (a[1]) {
+        if (shown) {
             uint32_t front[6];
             for (uint32_t i = 0; i < 6; i++) front[i] = R32(a[1] + XDK_Texture_FetchConstant + i * 4);
             front[1] = mem::PhysicalFromVirtual(front[1] & 0xFFFFF000) | (front[1] & 0xFFF);
-            Backend()->Present(front);
+            Backend()->QueuePresent(front);
         }
     }
-    if (XDK_Device_FlipQueue != xdk::kUnknown) SwapCallback(ctx, a[0], a[1] != 0);
+    // without g_lock, or the threads recording the next frame would stand still until the renderer is through this one
+    if (shown) {
+        g_backend->WaitForPresent();
+        std::lock_guard lock(g_lock);
+        g_backend->EndPresent();
+    }
+    if (XDK_Device_FlipQueue != xdk::kUnknown) SwapCallback(ctx, a[0], shown);
     app::Pace(TitleRate(a[0]));
     return 0;
 }
@@ -2644,9 +2654,15 @@ HLE_FUNC(D3D_WaitForGpu) {
         std::this_thread::yield();
         return 1;
     }
-    std::lock_guard lock(g_lock);
-    bool more = g_backend && g_backend->PassNextSignal();
-    if (!more) passed = signals;
+    if (!g_backend) return 1;
+    gpu::Backend::FenceWait fence;
+    {
+        std::lock_guard lock(g_lock);
+        fence = g_backend->NextFence();
+    }
+    // without g_lock, which the title's other threads draw under
+    g_backend->WaitForFence(fence);
+    if (!fence.more) passed = signals;
     return 1;
 }
 #endif

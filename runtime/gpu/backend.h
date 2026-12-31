@@ -62,8 +62,14 @@ public:
     virtual void ReadExports(uint32_t /*base*/) {}
     // a title's callback runs next: the resolves its CPU reads land first, which waits for the GPU
     virtual void FinishCpuReads() {}
+    // bytes of guest memory moved in order with the draws, as a copy the title has the GPU make; guest addresses
+    virtual void MoveBytes(uint32_t /*to*/, uint32_t /*from*/, uint32_t /*bytes*/) {}
     // front: the frame buffer's texture fetch constant, host order
     virtual void Present(const uint32_t front[6]) = 0;
+    // Present in three steps: the wait for the frame before needs no lock, so the title's other threads go on through it
+    virtual void QueuePresent(const uint32_t front[6]) { Present(front); }
+    virtual void WaitForPresent() {}
+    virtual void EndPresent() {}
     // the title's gamma ramp for the frames presented from now: red, green, blue, 256 entries each, host order
     virtual void SetGamma(const uint16_t* /*ramp*/) {}
     // occlusion: pixels passing between Begin and End, false while the GPU is not past them; the caller numbers them
@@ -72,6 +78,15 @@ public:
     virtual bool QueryResult(uint32_t query, uint32_t& samples) = 0;
     // a big endian fence stored at where once the commands before have run, as the GPU writes one; never lowered
     virtual void Signal(uint32_t* where, uint32_t value) { *where = value; }
+    // the title waits on a fence: what the oldest one not passed waits for, then its store. The wait needs no lock
+    struct FenceWait {
+        uint64_t until = 0;  // the command to run first
+        uint32_t* where = nullptr;  // null when it passes by itself
+        uint32_t value = 0;
+        bool more = false;  // later ones wait
+    };
+    virtual FenceWait NextFence() { return {}; }
+    virtual void WaitForFence(const FenceWait&) {}
     // the title waits on a fence: every one signalled so far passes now
     virtual void PassSignals() {}
     // the oldest one not run yet passes now; true while later ones wait

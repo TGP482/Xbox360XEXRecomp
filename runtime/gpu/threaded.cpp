@@ -355,7 +355,8 @@ bool HoldDraw(const Command& c, bool whole) {
     return held;
 }
 
-// a write into a held page: the render thread runs on until it has run the draws reading it; its own writes go on
+// a fence, or a write into a held page: the render thread runs on until it has run the draws before; its own writes go
+// on
 std::atomic<uint64_t>* g_ran = nullptr;
 std::thread::id g_render_thread;
 std::atomic<bool> g_render_running{false};  // a stopped render thread runs nothing more, so nothing waits on it
@@ -372,7 +373,7 @@ void WaitForRan(uint64_t until) {
         std::this_thread::yield();
         if (!reported && std::chrono::steady_clock::now() - start > std::chrono::seconds(1)) {
             reported = true;
-            LOGE("GPU: a write into a held page waits on draw %llu, the render thread is at %llu",
+            LOGE("GPU: the title waits on draw %llu, the render thread is at %llu",
                  (unsigned long long)until, (unsigned long long)g_ran->load());
         }
     }
@@ -507,7 +508,21 @@ public:
         Run([this](Backend&, uint64_t) { LandExports(); });
         WaitForRan(recorded_);
     }
+    void MoveBytes(uint32_t to, uint32_t from, uint32_t bytes) override {
+        if (g_calls) g_calls.Add("move %u bytes from %08X to %08X", bytes, from, to);
+        Run([=, this](Backend&, uint64_t) {
+            if (!exported_ranges_.empty()) LandExports();
+            mem::Unwatch(to, bytes);
+            std::memmove(mem::Base() + to, mem::Base() + from, bytes);
+            fences_.fetch_add(1, std::memory_order_release);  // what draws uploaded of that memory is old
+        });
+    }
     void Present(const uint32_t front[6]) override {
+        QueuePresent(front);
+        WaitForPresent();
+        EndPresent();
+    }
+    void QueuePresent(const uint32_t front[6]) override {
         bool capture = !g_calls && g_capture.exchange(false);
         if (g_calls) FinishCalls(front);
         std::unique_ptr<Command> c = New(Op::Present);
@@ -516,12 +531,15 @@ public:
         // the renderer numbers its frames from its start
         if (capture) g_calls.Open(call_dir_ = CaptureFolder(queued_presents_ - renderer_first_));
         Push(std::move(c));
-        {
-            std::unique_lock lock(queue_lock_);
-            queued_presents_++;
-            last_present_ = recorded_;
-            presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
-        }
+        std::lock_guard lock(queue_lock_);
+        queued_presents_++;
+        last_present_ = recorded_;
+    }
+    void WaitForPresent() override {
+        std::unique_lock lock(queue_lock_);
+        presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+    }
+    void EndPresent() override {
         if (GateShut()) return;  // a renderer leaves with nothing left to run
         if (inner_->Lost()) {
             Recover();
@@ -639,59 +657,54 @@ public:
     // draws queued before the signal copy what they read now, so the title never waits on the render thread behind
     // it; a queued job can't, so it is waited for, nor draws while exports they may read are not in memory. Draws after
     // it keep reading the title's buffers.
-    bool PassNextSignal() override {
-        uint32_t* where;
-        uint32_t value;
-        uint64_t reading;
-        bool more = false;
+    FenceWait NextFence() override {
+        FenceWait f;
         Flush();
-        {
-            std::unique_lock lock(queue_lock_);
-            if (!signal_where_) return false;
-            if (SignalShut()) return true;
-            auto signal = std::find_if(queue_.begin(), queue_.end(), IsSignal);
-            if (signal != queue_.end() && (*signal)->lands) {
-                more = std::any_of(std::next(signal), queue_.end(), IsSignal);
-                uint64_t seq = (*signal)->seq;
-                lock.unlock();
-                WaitForRan(seq);  // it passes once the exports are in memory
-                return more;
-            }
-            bool landed = landed_ >= last_export_;
-            uint64_t job = 0;
-            for (auto it = queue_.begin(); it != signal; ++it) {
-                Command& c = **it;
-                if (c.op == Op::Draw && c.draw.fenced && !c.held && !landed) job = c.seq;
-                if (c.op == Op::Draw && c.draw.fenced && !c.held && landed) {
-                    bool whole = c.state.vs->info.fetch_anywhere;
-                    c.held = HoldDraw(c, whole);
-                    if (!c.held) Detach(c, whole);
-                }
-                if (c.op == Op::Job) job = c.seq;
-            }
-            // none queued: the last one is running or ran
-            where = signal_where_;
-            value = signal_value_;
-            if (signal != queue_.end()) {
-                where = (*signal)->where;
-                value = (*signal)->value;
-                more = std::any_of(std::next(signal), queue_.end(), IsSignal);
-                free_.push_back(std::move(*signal));
-                queue_.erase(signal);
-            }
-            reading = std::max(reading_, job);
+        std::lock_guard lock(queue_lock_);
+        if (!signal_where_) return f;
+        f.more = SignalShut();
+        if (f.more) return f;
+        auto signal = std::find_if(queue_.begin(), queue_.end(), IsSignal);
+        if (signal != queue_.end()) f.more = std::any_of(std::next(signal), queue_.end(), IsSignal);
+        if (signal != queue_.end() && (*signal)->lands) {
+            f.until = (*signal)->seq;  // it passes once the exports are in memory
+            return f;
         }
+        bool landed = landed_ >= last_export_;
+        uint64_t job = 0;
+        for (auto it = queue_.begin(); it != signal; ++it) {
+            Command& c = **it;
+            if (c.op == Op::Draw && c.draw.fenced && !c.held && !landed) job = c.seq;
+            if (c.op == Op::Draw && c.draw.fenced && !c.held && landed) {
+                bool whole = c.state.vs->info.fetch_anywhere;
+                c.held = HoldDraw(c, whole);
+                if (!c.held) Detach(c, whole);
+            }
+            if (c.op == Op::Job) job = c.seq;
+        }
+        // none queued: the last one is running or ran
+        f.where = signal_where_;
+        f.value = signal_value_;
+        if (signal != queue_.end()) {
+            f.where = (*signal)->where;
+            f.value = (*signal)->value;
+            free_.push_back(std::move(*signal));
+            queue_.erase(signal);
+        }
+        f.until = std::max(reading_, job);
+        return f;
+    }
+    void WaitForFence(const FenceWait& f) override {
         // the running batch ends sooner than a sleep and its wake would
-        for (uint32_t spins = 0; ran_.load(std::memory_order_acquire) < reading; spins++) {
-            if (spins < kSpins) {
-                _mm_pause();
-            } else {
-                std::this_thread::yield();
-            }
-        }
+        WaitForRan(f.until);
+        if (!f.where) return;
         fences_.fetch_add(1, std::memory_order_release);
-        PassFence(where, value);
-        return more;
+        PassFence(f.where, f.value);
+    }
+    bool PassNextSignal() override {
+        FenceWait f = NextFence();
+        WaitForFence(f);
+        return f.more;
     }
 
 private:

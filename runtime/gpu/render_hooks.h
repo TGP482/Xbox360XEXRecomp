@@ -113,6 +113,8 @@ class RenderHooks {
 public:
     virtual ~RenderHooks() = default;
     virtual const ShaderHooks* Shaders() const { return nullptr; }
+    // false when BeginDraw to Drawn are left as they are: draws are then recorded on several threads
+    virtual bool OnDraws() const { return true; }
     // settings at init and each present; true remakes every target
     virtual bool Settings() { return false; }
     // a renderer started, or dropped its targets for a remake: every Picture is gone

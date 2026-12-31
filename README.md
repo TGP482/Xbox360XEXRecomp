@@ -22,7 +22,8 @@ The first build reads the game's name from its `.xex` and uses it for the exe, t
 
 - If the game's main `.xex` isn't `default.xex`, set `GAME_XEX` at the top of `build.bat`.
 - To change the names after the first build, edit `title_name` (window title) and `library` (exe name, written as `<exe>.dll`) in `config\game.toml` and build again.
-- Fill in `src/common/game_info.cpp`, which holds the languages the game ships with and the game's own settings.
+- The first build also lists the languages it finds in the `.xex` under `languages` in `config\game.toml`. The game may not be translated to all of them, so remove any it doesn't have.
+- Fill in `src/common/game_info.cpp`, which holds the game's own settings.
 
 ### 2. Add the Required Game Files
 Place your extracted game data files in the `assets` folder, with the game's `.xex` and its folders beside it. Never upload game files, keys or generated code to your repository.
@@ -45,7 +46,8 @@ Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and 
 - Run `build.bat`. The first build recompiles the entire game and can take 30 to 90 minutes on weaker systems.
 - The first build also runs `xex_symbols`, which finds the Xbox 360 library functions in your game and writes them to `config\game.toml`. Any it couldn't find are listed and set to 0, and the game stops with an error if it calls one. For one it is unsure about, it prints a `maybe` line with an address to check. You can fill these in by hand.
 - After an SDK update, `build.bat` scans the game again and adds any names it can find now. Your own changes are kept, and only a `0` marked `# not found` is filled in, so remove that comment if a name should stay at 0.
-- When it finishes, run the exe in `out\build\release`.
+- When it finishes, it lists any Xbox 360 system functions your game may call that aren't supported yet, as the game crashes if it calls one. The list is also kept in the `out\build\release\missing` folder.
+- Run the exe in `out\build\release`.
 - If the game reaches code the recompiler missed, it closes and leaves the address in `missed.txt` beside the exe. Run `build.bat` again to add it, which happens by itself if you started the game from there. The addresses are kept in `config\missed.txt`, so include it in your repository.
 
 ### 5. Change the Game's Code
@@ -60,13 +62,16 @@ python sdk/tools/symbols/xex2pe.py config/game.toml image.bin game.exe
 ```
 
 ### Games With More Than One XEX
-Give each `.xex` its own config and `add_xex_image` line. Run `xex_symbols` with `--name` to set the folder its generated code goes in, which is also the last value in `add_xex_image`, and with `--library` to give its exe a name of its own. If the game loads its own DLLs while it runs, list them under `modules` in the config's `[xex]` section.
+Give each `.xex` its own config and `add_xex_image` line. Run `xex_symbols` with `--name` to set the folder its generated code goes in, which is also the last value in `add_xex_image`, with `--library` to give its exe a name of its own, and with `--update assets\<package>` to add a Title Update to it. If the game loads its own DLLs while it runs, list them under `modules` in the config's `[xex]` section.
 
 ### Title Updates and DLC
-Both go in the `assets` folder as the packages the console downloads. DLC is installed when the game starts, but a Title Update has to be added to the config first:
-- `[[update]]` with `sha1 = "<the package's SHA-1>"` allows the game to be built with that update.
-- `[update.addresses]` corrects any address that couldn't be matched to the updated game, written as `base = update`.
-- `[update.data]` sets any `[data]` value the update changed, written as `name = value`.
+Both go in the `assets` folder as the packages the console downloads. DLC is installed when the game starts, and `build.bat` adds a Title Update to the config as an `[[update]]` with the package's SHA-1, if it's for your game. Keep the name it came with, which starts with `TU_`.
+
+If an address couldn't be matched to the updated game, the game is built without the Title Update and the address is listed when the build finishes. You can fill these in by hand under the `[[update]]`:
+- `[update.addresses]` sets where the update moved an address, written as `base = update`.
+- `[update.data]` sets any `[data]` value the update changed, written as `name = value`. The build lists the ones to check.
+
+An `[[update]]` that's already in the config is never changed, and one you remove isn't added again. They're remembered in `config\updates.txt`, so include it in your repository, and delete the update's line there if you want it back.
 
 To look through the updated game in Ghidra, add `--update assets\<package>` to the `xex_symbols --image` command.
 
@@ -88,6 +93,12 @@ To add the version to the SDK, move that `[layout]` to a `layout.toml` in its ow
 xex_symbols --sign config/game.toml --out sdk/xdk/<version>/signatures.toml
 ```
 Signatures only store the length and hashes of each function, never any library code.
+
+To check a change to the `xdk` folder before you commit it, copy `tools\xdk_check\xdk_paths.example.toml` to `xdk_paths.toml`, set it to the folders your games are in, and run this with Python 3.11 or newer:
+```
+python tools\xdk_check\xdk_check.py
+```
+It lists the names that moved, went missing or are new in any of your games, and the ones that don't match a game's config. Nothing is changed in your configs.
 
 ## Features
 ### Display
@@ -138,10 +149,13 @@ Signatures only store the length and hashes of each function, never any library 
 - **Sound Capture** - Press F4 to start saving every call the game makes to its audio library, how each sound was played, its samples, each submix and the mix as `.wav` files, along with levels, threads and memory, and again to stop. Files go in the same folder. Drop the `sound.capture` it makes onto the game's exe to mix the same sound again with a newer build.
 - **Debug Options** - In a debug build, set `XEX_PERF` to log frame timing, `XEX_D3D12_DEBUG` to turn on the Direct3D 12 debug layer, or `XEX_VULKAN_DEBUG` to turn on Vulkan's validation layer.
 - **SDK Sync** - Compares the `sdk` folders in your game repositories with this one and copies changes either way, with `tools/sdk_sync`.
+- **XDK Check** - Compares the library functions found in all of your games before and after a change to the `xdk` folder, with `tools/xdk_check`.
 
 ### Recompiler
 - **Automatic Function Search** - Finds the game's functions and switch tables for you, and adds any it missed once the game reaches them. Anything else it gets wrong can be corrected in the config with `[[function]]`, `[[switch]]` and `data_ranges`.
-- **Automatic XDK Setup** - Finds the Xbox 360 library functions in a new game and writes its config.
+- **Automatic XDK Setup** - Finds the Xbox 360 library functions and languages in a new game and writes its config.
+- **Automatic Title Updates** - Adds a Title Update in the `assets` folder to the config and moves the game's addresses to match it.
+- **Missing Function List** - Lists the Xbox 360 system functions your game may call that aren't supported yet.
 - **Full CPU Support** - Translates the Xbox 360's integer, floating point, VMX and VMX128 instructions, with the same rounding as the console. C++ exceptions and the ones the game raises itself work as they do on the Xbox 360.
 - **Replaceable Functions** - Any function in the game can be replaced or hooked without editing the generated code.
 - **Faster Rebuilds** - Only files that changed are written again, so small config changes don't rebuild the whole game.

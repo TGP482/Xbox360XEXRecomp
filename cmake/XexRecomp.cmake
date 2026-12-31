@@ -35,13 +35,18 @@ FetchContent_MakeAvailable(tomlplusplus imgui SDL3 ffmpeg vulkan_headers dxc)
 file(GLOB XEX_FFMPEG_DLLS ${ffmpeg_SOURCE_DIR}/bin/avcodec-*.dll ${ffmpeg_SOURCE_DIR}/bin/avutil-*.dll
     ${ffmpeg_SOURCE_DIR}/bin/swresample-*.dll)
 
-# the game functions its sources replace, written only when they change: the generated code depends on them
+# the game functions its sources replace and the console functions the SDK has, written only when they change: the
+# generated code and the list of missing ones depend on them
 set(XEX_OVERRIDES ${CMAKE_BINARY_DIR}/overrides.txt)
 add_custom_target(xex_overrides
-    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DOUT=${XEX_OVERRIDES}
-            -P ${XEX_SDK_DIR}/cmake/Overrides.cmake
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DRUNTIME=${XEX_SDK_DIR}/runtime
+            -DOUT=${XEX_OVERRIDES} -P ${XEX_SDK_DIR}/cmake/Overrides.cmake
     BYPRODUCTS ${XEX_OVERRIDES}
     VERBATIM)
+
+# what the SDK lacks for each image, as xex_recomp lists it
+set(XEX_MISSING_DIR ${CMAKE_BINARY_DIR}/missing)
+file(MAKE_DIRECTORY ${XEX_MISSING_DIR})
 
 # code the game reached that xex_recomp had missed, left beside the executable by the last run: config keeps it
 if(EXISTS ${CMAKE_BINARY_DIR}/missed.txt)
@@ -246,12 +251,13 @@ function(add_xex_modules target config game_dir)
         get_filename_component(name ${path} NAME_WE)
         set(gen ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir}/modules/${name})
         xex_gen_sources(sources ${gen} ${partitions})
+        set(missing ${XEX_MISSING_DIR}/${target}_${name}.txt)
         add_custom_command(
             OUTPUT ${gen}/codegen.stamp
-            BYPRODUCTS ${sources} ${gen}/ppc_recomp_shared.h ${gen}/exports.def ${gen}/imports.def
-            COMMAND xex_recomp config/${config} ${dll} ${gen} --module --xdk ${XEX_SDK_DIR}/xdk
+            BYPRODUCTS ${sources} ${gen}/ppc_recomp_shared.h ${gen}/exports.def ${gen}/imports.def ${missing}
+            COMMAND xex_recomp config/${config} ${dll} ${gen} --module --xdk ${XEX_SDK_DIR}/xdk --missing ${missing}
             COMMAND ${CMAKE_COMMAND} -E touch ${gen}/codegen.stamp
-            DEPENDS xex_recomp ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${dll}
+            DEPENDS xex_recomp ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${dll} ${XEX_OVERRIDES}
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             COMMENT "Recompiling ${path}"
             VERBATIM)
@@ -261,6 +267,8 @@ function(add_xex_modules target config game_dir)
         set_target_properties(${target}_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules)
         add_custom_command(TARGET ${target}_${name} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:${target}_${name}>/${name}_built.txt)
+        set_property(TARGET ${target} APPEND PROPERTY XEX_MISSING ${missing})
+        add_dependencies(missing_${target} ${target}_${name})
     endforeach()
 endfunction()
 
@@ -307,6 +315,7 @@ function(add_xex_image target xex config partitions game_dir)
     endif()
     xex_source_file(xex_file ${assets} ${xex})
     xex_gen_sources(GEN_SOURCES ${GEN} ${partitions})
+    set(missing ${XEX_MISSING_DIR}/${target}.txt)
     file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
          ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt ${XEX_SDK_DIR}/xdk/*/*.toml)
     get_filename_component(config_name ${config} NAME_WE)
@@ -314,8 +323,8 @@ function(add_xex_image target xex config partitions game_dir)
         OUTPUT ${GEN}/codegen.stamp
         BYPRODUCTS ${GEN_SOURCES} ${GEN}/host_bodies.cpp ${GEN}/ppc_recomp_shared.h ${GEN}/image_symbols.h
                    ${GEN}/hook_exports.h ${GEN}/exports.def ${GEN}/imports.def ${GEN}/code.lib ${GEN}/overrides.txt
-                   ${GEN}/stubs.txt ${GEN}/image_sha1.cpp
-        COMMAND xex_recomp config/${config} --xdk ${XEX_SDK_DIR}/xdk ${update_arg}
+                   ${GEN}/stubs.txt ${GEN}/image_sha1.cpp ${missing}
+        COMMAND xex_recomp config/${config} --xdk ${XEX_SDK_DIR}/xdk ${update_arg} --missing ${missing}
         # the executable's own recompile has no src to find overrides in
         COMMAND ${CMAKE_COMMAND} -E make_directory ${XEX_COMPILER_DIR}/config
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GEN}/overrides.txt
@@ -360,5 +369,12 @@ function(add_xex_image target xex config partitions game_dir)
     # a stamp from an earlier build on the executable's first start would outrank this DLL
     add_custom_command(TARGET ${target}_code POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:${target}_code>/${target}_built.txt)
+    # shown last in every build, as the compile scrolls xex_recomp's own print away
+    set_property(TARGET ${target} PROPERTY XEX_MISSING ${missing})
+    add_custom_target(missing_${target} ALL
+        COMMAND ${CMAKE_COMMAND} -E cat $<TARGET_PROPERTY:${target},XEX_MISSING>
+        COMMENT "Console functions the SDK lacks for ${target}, if any (kept in ${XEX_MISSING_DIR}):"
+        COMMAND_EXPAND_LISTS VERBATIM)
+    add_dependencies(missing_${target} ${target}_code)
     add_xex_modules(${target} ${config} ${game_dir})
 endfunction()

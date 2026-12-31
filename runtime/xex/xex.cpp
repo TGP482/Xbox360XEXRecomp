@@ -336,8 +336,8 @@ std::vector<std::string> ImportNames(const Reader& r, uint32_t at, uint32_t size
     uint32_t o = at;
     while (o < at + size) {
         std::string n = Name(r.At(o), at + size - o);
-        o += uint32_t(n.size());
-        while (o < at + size && !*r.At(o)) o++;  // names are padded to 4 bytes
+        o += uint32_t(n.size()) + 1;
+        o = at + ((o - at + 3) & ~3u);  // names are padded to 4 bytes, not always with zeros
         names.push_back(n);
     }
     return names;

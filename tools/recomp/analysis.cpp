@@ -722,6 +722,19 @@ Uses UsesOf(const Analysis& an, uint32_t entry) {
 
 }  // namespace
 
+// what a DLL exports, each ordinal's offset from the image base
+static std::vector<uint32_t> Exports(const xex::Image& img) {
+    constexpr uint32_t kMagic = 0x48000000;
+    constexpr uint32_t kCount = 0x24;
+    constexpr uint32_t kOffsets = 0x2C;
+    std::vector<uint32_t> exports;
+    if (!img.Contains(img.exports, kOffsets) || img.U32(img.exports) != kMagic) return exports;
+    uint32_t count = img.U32(img.exports + kCount);
+    for (uint32_t i = 0; i < count && img.Contains(img.exports + kOffsets + i * 4, 4); i++)
+        exports.push_back(img.base + img.U32(img.exports + kOffsets + i * 4));
+    return exports;
+}
+
 std::vector<HostNeed> Analysis::HostNeeds(const std::set<uint32_t>& replaced) const {
     constexpr int kPointers = 3;     // followed from a constant to a table of functions
     constexpr size_t kCallers = 3;
@@ -754,6 +767,7 @@ std::vector<HostNeed> Analysis::HostNeeds(const std::set<uint32_t>& replaced) co
     };
     std::vector<HostNeed> found;
     reach(img.entry, 0);
+    for (uint32_t va : Exports(img)) reach(va, 0);
     for (size_t k = 0; k < reached.size(); k++) {
         uint32_t function = reached[k];
         if (replaced.count(function)) continue;

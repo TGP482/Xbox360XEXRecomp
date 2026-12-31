@@ -9,11 +9,19 @@
 
 #include "analysis.h"
 #include "codegen.h"
+#include "import_names.h"
 #include "kernel/crypto.h"
 #include "update_map.h"
 #include "xex/package.h"
 
 namespace fs = std::filesystem;
+
+// the options' paths, empty when not given
+struct Paths {
+    fs::path xdk;      // the SDK's xdk folder
+    fs::path update;   // a title update package
+    fs::path missing;  // the list of what the SDK lacks for the game
+};
 
 static uint32_t ParseAddr(std::string_view s) { return uint32_t(std::stoul(std::string(s), nullptr, 0)); }
 
@@ -354,39 +362,44 @@ static bool NeverStarted(const Function& import) {
     return import.library == "xboxkrnl.exe" && ordinals.count(import.ordinal);
 }
 
-static void PrintCallers(const HostNeed& need) {
-    std::fprintf(stderr, ", called by");
-    for (uint32_t c : need.callers) std::fprintf(stderr, " %08X", c);
-    std::fprintf(stderr, "\n");
+static std::string Callers(const HostNeed& need) {
+    std::string text = ", called by";
+    for (uint32_t c : need.callers) text += Fmt(" %08X", c);
+    return text + "\n";
 }
 
-// what the game may reach that the host does not have
-static void ReportHostNeeds(const Analysis& an, const fs::path& xdk_dir) {
-    fs::path sources = xdk_dir.parent_path() / "runtime";
+// XamShowKeyboardUI (xam.xex 0x2C1), without the name when it is not known
+static std::string ImportName(const Function& import) {
+    std::string ordinal = import.library + Fmt(" 0x%X", import.ordinal);
+    auto name = kImportNames.find({import.library, import.ordinal});
+    return name == kImportNames.end() ? ordinal : name->second + (" (" + ordinal + ")");
+}
+
+// what the image may reach that the host does not have, printed and added to the list the build shows again at its end
+static void ReportHostNeeds(const Analysis& an, const Paths& paths, const std::string& image) {
+    fs::path sources = paths.xdk.parent_path() / "runtime";
     if (!fs::is_directory(sources / "xdk")) return;  // the player's PC, which has no SDK
-    std::vector<HostNeed> hardware;
-    std::vector<HostNeed> imports;
+    std::string hardware;
+    std::string imports;
     std::set<std::pair<std::string, uint32_t>> exports = HostExports(sources);
     for (const HostNeed& need : an.HostNeeds(ReplacedByHost(sources, an.cfg))) {
         const Function& f = an.functions.at(need.function);
-        if (need.reg) hardware.push_back(need);
-        else if (!exports.count({f.library, f.ordinal}) && !NeverStarted(f)) imports.push_back(need);
+        if (need.reg) {
+            const char* what = need.reg >> 16 == 0x7FEA ? "XMA decoder" : "GPU register";
+            hardware += Fmt("  %08X, %s %08X", need.function, what, need.reg) + Callers(need);
+        } else if (!exports.count({f.library, f.ordinal}) && !NeverStarted(f)) {
+            imports += "  " + ImportName(f) + Callers(need);
+        }
     }
-    if (!hardware.empty())
-        std::fprintf(stderr, "library code that uses the console's hardware itself, the game crashes if it runs. Name "
-                             "its functions in [symbols]:\n");
-    for (const HostNeed& need : hardware) {
-        std::fprintf(stderr, "  %08X, %s %08X", need.function,
-                     need.reg >> 16 == 0x7FEA ? "XMA decoder" : "GPU register", need.reg);
-        PrintCallers(need);
+    std::string report;
+    if (!hardware.empty()) {
+        report += image + ": library code that uses the console's hardware itself, the game crashes if it runs. Name "
+                          "its functions in [symbols]:\n" + hardware;
     }
     if (!imports.empty())
-        std::fprintf(stderr, "console functions the SDK does not have yet, the game crashes if it calls one:\n");
-    for (const HostNeed& need : imports) {
-        const Function& f = an.functions.at(need.function);
-        std::fprintf(stderr, "  %s 0x%X", f.library.c_str(), f.ordinal);
-        PrintCallers(need);
-    }
+        report += image + ": console functions the SDK does not have yet, the game crashes if it calls one:\n" + imports;
+    std::fputs(report.c_str(), stderr);
+    if (!paths.missing.empty()) std::ofstream(paths.missing, std::ios::app) << report;
 }
 
 static bool ReadFile(const fs::path& path, std::vector<uint8_t>& data) {
@@ -450,16 +463,16 @@ static bool NameFunctions(const Analysis& base, const Analysis& updated, const U
 // The image as the console runs it with the title update installed, recompiled from the base image's config: its
 // addresses moved where the update keeps them, the executable's side unchanged.
 static bool BuildUpdated(const Analysis& base, const Update& update, const std::vector<uint8_t>& data,
-                         const fs::path& path, const fs::path& xex_path, const fs::path& out_dir) {
+                         const Paths& paths, const fs::path& xex_path, const fs::path& out_dir) {
     xex::Package package;
     xex::Image updated = base.img;
     std::string err;
     if (!package.Load(data, err) || !xex::ApplyUpdate(package, xex_path.filename().string(), updated, err)) {
-        std::fprintf(stderr, "%s: %s\n", path.string().c_str(), err.c_str());
+        std::fprintf(stderr, "%s: %s\n", paths.update.string().c_str(), err.c_str());
         return false;
     }
     std::fprintf(stderr, "%s: title update %s, entry %08X\n", xex_path.filename().string().c_str(),
-                 path.filename().string().c_str(), updated.entry);
+                 paths.update.filename().string().c_str(), updated.entry);
     UpdateMap map(base.img, updated);
     for (auto& [from, to] : update.addresses) map.Set(from, to);
     Config cfg;
@@ -474,6 +487,7 @@ static bool BuildUpdated(const Analysis& base, const Update& update, const std::
     Analysis an(updated, cfg);
     an.Run();
     if (!CheckOverrides(an)) return false;
+    ReportHostNeeds(an, paths, xex_path.filename().string() + " with its title update");
     Canonical canon{&base.cfg, {}, update.sha1, {}};
     for (auto& [va, f] : base.functions) canon.stubs.push_back(va);
     if (!NameFunctions(base, an, map, canon.names)) return false;
@@ -560,7 +574,7 @@ static bool BuildRelease(Config& cfg, const fs::path& cfg_path, const fs::path& 
 
 // A DLL of the title's own that XexLoadImage loads, recompiled into a DLL of its own. The config's names are the
 // title's, so it takes none.
-static bool BuildModule(const Config& title, const fs::path& xex_path, const fs::path& out_dir) {
+static bool BuildModule(const Config& title, const Paths& paths, const fs::path& xex_path, const fs::path& out_dir) {
     xex::Image img;
     if (!ReadImage(xex_path, img)) return false;
     std::fprintf(stderr, "%s: entry %08X base %08X\n", xex_path.filename().string().c_str(), img.entry, img.base);
@@ -571,41 +585,44 @@ static bool BuildModule(const Config& title, const fs::path& xex_path, const fs:
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return false;
+    ReportHostNeeds(an, paths, xex_path.filename().string());
     fs::create_directories(out_dir);
     return CodeGen(an, out_dir, nullptr, true).Run();
 }
 
 int main(int argc, char** argv) {
     std::vector<std::string> args;
-    fs::path xdk_dir;
-    fs::path update_path;
+    Paths paths;
+    const std::map<std::string, fs::path*> options = {
+        {"--xdk", &paths.xdk}, {"--update", &paths.update}, {"--missing", &paths.missing}};
     bool usage = false;
     bool module = false;
     for (int i = 1; i < argc; i++) {
-        bool xdk = !std::strcmp(argv[i], "--xdk");
-        bool update = !std::strcmp(argv[i], "--update");
+        auto option = options.find(argv[i]);
         if (!std::strcmp(argv[i], "--module")) module = true;
-        else if (!xdk && !update) args.push_back(argv[i]);
+        else if (option == options.end()) args.push_back(argv[i]);
         else if (++i >= argc) usage = true;
-        else (xdk ? xdk_dir : update_path) = argv[i];
+        else *option->second = argv[i];
     }
     if (args.empty() || usage || (module && args.size() != 3)) {
         std::fprintf(stderr, "usage: xex_recomp <config.toml> [xex override] [out override] [--xdk <SDK xdk folder>] "
-                             "[--update <title update package>]\n"
-                             "       xex_recomp <config.toml> <title DLL> <out> --module [--xdk <SDK xdk folder>]\n");
+                             "[--update <title update package>] [--missing <list>]\n"
+                             "       xex_recomp <config.toml> <title DLL> <out> --module [--xdk <SDK xdk folder>] "
+                             "[--missing <list>]\n");
         return 1;
     }
     Config cfg;
     fs::path cfg_path = args[0];
-    if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    if (!LoadConfig(cfg_path, cfg, paths.xdk)) return 1;
     LoadMissed(cfg_path.parent_path() / "missed.txt", cfg);
-    if (module) return BuildModule(cfg, args[1], args[2]) ? 0 : 1;
+    if (!paths.missing.empty()) std::ofstream{paths.missing};  // starts empty
+    if (module) return BuildModule(cfg, paths, args[1], args[2]) ? 0 : 1;
     if (!cfg.releases.empty()) {
-        if (xdk_dir.empty()) {
+        if (paths.xdk.empty()) {
             std::fprintf(stderr, "%s: [xex] releases needs --xdk <the SDK's xdk folder>\n", args[0].c_str());
             return 1;
         }
-        cfg.layout_keys = LayoutKeys(xdk_dir, cfg);
+        cfg.layout_keys = LayoutKeys(paths.xdk, cfg);
     }
     if (cfg.library.empty()) {
         std::fprintf(stderr, "%s: [xex] needs library = \"<exe>.dll\", the game code DLL the executable loads\n",
@@ -630,14 +647,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
-    if (!cfg.release_of.empty()) return BuildRelease(cfg, cfg_path, xdk_dir, root / "src", img, out_dir) ? 0 : 1;
+    if (!cfg.release_of.empty()) return BuildRelease(cfg, cfg_path, paths.xdk, root / "src", img, out_dir) ? 0 : 1;
     for (auto& [name, va] : cfg.symbols)
         if (va) cfg.overridden.insert(va);
     FindOverrides(root / "src", cfg_path, cfg);
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return 1;
-    ReportHostNeeds(an, xdk_dir);
+    ReportHostNeeds(an, paths, xex_path.filename().string());
     fs::create_directories(out_dir);
     std::ofstream list(out_dir / "overrides.txt");
     for (uint32_t va : cfg.overridden) list << std::hex << va << "\n";
@@ -646,11 +663,11 @@ int main(int argc, char** argv) {
     if (!ReadFile(xex_path, xex_bytes)) return 1;
     std::ofstream(out_dir / "image_sha1.cpp") << "extern const char kImageSha1[] = \"" << Sha1(xex_bytes) << "\";\n";
     std::vector<uint8_t> package;
-    if (!update_path.empty() && !ReadFile(update_path, package)) return 1;
+    if (!paths.update.empty() && !ReadFile(paths.update, package)) return 1;
     const Update* update = package.empty() ? nullptr : FindUpdate(package, cfg);
-    if (update) return BuildUpdated(an, *update, package, update_path, xex_path, out_dir) ? 0 : 1;
+    if (update) return BuildUpdated(an, *update, package, paths, xex_path, out_dir) ? 0 : 1;
     if (!package.empty())
         std::fprintf(stderr, "%s: not a title update the config names in [[update]], built without it\n",
-                     update_path.string().c_str());
+                     paths.update.string().c_str());
     return CodeGen(an, out_dir).Run() ? 0 : 1;
 }

@@ -1114,7 +1114,7 @@ private:
     void ResetHooks();
 
     // queries: each draw while the title counts gets a query of its own, summed into the title's open ones
-    uint32_t BeginCountedDraw();
+    uint32_t BeginCountedDraw(const Target& tested);
     void EndCountedDraw(uint32_t q);
 
     // F3 capture under XEX_CAPTURE_DIR, else captures beside the exe: the next frame's draws listed, each target
@@ -1263,6 +1263,7 @@ private:
         bool open = false;
         std::vector<uint32_t> draws;
         uint64_t value = 0;  // the submit the last draw went in
+        float per_title = 1;  // host samples for each of the title's
     };
     std::vector<TitleQuery> title_queries_ = std::vector<TitleQuery>(kQuerySlots);
     std::vector<uint32_t> open_queries_;
@@ -4416,7 +4417,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     if (Latch(L().binds.index_offset, L().index_offset) || buffer_changed) {
         vkCmdBindIndexBuffer(cmd, L().index_buffer, L().index_offset, VK_INDEX_TYPE_UINT32);
     }
-    uint32_t query = BeginCountedDraw();
+    uint32_t query = BeginCountedDraw(bound.ds ? *bound.ds : *bound.rt);
     vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
     EndCountedDraw(query);
     if (cap_ && query != UINT32_MAX) cap_counted_.emplace_back(cap_i_, query);
@@ -5470,7 +5471,7 @@ void VulkanBackend::CapShader(const Shader* sh, const ShaderOptions& opt, const 
 
 // a query of the pool for this draw while any of the title's is open; one the GPU has not run since its last use
 // leaves the draw uncounted
-uint32_t VulkanBackend::BeginCountedDraw() {
+uint32_t VulkanBackend::BeginCountedDraw(const Target& tested) {
     if ((open_queries_.empty() && !cap_) || !query_pool_) return UINT32_MAX;
     uint32_t q = query_next_;
     if (query_value_[q] > Completed()) return UINT32_MAX;
@@ -5481,6 +5482,7 @@ uint32_t VulkanBackend::BeginCountedDraw() {
     for (uint32_t open : open_queries_) {
         title_queries_[open].draws.push_back(q);
         title_queries_[open].value = value_ + 1;
+        title_queries_[open].per_title = tested.SamplesPerTitle();
     }
     return q;
 }
@@ -5525,7 +5527,7 @@ bool VulkanBackend::QueryResult(uint32_t q, uint32_t& samples) {
         VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
         if (vkGetQueryPoolResults(device_, query_pool_, d, 1, sizeof(n), &n, sizeof(n), flags) == VK_SUCCESS) sum += n;
     }
-    samples = uint32_t(std::min<uint64_t>(sum, UINT32_MAX));
+    samples = TitleSamples(sum, t.per_title);
     return true;
 }
 

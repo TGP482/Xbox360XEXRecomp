@@ -512,6 +512,7 @@ public:
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
+    void RunQueries(const Target& tested);
     bool Lost() override { return lost_.load(std::memory_order_relaxed); }
 
     // RenderContext
@@ -782,6 +783,8 @@ private:
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];  // none, then clear_depth's: written always
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
     std::vector<uint8_t> open_ = std::vector<uint8_t>(kQuerySlots);
+    std::vector<uint8_t> running_ = std::vector<uint8_t>(kQuerySlots);  // from the first of the title's draws
+    std::vector<float> per_title_ = std::vector<float>(kQuerySlots, 1.0f);  // host samples for each of its own
     std::vector<uint64_t> ended_ = std::vector<uint64_t>(kQuerySlots);  // steps_ at each query's end
     uint32_t open_queries_ = 0;
 
@@ -2598,6 +2601,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     ComPtr<ID3D11Query> counted;
     D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
     if (cap_ && SUCCEEDED(dev_->CreateQuery(&qd, &counted))) C()->Begin(counted.Get());
+    if (open_queries_) RunQueries(bound.ds ? *bound.ds : *bound.rt);
     C()->DrawIndexed(count, 0, 0);
     if (counted) {
         C()->End(counted.Get());
@@ -3687,7 +3691,16 @@ void D3D11Backend::BeginQuery(uint32_t q) {
     }
     open_queries_ += !open_[q];
     open_[q] = 1;
-    C()->Begin(queries_[q].Get());
+    running_[q] = 0;
+}
+
+// not before the title's draw, as the renderer's own passes would count
+void D3D11Backend::RunQueries(const Target& tested) {
+    for (uint32_t q = 0; q < kQuerySlots; q++) {
+        if (!open_[q]) continue;
+        per_title_[q] = tested.SamplesPerTitle();
+        if (!std::exchange(running_[q], 1)) C()->Begin(queries_[q].Get());
+    }
 }
 
 void D3D11Backend::EndQuery(uint32_t q) {
@@ -3695,6 +3708,7 @@ void D3D11Backend::EndQuery(uint32_t q) {
     if (!open_[q]) return;
     open_[q] = 0;
     open_queries_--;
+    if (!std::exchange(running_[q], 0)) C()->Begin(queries_[q].Get());  // counts none
     C()->End(queries_[q].Get());
     ended_[q] = steps_;
 }
@@ -3706,7 +3720,7 @@ bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
     if (C()->GetData(queries_[q].Get(), &count, sizeof(count), 0) != S_OK) return false;
     // a title waiting on a query reads the resolves drawn before it next
     LandCpuReads(ended_[q]);
-    samples = uint32_t(std::min<UINT64>(count, UINT32_MAX));
+    samples = TitleSamples(count, per_title_[q]);
     return true;
 }
 

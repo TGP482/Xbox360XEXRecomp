@@ -1,6 +1,8 @@
 #pragma once
 #include <dxgiformat.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "gpu/state.h"
@@ -44,7 +46,15 @@ struct TargetBase {
     bool gamma = false;          // an 8888 target holding sRGB for the gamma form's blends, not the console's bytes
     Picture* copy = nullptr;     // RenderContext::CopyTarget's
     Picture* stencil = nullptr;  // RenderContext::ReadStencil's
+
+    // host samples for each of the title's
+    float SamplesPerTitle() const { return scale * scale * float(samples) / float(std::max(surface.samples, 1u)); }
 };
+
+// an occlusion count as the title's own samples, a part of one still counted
+inline uint32_t TitleSamples(uint64_t counted, float per_title) {
+    return uint32_t(std::min<double>(std::ceil(double(counted) / per_title), UINT32_MAX));
+}
 
 constexpr uint32_t kColor8888Gamma = 1;  // RB_COLOR_INFO format, the bytes of 8888's
 

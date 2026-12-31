@@ -656,6 +656,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 struct Query {
     uint64_t fence = 0;  // submission the result is resolved in, 0 while recording
     bool open = false;
+    bool running = false;  // from the first of the title's draws, not the renderer's own that come before it
     float per_title = 1;  // host samples counted for each of the title's
     uint64_t counted = 0;  // of the parts before the last submit
 };
@@ -994,6 +995,7 @@ private:
     void Begin();
     void Submit(bool wait);
     void Kick();
+    void RunQueries(const Target& tested);
     void StopQuery(uint32_t q);
     bool ReadQuery(uint32_t q, uint64_t& count);
     void PauseQueries();
@@ -4179,15 +4181,6 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
         bound.rt->draws++;
         bound.rt->soft_draws += soft;
     }
-    // an open query counts scale squared host pixels a title pixel, each with the host's samples
-    const Target* tested = bound.ds ? bound.ds : bound.rt;
-    if (open_queries_ && tested) {
-        float title_samples = float(std::max(tested->surface.samples, 1u));
-        float per_title = bound.scale * bound.scale * float(tested->samples) / title_samples;
-        for (Query& q : queries_) {
-            if (q.open) q.per_title = per_title;
-        }
-    }
     BindConstants(s, UploadStreams(a, vs->info, min, max), c, bound.rt, k.blend[0]);
     float view[4] = {0, 0, std::ceil(bound.w * bound.scale), std::ceil(bound.h * bound.scale)};
     D3D12_RECT sc = HostRect(GuestScissor(s, bound.w, bound.h), bound.scale);
@@ -4205,6 +4198,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     if (exports) L().cl->SetGraphicsRootUnorderedAccessView(kRootExports, exports);
     bool counted = cap_ && CapQuery();
     if (counted) L().cl->BeginQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
+    if (open_queries_) RunQueries(bound.ds ? *bound.ds : *bound.rt);
     L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
     if (counted) {
         L().cl->EndQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
@@ -5712,14 +5706,25 @@ void D3D12Backend::CapSave(ID3D12Resource* res, D3D12_RESOURCE_STATES& state, DX
 void D3D12Backend::BeginQuery(uint32_t q) {
     q %= kQueryCount;
     if (!queries_[q].open) open_queries_++;
+    if (queries_[q].running) StopQuery(q);
     queries_[q] = {0, true};
-    L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+}
+
+void D3D12Backend::RunQueries(const Target& tested) {
+    for (uint32_t q = 0; q < kQueryCount; q++) {
+        if (!queries_[q].open) continue;
+        queries_[q].per_title = tested.SamplesPerTitle();
+        if (std::exchange(queries_[q].running, true)) continue;
+        L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+    }
 }
 
 void D3D12Backend::EndQuery(uint32_t q) {
     q %= kQueryCount;
     if (!queries_[q].open) return;
+    if (!queries_[q].running) L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);  // counts none
     queries_[q].open = false;
+    queries_[q].running = false;
     open_queries_--;
     StopQuery(q);
     // resolved in the next submission
@@ -5748,16 +5753,16 @@ bool D3D12Backend::ReadQuery(uint32_t q, uint64_t& count) {
 // submit that waits is counted in parts
 void D3D12Backend::PauseQueries() {
     for (uint32_t q = 0; open_queries_ && q < kQueryCount; q++) {
-        if (queries_[q].open) StopQuery(q);
+        if (queries_[q].running) StopQuery(q);
     }
 }
 
 void D3D12Backend::ResumeQueries() {
     for (uint32_t q = 0; open_queries_ && q < kQueryCount; q++) {
-        if (!queries_[q].open) continue;
+        if (!queries_[q].running) continue;
         uint64_t part = 0;
         if (ReadQuery(q, part)) queries_[q].counted += part;
-        L().cl->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q);
+        queries_[q].running = false;
     }
 }
 
@@ -5772,8 +5777,7 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     LandCpuReads();
     uint64_t count = 0;
     if (!ReadQuery(q, count)) return false;
-    // as the title's own samples, a part of one still counted
-    samples = uint32_t(std::min<double>(std::ceil(double(query.counted + count) / query.per_title), UINT32_MAX));
+    samples = TitleSamples(query.counted + count, query.per_title);
     return true;
 }
 

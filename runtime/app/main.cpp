@@ -19,6 +19,7 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/input.h"
+#include "core/keys.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/capture.h"
@@ -310,6 +311,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     ImGui_ImplWin32_Init(app::g_hwnd);
 
     input::Init();
+    input::StartKeys(app::g_hwnd);
     if (app::kGame.window) app::kGame.window(app::g_hwnd);
     std::wstring hdd = app::Instance() > 1 ? L"hdd" + std::to_wstring(app::Instance()) : L"hdd";
     if (app::Instance())

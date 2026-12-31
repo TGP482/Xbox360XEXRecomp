@@ -21,6 +21,7 @@
 
 #include "app/app.h"
 #include "audio/xaudio2.h"
+#include "core/keys.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 
@@ -148,6 +149,7 @@ void Load() {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
     }
+    input::LoadKeys(&t);
     if (kGame.load) kGame.load(&t);
     audio::SetOutputMode(s.audio_output);
 }
@@ -189,6 +191,7 @@ toml::table Table() {
         else t.insert_or_assign(o.key, int64_t(*o.value));
     }
     if (kGame.save) kGame.save(&t);
+    input::SaveKeys(&t);
     return t;
 }
 

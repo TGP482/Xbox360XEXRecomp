@@ -239,7 +239,7 @@ struct GameInfo {
     // true: locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting. false: never locked. Unset:
     // locked, the setting dimmed, until its own clock is seen to follow shorter frames (app/frame_rate.cpp)
     std::optional<bool> title_frame_rate;
-    bool keyboard;  // the game's repo feeds it the keyboard and mouse, so INPUT DEVICES offers them
+    bool keyboard;  // the game's repo feeds it the keyboard and mouse, in place of the runtime's (core/keys.h)
 };
 extern const GameInfo kGame;
 const Release* FoundRelease();  // the release FindGame found, null for the game this executable was made from

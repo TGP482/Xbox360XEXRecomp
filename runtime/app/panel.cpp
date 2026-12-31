@@ -29,8 +29,10 @@
 #include <imgui_internal.h>
 
 #include "app/app.h"
+#include "app/keys_page.h"
 #include "audio/xaudio2.h"
 #include "core/input.h"
+#include "core/keys.h"
 #include "gpu/backend.h"
 #include "kernel/kernel.h"
 #include "xam/achievements.h"
@@ -323,16 +325,6 @@ void StepMicrophone(Settings& s, int step) {
 
 int PlayerOf(RowId id) { return int(id) - int(RowId::Player1); }
 
-// the player who had the controller gets this one's old one
-void StepPlayer(Settings& s, int player, int step) {
-    int old = s.players[player].pad;
-    int pad = Wrap(old, step, kPorts);
-    for (Port& p : s.players) {
-        if (p.pad == pad) p.pad = old;
-    }
-    s.players[player].pad = pad;
-}
-
 bool Empty(const Port& p) { return !p.keyboard && p.pad < 0; }
 
 // a port's devices without those a choice takes
@@ -353,7 +345,7 @@ bool SetPlayer(Settings& s, int player, const Port& choice) {
     return true;
 }
 
-// with the keyboard among the devices. An unplugged controller is left out unless the player has it now
+// an unplugged controller is left out unless the player has it now
 void StepDevices(Settings& s, int player, int step) {
     Port now = s.players[player];
     std::vector<Port> list;
@@ -395,8 +387,7 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::Player2:
         case RowId::Player3:
         case RowId::Player4:
-            if (kGame.keyboard) StepDevices(s, PlayerOf(id), step);
-            else StepPlayer(s, PlayerOf(id), step);
+            StepDevices(s, PlayerOf(id), step);
             break;
         case RowId::AudioOutput:
             StepTable(kAudioOutputs, s.audio_output, step);
@@ -431,10 +422,9 @@ std::string VersionText(bool trial) {
 }
 
 std::string PlayerText(const Port& p) {
-    bool keyboard = kGame.keyboard && p.keyboard;
-    if (p.pad < 0) return keyboard ? "KEYBOARD" : "NOT CONNECTED";
+    if (p.pad < 0) return p.keyboard ? "KEYBOARD" : "NOT CONNECTED";
     std::string name = "CONTROLLER " + std::to_string(p.pad + 1);
-    if (keyboard) return "KEYBOARD + " + name;
+    if (p.keyboard) return "KEYBOARD + " + name;
     return input::PadConnected(p.pad) ? name : name + " (UNPLUGGED)";
 }
 
@@ -1631,6 +1621,7 @@ void CarryPopup() {
 }
 
 const bool g_carries = (g_carry_popup = CarryPopup, true);
+const bool g_keys = (input::g_panel_keys = true, true);
 
 // false when there is none to show
 bool StepPopup() {
@@ -1846,6 +1837,7 @@ void Toggle() {
     }
     g_open.store(!IsOpen(), std::memory_order_relaxed);
     input::HoldKeystrokes(IsOpen());
+    input::HoldKeys(IsOpen());
     g_display_held = false;
     if (IsOpen()) return;
     Screen closed = g_screen.exchange(Screen::Settings);
@@ -1890,6 +1882,10 @@ bool ShowMessageBox(const xam::Prompt& box) {
 }
 
 void Draw(double fps) {
+    static bool started = false;
+    if (!std::exchange(started, true) && input::KeysOn()) {
+        AddTab({"MOUSE AND KEYBOARD", DrawKeysPage, RestoreKeysPage});
+    }
     ImGuiIO& io = ImGui::GetIO();
     ReadController();
     io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings
@@ -1907,12 +1903,13 @@ void Draw(double fps) {
 // F10 is a system key, so Windows' menu key handling is kept away from it
 bool Message(void*, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
     NoteMouseKeyboard(msg, lp);
+    if (input::KeysMessage(msg, wp, lp, result)) return true;
     if (msg == WM_SYSKEYUP && wp == VK_F10) {
         *result = 0;
         return true;
     }
     bool pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30));  // bit 30: a held key's repeat
-    if (!pressed || (wp != VK_F10 && !(wp == VK_ESCAPE && IsOpen()))) return false;
+    if (!pressed || (wp != VK_F10 && !(wp == VK_ESCAPE && IsOpen() && !BindingKey()))) return false;
     Switch();
     *result = 0;
     return true;
@@ -1933,6 +1930,7 @@ void Pad(int port, input::Pad& pad) {
         return;
     }
     pad.buttons = uint16_t((pad.buttons & ~kOpenButtons) | Late(p, pad.buttons & kOpenButtons));
+    input::ApplyKeys(port, pad);
 }
 
 }  // namespace app::panel

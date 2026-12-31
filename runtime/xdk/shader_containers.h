@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "core/gzip.h"
+#include "core/lzma.h"
 
 namespace d3d {
 
@@ -59,17 +60,24 @@ void EachContainer(const std::vector<uint8_t>& bytes, const ContainerLayout& l, 
     }
 }
 
-// calls visit with a file or an image, then with each gzip member and compressed zip file in it unpacked
+// calls visit with a file or an image, then with each gzip member, compressed zip file and LZMA stream in it unpacked
 template <class Visit>
 void EachPart(const std::vector<uint8_t>& bytes, Visit visit) {
     constexpr size_t kMaxUnpacked = 64 << 20;
     visit(bytes);
-    // archives compress each file on its own (.farc, .pak)
+    // archives compress each file on its own (.farc, .pak, .dat)
     std::vector<uint8_t> member;
     for (size_t at = 0; at < bytes.size(); at++) {
-        if (bytes[at] != 0x1F && bytes[at] != 'P') continue;
         const uint8_t* p = &bytes[at];
         size_t left = bytes.size() - at;
+        if (IsLzma(p, left)) {
+            // one ends where the next starts at the latest
+            size_t n = 1;
+            while (n < left && !IsLzma(p + n, left - n)) n++;
+            if (Unlzma(p, n, member, kMaxUnpacked)) visit(member);
+            continue;
+        }
+        if (*p != 0x1F && *p != 'P') continue;
         if (Gunzip(p, left, member, kMaxUnpacked) || Unzip(p, left, member, kMaxUnpacked)) visit(member);
     }
 }

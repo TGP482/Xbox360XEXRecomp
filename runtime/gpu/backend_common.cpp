@@ -138,17 +138,27 @@ Edram ColorSurface(const State& s, uint32_t i) {
     return {Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
 }
 
+bool GammaInfo(const State& s, uint32_t i) { return Bits(ColorInfo(s, i), 16, 4) == kColor8888Gamma; }
+
 bool GammaForm(const State& s, uint32_t i, const TargetBase& t) {
-    return t.fmt == DXGI_FORMAT_R8G8B8A8_UNORM && Bits(ColorInfo(s, i), 16, 4) == kColor8888Gamma;
+    return t.fmt == DXGI_FORMAT_R8G8B8A8_UNORM && GammaInfo(s, i);
 }
 
 void HeldColor(const State& s, uint32_t i, const TargetBase& t, const float color[4], float held[4]) {
     std::copy_n(color, 4, held);
     if (!GammaForm(s, i, t)) return;
+    // four straight pieces from 10 bits to 8, kFormHlsl's
     for (uint32_t c = 0; c < 3; c++) {
-        float v = std::clamp(color[c], 0.0f, 1.0f);
-        held[c] = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+        float v = std::clamp(color[c], 0.0f, 1.0f) * 1023;
+        held[c] = std::min({v, 32 + v / 2, 64 + v / 4, 128 + v / 8, 255.0f}) / 255;
     }
+}
+
+float ClearValue(const TargetBase& t, float v) {
+    if (!t.gamma) return v / t.range;
+    float g = std::clamp(v, 0.0f, 1.0f) * 255;
+    float linear = std::max({g, 2 * g - 64, 4 * g - 256, 8 * g - 1024}) / 1023;
+    return linear <= 0.0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1 / 2.4f) - 0.055f;
 }
 
 Edram DepthSurface(const State& s) {

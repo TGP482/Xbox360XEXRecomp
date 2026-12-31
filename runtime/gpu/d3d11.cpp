@@ -556,6 +556,7 @@ private:
     ComPtr<ID3D11ShaderResourceView> MakeTargetSrv(const Target& t, DXGI_FORMAT fmt);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
+    TargetBase* DrawnTarget(const State& s, uint32_t i) override { return ColorTarget(s, i, TargetHeight(s)); }
     Target* DepthTarget(const State& s, uint32_t height);
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const RECT* rect);
@@ -574,7 +575,7 @@ private:
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
     ID3D11VertexShader* VertexShader(const Variant& v);
     ID3D11PixelShader* PixelShader(const Variant& v);
-    bool Async() const { return app::Get().async_shaders && !cap_; }
+    bool Async() { return app::Get().async_shaders && !cap_ && !L().exporting; }
     ID3D11BlendState* BlendState(const StateKey& k);
     ID3D11DepthStencilState* DepthState(const StateKey& k);
     ID3D11RasterizerState* RasterState(const StateKey& k);
@@ -623,7 +624,7 @@ private:
     void BindBuffer(uint32_t stages, uint32_t slot, const void* data, uint32_t size);
     void SetConstantBuffer(ShaderStage stage, uint32_t slot, uint32_t offset, uint32_t size);
     void Unbind();
-    void Prepare(const State& s);
+    bool Prepare(const State& s, bool first);
     bool LeavesDepthBytes(const State& s) const;
     void DrawRange(size_t first, size_t end, bool exports, const DrawFinish& finish);
     void RecordLane(size_t lane, size_t first, size_t end, const DrawFinish& finish);
@@ -824,6 +825,7 @@ private:
         ComPtr<ID3D11DeviceContext1> ctx;
         ComPtr<ID3D11CommandList> list;
         LastVariant last_variants[2];
+        bool exporting = false;  // the draw writes guest memory the title reads back: it waits for its shaders
         FetchLayouts draw_layouts;  // the draw's, kept from draw to draw for its memory
         Binds binds;
         // each stage's last float constant blocks, used again while the blocks its shader reads hold
@@ -1189,6 +1191,7 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     }
     // a grown target keeps what was drawn
     if (old.tex && t.samples == 1 && old.fmt == t.fmt && old.scale == t.scale) {
+        t.gamma = old.gamma;
         D3D11_BOX box{0, 0, 0, old.w, old.h, 1};
         C()->CopySubresourceRegion(t.tex.Get(), 0, 0, 0, 0, old.tex.Get(), 0, &box);
     }
@@ -1307,7 +1310,7 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
     } else if (flags & kClearColors) {
         t.written = steps_;
         t.depth_bytes = 0;
-        float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
+        float held[4] = {ClearValue(t, color[0]), ClearValue(t, color[1]), ClearValue(t, color[2]), color[3]};
         if (rect) {
             C()->ClearView(t.rtv.Get(), held, rect, 1);
         } else {
@@ -1412,6 +1415,7 @@ Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, const 
         last.opt = opt;
         last.layouts = layouts;
     }
+    while (L().exporting && last.variant->building.load(std::memory_order_acquire)) std::this_thread::yield();
     if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
     return last.variant->dxbc.empty() ? nullptr : last.variant;
 }
@@ -2318,9 +2322,9 @@ void D3D11Backend::Unbind() { L().binds = {}; }
 thread_local D3D11Backend::Lane* D3D11Backend::t_lane_ = nullptr;
 
 // on the render thread in draw order, what a batch's lanes only look up: its targets made and cleared, its textures
-// made and up to date
-void D3D11Backend::Prepare(const State& s) {
-    if (!s.vs || !s.consts || !s.fetch) return;
+// made and up to date. False when a target of its changes form first, which only a batch's first draw's can
+bool D3D11Backend::Prepare(const State& s, bool first) {
+    if (!s.vs || !s.consts || !s.fetch) return true;
     static const ShaderInfo kNoPixelShader;
     std::array<uint32_t, 10> regs;
     for (uint32_t i = 0; i < 6; i++) regs[i] = s.Reg(kRbSurfaceInfo + i);
@@ -2331,6 +2335,7 @@ void D3D11Backend::Prepare(const State& s) {
     if (!targets_prepared_ || regs != prepared_regs_) {
         StateKey k;
         Bound bound;
+        if (HoldForms(s, first) && !first) return false;
         if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
         BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, bound);
         prepared_regs_ = regs;
@@ -2353,6 +2358,7 @@ void D3D11Backend::Prepare(const State& s) {
             p.half = resolve && resolve->faces == 1 && xenos::ReadsHalfBits(fetch, resolve->format);
         }
     }
+    return true;
 }
 
 // the draw leaves depth bytes in its colour target, once Prepare readied it (DepthBytesDrawn)
@@ -2437,18 +2443,23 @@ void D3D11Backend::DrawBatch(size_t count, const DrawSource& get, const DrawFini
     for (auto& side : prepared_) std::fill(std::begin(side), std::end(side), PreparedSlot{});
     bool exports = false;
     size_t first = 0;
+    auto draw_to = [&](size_t to) {
+        while (first < to) {
+            size_t end = first + std::min(to - first, batch_most_);
+            DrawRange(first, end, exports, finish);
+            first = end;
+        }
+    };
     for (size_t i = 0; i < count; i++) {
         get(i, batch_[i].first, batch_[i].second);
         const State& s = *batch_[i].first;
         exports |= (s.vs && s.vs->info.memexport) || (s.ps && s.ps->info.memexport);
-        Prepare(s);
-        // the draws after one that leaves depth bytes find them put back
-        if (i + 1 < count && !LeavesDepthBytes(s)) continue;
-        while (first <= i) {
-            size_t end = first + std::min(i + 1 - first, batch_most_);
-            DrawRange(first, end, exports, finish);
-            first = end;
+        if (!Prepare(s, i == first)) {
+            draw_to(i);
+            Prepare(s, true);
         }
+        // the draws after one that leaves depth bytes find them put back
+        if (i + 1 == count || LeavesDepthBytes(s)) draw_to(i + 1);
     }
 }
 
@@ -2461,6 +2472,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
+    if (OnRenderThread()) HoldForms(s, true);  // Prepare did a batch's
+    L().exporting = s.vs->info.memexport || (s.ps && s.ps->info.memexport);
     DrawEnd draw_end{hooks_};
     DrawArgs edited;
     if (hooks_) {
@@ -2773,6 +2786,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         dst.soft = from->draws && from->soft_draws == from->draws;
         from->draws = 0;
         from->soft_draws = 0;
+        HoldForm(*from, false);
         if (dst.tex) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.tex && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);

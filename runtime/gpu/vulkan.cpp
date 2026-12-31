@@ -972,6 +972,7 @@ private:
     VkImageView TargetView(Target& t, bool gamma = false);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
+    TargetBase* DrawnTarget(const State& s, uint32_t i) override { return ColorTarget(s, i, TargetHeight(s)); }
     Target* DepthTarget(const State& s, uint32_t height);
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const RECT* rect);
@@ -987,7 +988,7 @@ private:
     void Build(Variant& v, std::string hlsl, const wchar_t* profile);
     VkShaderModule Module(Variant& v);
     VkShaderModule Module(const void* code, size_t size) const;
-    bool Async() const { return app::Get().async_shaders && !cap_; }
+    bool Async() { return app::Get().async_shaders && !cap_ && !L().exporting; }
     VkPipeline EnsurePipeline(const PipelineKey& k, Variant& vs, Variant* ps);
     VkPipeline FindPipeline(uint64_t key, const PipelineKey& k, Variant& vs, Variant* ps);
     void TakeBuilt();
@@ -1041,7 +1042,7 @@ private:
         Target* color[kTitleTargets] = {};  // each colour target bound
     };
     bool BindTargets(const State& s, const ShaderInfo& ps, Bound& b, bool begin = true);
-    void Prepare(const State& s);
+    bool Prepare(const State& s, bool first);
     bool LeavesDepthBytes(const State& s) const;
     // the targets a draw opens its instance on
     struct Open {
@@ -1309,6 +1310,7 @@ private:
     struct Lane {
         Frame frames[kFrames];
         LastVariant last_variants[2];
+        bool exporting = false;  // the draw writes guest memory the title reads back: it waits for its shaders
         FetchLayouts draw_layouts;  // the draw's, kept from draw to draw for its memory
         // the last pipeline, found again without a hash
         PipelineKey last_key;
@@ -2623,6 +2625,7 @@ Target* VulkanBackend::EnsureTarget(const Edram& sf, bool depth, uint32_t width,
     }
     // a grown target keeps what was drawn
     if (old.img.image && t.samples == 1 && old.fmt == t.fmt && old.scale == t.scale) {
+        t.gamma = old.gamma;
         Transition(old.img, kCopySource);
         Transition(t.img, kCopyDest);
         VkImageCopy region{};
@@ -2764,7 +2767,7 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
         if (!(flags & kClearColors)) return;
         t.written = steps_;
         t.depth_bytes = 0;
-        for (uint32_t i = 0; i < 4; i++) value.color.float32[i] = i < 3 ? color[i] / t.range : color[i];
+        for (uint32_t i = 0; i < 4; i++) value.color.float32[i] = i < 3 ? ClearValue(t, color[i]) : color[i];
     }
     int open = -1;
     for (uint32_t i = 0; i <= kColorSlots && L().rendering; i++) {
@@ -2879,6 +2882,7 @@ Variant* VulkanBackend::EnsureVariant(Shader* s, const ShaderOptions& opt, const
         last.opt = opt;
         last.layouts = layouts;
     }
+    while (L().exporting && last.variant->building.load(std::memory_order_acquire)) std::this_thread::yield();
     if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
     return last.variant->spirv.empty() ? nullptr : last.variant;
 }
@@ -4090,9 +4094,10 @@ VkPrimitiveTopology TopologyClass(VkPrimitiveTopology t) {
 thread_local VulkanBackend::Lane* VulkanBackend::t_lane_ = nullptr;
 
 // on the render thread in draw order, what a batch's lanes only look up: its targets made, cleared and attachable,
-// its textures made, up to date and readable
-void VulkanBackend::Prepare(const State& s) {
-    if (!s.vs || !s.consts || !s.fetch) return;
+// its textures made, up to date and readable. False when a target of its changes form first, which only a range's
+// first draw's can
+bool VulkanBackend::Prepare(const State& s, bool first) {
+    if (!s.vs || !s.consts || !s.fetch) return true;
     static const ShaderInfo kNoPixelShader;
     std::array<uint32_t, 10> regs;
     for (uint32_t i = 0; i < 6; i++) regs[i] = s.Reg(kRbSurfaceInfo + i);
@@ -4103,6 +4108,7 @@ void VulkanBackend::Prepare(const State& s) {
     if (!targets_prepared_ || regs != prepared_regs_) {
         Bound bound;
         prepared_open_ = {};
+        if (HoldForms(s, first) && !first) return false;
         if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
         BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, bound, false);
         prepared_regs_ = regs;
@@ -4125,6 +4131,7 @@ void VulkanBackend::Prepare(const State& s) {
             p.half = resolve && resolve->faces == 1 && xenos::ReadsHalfBits(fetch, resolve->format);
         }
     }
+    return true;
 }
 
 // the draw leaves depth bytes in its colour target, once Prepare readied it (DepthBytesDrawn)
@@ -4240,7 +4247,12 @@ void VulkanBackend::DrawBatch(size_t count, const DrawSource& get, const DrawFin
     for (size_t i = 0; i < count; i++) {
         get(i, batch_[i].first, batch_[i].second);
         const State& s = *batch_[i].first;
-        Prepare(s);
+        if (!Prepare(s, i == first)) {
+            DrawRange(first, i, finish, exports ? Open{} : open);
+            first = i;
+            open = {};
+            Prepare(s, true);
+        }
         // memory exports take sets the lanes don't have: the draws from the first on stay on this thread
         exports |= (s.vs && s.vs->info.memexport) || (s.ps && s.ps->info.memexport);
         if (exports || !prepared_open_.Any()) continue;
@@ -4267,6 +4279,8 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
+    if (OnRenderThread()) HoldForms(s, true);  // Prepare did a batch's
+    L().exporting = s.vs->info.memexport || (s.ps && s.ps->info.memexport);
     DrawEnd draw_end{hooks_};
     DrawArgs edited;
     if (hooks_) {
@@ -4574,6 +4588,7 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         dst.soft = from->draws && from->soft_draws == from->draws;
         from->draws = 0;
         from->soft_draws = 0;
+        HoldForm(*from, false);
         if (dst.img.image) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.img.image && hooks_) hooks_->Resolved(*this, s, *src, r);
         auto read = cpu_reads_.find(r.dst_base);

@@ -130,9 +130,23 @@ inline uint32_t PictureTexelBytes(DXGI_FORMAT f) {
     }
 }
 
-// a target copied texel by texel. PLANE 0 colour, its samples averaged, 1 depth and 2 stencil, the first sample's
+// a target copied texel by texel. PLANE 0 colour, its samples averaged, 1 depth and 2 stencil, the first sample's,
+// 3 and 4 colour from the console's gamma bytes to sRGB and back
+enum Plane : uint32_t { kColourPlane, kDepthPlane, kStencilPlane, kToSrgbPlane, kToBytesPlane, kPlanes };
 inline constexpr const char* kPlaneHlsl = R"(
 cbuffer P : register(b1) { uint samples; };
+// the console's curve: four straight pieces between 8 bits and 10 of linear colour
+float4 Form(float4 c) {
+#if PLANE == 3
+    float3 g = c.rgb * 255;
+    float3 l = max(max(g, 2 * g - 64), max(4 * g - 256, 8 * g - 1024)) / 1023;
+    c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, 12.92 * l, step(l, 0.0031308));
+#elif PLANE == 4
+    float3 l = lerp(pow((c.rgb + 0.055) / 1.055, 2.4), c.rgb / 12.92, step(c.rgb, 0.04045)) * 1023;
+    c.rgb = saturate(min(min(l, 32 + l / 2), min(64 + l / 4, 128 + l / 8)) / 255);
+#endif
+    return c;
+}
 #if PLANE == 2
 #define TEXEL uint2
 #else
@@ -153,9 +167,9 @@ float4 psmain(float4 p : SV_Position) : SV_Target {
 #if PLANE == 2
     return LOAD(0).g / 255.0;
 #else
-    float4 c = LOAD(0);
-#if MS && PLANE == 0
-    for (uint i = 1; i < samples; i++) c += LOAD(i);
+    float4 c = Form(LOAD(0));
+#if MS && PLANE != 1
+    for (uint i = 1; i < samples; i++) c += Form(LOAD(i));
     c /= samples;
 #endif
     return c;
@@ -168,41 +182,75 @@ class PassContext : public RenderContext {
 public:
     Picture* ReadTarget(TargetBase& t) override { return t.samples > 1 ? CopyTarget(t) : Lend(t, false); }
     Picture* CopyTarget(TargetBase& t) override {
-        return CopyPlane(t, t.copy, t.depth ? DXGI_FORMAT_R32_FLOAT : t.fmt, false);
+        return t.depth ? CopyPlane(t, t.copy, DXGI_FORMAT_R32_FLOAT, kDepthPlane)
+                       : CopyPlane(t, t.copy, t.fmt, kColourPlane);
     }
     Picture* ReadStencil(TargetBase& t) override {
-        return t.depth ? CopyPlane(t, t.stencil, DXGI_FORMAT_R8_UNORM, true) : nullptr;
+        return t.depth ? CopyPlane(t, t.stencil, DXGI_FORMAT_R8_UNORM, kStencilPlane) : nullptr;
     }
 
 protected:
     // the target's own image as passes read it, by sample when multisampled, until the present
     virtual Picture* Lend(TargetBase& t, bool stencil) = 0;
 
+    // colour target i of s
+    virtual TargetBase* DrawnTarget(const State&, uint32_t /*i*/) { return nullptr; }
+
+    // the 8888 targets s draws into brought to the form it draws them in, before it binds anything; without convert
+    // only whether one is held in the other
+    bool HoldForms(const State& s, bool convert) {
+        bool other = false;
+        for (uint32_t i = 0; s.ps && i < 4; i++) {
+            gamma_drawn_ = gamma_drawn_ || GammaInfo(s, i);
+            bool drawn = (s.ps->info.exports >> i & 1) && (s.Reg(kRbColorMask) >> (4 * i) & 0xF);
+            TargetBase* t = gamma_drawn_ && drawn ? DrawnTarget(s, i) : nullptr;
+            if (!t || t->gamma == GammaForm(s, i, *t)) continue;
+            other = true;
+            if (convert) HoldForm(*t, !t->gamma);
+        }
+        return other;
+    }
+
+    // t as sRGB for blends in the gamma form, or as the console's bytes for everything else. A multisampled one's
+    // samples are averaged
+    void HoldForm(TargetBase& t, bool gamma) {
+        if (t.gamma == gamma) return;
+        const Picture* form = CopyPlane(t, t.copy, t.fmt, gamma ? kToSrgbPlane : kToBytesPlane);
+        // clears held for it land in the form it had, above
+        t.gamma = gamma;
+        if (!form) return;
+        PassInfo back;
+        back.hlsl = PlaneHlsl(kColourPlane, false);
+        back.in[0] = form;
+        RunPass(back, t);
+    }
+
 private:
-    static const char* PlaneHlsl(const TargetBase& t, bool stencil) {
-        static const std::array<std::string, 6> kSources = [] {
-            std::array<std::string, 6> s;
+    static const char* PlaneHlsl(Plane plane, bool multisampled) {
+        static const std::array<std::string, kPlanes * 2> kSources = [] {
+            std::array<std::string, kPlanes * 2> s;
             for (uint32_t i = 0; i < s.size(); i++) {
                 s[i] = "#define MS " + std::to_string(i & 1) + "\n#define PLANE " + std::to_string(i >> 1) + "\n" +
                        kPlaneHlsl;
             }
             return s;
         }();
-        uint32_t plane = stencil ? 2 : uint32_t(t.depth);
-        return kSources[plane << 1 | uint32_t(t.samples > 1)].c_str();
+        return kSources[plane << 1 | uint32_t(multisampled)].c_str();
     }
 
-    Picture* CopyPlane(TargetBase& t, Picture*& copy, DXGI_FORMAT fmt, bool stencil) {
+    Picture* CopyPlane(TargetBase& t, Picture*& copy, DXGI_FORMAT fmt, Plane plane) {
         if (!copy) copy = MakePicture(t.w, t.h, fmt);
-        Picture* from = copy ? Lend(t, stencil) : nullptr;
+        Picture* from = copy ? Lend(t, plane == kStencilPlane) : nullptr;
         if (!from) return nullptr;
         PassInfo p;
-        p.hlsl = PlaneHlsl(t, stencil);
+        p.hlsl = PlaneHlsl(plane, t.samples > 1);
         p.in[0] = from;
         p.constants = &t.samples;
         p.bytes = sizeof(t.samples);
         return RunPass(p, *copy) ? copy : nullptr;
     }
+
+    bool gamma_drawn_ = false;  // titles without the gamma form look nothing up
 };
 
 }  // namespace gpu

@@ -1019,6 +1019,7 @@ private:
                                        const D3D12_CLEAR_VALUE* clear);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
+    TargetBase* DrawnTarget(const State& s, uint32_t i) override { return ColorTarget(s, i, TargetHeight(s)); }
     Target* DepthTarget(const State& s, uint32_t height);
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const D3D12_RECT* rects,
@@ -1034,7 +1035,7 @@ private:
     ID3D12PipelineState* FindPipeline(const PipelineKey& k, const Variant& vs, const Variant* ps);
     ComPtr<ID3D12PipelineState> MakePipeline(const BuiltPipeline& b) const;
     void TakeBuilt();
-    bool Async() const { return app::Get().async_shaders && !cap_; }
+    bool Async() const { return app::Get().async_shaders && !cap_ && !L().exporting; }
     void FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
     Target* DrawnAs1x(const Target& src);
     bool PutsDepthBytes(const State& s);
@@ -1376,6 +1377,7 @@ private:
             FetchLayouts layouts;
             Variant* variant = nullptr;
         } variants[2];
+        bool exporting = false;  // the draw writes guest memory the title reads back: it waits for its shaders
         FetchLayouts draw_layouts;  // the draw's, kept from draw to draw for its memory
         uint32_t draw_samplers[2][kPsTextures] = {};  // BindViews' sampler slots, vertex then pixel
         ResolveShift draw_resolves[2];  // BindViews' resolves, vertex then pixel
@@ -1410,7 +1412,7 @@ private:
     UploadChunks& LaneRing() const { return L().rings[frame_ % kFrames]; }
     void Rebind();
     void RecycleLanes();
-    void Prepare(const State& s);
+    bool Prepare(const State& s, bool first);
     void PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
     void RecordLane(Lane& lane, size_t base, size_t first, size_t end, const DrawFinish& finish);
     size_t DrawOnLanes(size_t first, size_t left, const DrawSource& get, const DrawFinish& finish);
@@ -2046,6 +2048,7 @@ Target* D3D12Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     }
     // a grown target keeps what was drawn
     if (old.res && t.samples == 1 && old.fmt == t.fmt && old.scale == t.scale) {
+        t.gamma = old.gamma;
         Transition(old.res.Get(), old.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_TEXTURE_COPY_LOCATION dst{t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
@@ -2173,7 +2176,7 @@ void D3D12Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
         t.written = steps_;
         t.depth_bytes = 0;
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
+        float held[4] = {ClearValue(t, color[0]), ClearValue(t, color[1]), ClearValue(t, color[2]), color[3]};
         L().cl->ClearRenderTargetView(Rtv(t.view), held, count, rects);
     }
 }
@@ -2320,6 +2323,7 @@ Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, const 
         last.opt = opt;
         last.layouts = layouts;
     }
+    while (lane.exporting && last.variant->building.load(std::memory_order_acquire)) std::this_thread::yield();
     if (last.variant->building.load(std::memory_order_acquire)) {
         Want(last.variant->wanted);
         return nullptr;
@@ -3863,9 +3867,10 @@ void D3D12Backend::RecycleLanes() {
     views_used_[f] = 0;
 }
 
-// a batch draw's targets made, cleared and drawable, its textures uploaded and readable, its samplers made
-void D3D12Backend::Prepare(const State& s) {
-    if (!s.vs || !s.consts || !s.fetch) return;
+// a batch draw's targets made, cleared and drawable, its textures uploaded and readable, its samplers made. False when
+// one of its targets changes form first, which only the first draw's can
+bool D3D12Backend::Prepare(const State& s, bool first) {
+    if (!s.vs || !s.consts || !s.fetch) return true;
     static const ShaderInfo kNoPixelShader;
     // surface, colour and depth infos, then what else picks and sizes the targets
     constexpr uint32_t kTargetInfos = 6;
@@ -3880,6 +3885,7 @@ void D3D12Backend::Prepare(const State& s) {
     if (!targets_prepared_ || regs != prepared_targets_) {
         PipelineKey k;
         Bound b;
+        if (HoldForms(s, first) && !first) return false;
         if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
         BindTargets(s, s.ps ? s.ps->info : kNoPixelShader, k, b);
         prepared_targets_ = regs;
@@ -3887,6 +3893,7 @@ void D3D12Backend::Prepare(const State& s) {
     }
     PrepareTextures(s, s.vs->info, ShaderStage::Vertex, kVsTextures);
     if (s.ps) PrepareTextures(s, s.ps->info, ShaderStage::Pixel, kPsTextures);
+    return true;
 }
 
 void D3D12Backend::PrepareTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots) {
@@ -3991,7 +3998,10 @@ size_t D3D12Backend::DrawOnLanes(size_t first, size_t left, const DrawSource& ge
     ClearPrepared();
     for (size_t i = 0; i < count; i++) {
         get(first + i, batch_[i].first, batch_[i].second);
-        Prepare(*batch_[i].first);
+        if (!Prepare(*batch_[i].first, i == 0)) {
+            count = i;
+            break;
+        }
         // the next batch readies the depth target it fills
         if (PutsDepthBytes(*batch_[i].first)) count = i + 1;
     }
@@ -4040,6 +4050,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     // a cull of both faces draws nothing
     if (Bits(s.Reg(kPaSuScModeCntl), 0, 2) == 3) return skip("both faces culled");
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) PutDepth(s);
+    if (OnRenderThread()) HoldForms(s, true);  // Prepare did a batch's
+    L().exporting = s.vs->info.memexport || (s.ps && s.ps->info.memexport);
     DrawEnd draw_end{hooks_};
     DrawArgs edited;
     if (hooks_) {
@@ -4404,6 +4416,7 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         dst.soft = from->draws && from->soft_draws == from->draws;
         from->draws = 0;
         from->soft_draws = 0;
+        HoldForm(*from, false);
         if (dst.res) CopyResolve(*from, dst, r, halved != nullptr);
         if (dst.depth && r.dst_faces == 1 && r.dst_levels == 1 && byte_reads_.contains(r.dst_base)) {
             Resolved& bytes = EnsureDepthBytes(key, w, h, from->scale);

@@ -41,15 +41,20 @@ struct TargetBase {
     uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
     // channels a depth target's bytes were drawn to, for the depth target at its place: red is stencil, the rest depth
     uint32_t depth_bytes = 0;
+    bool gamma = false;          // an 8888 target holding sRGB for the gamma form's blends, not the console's bytes
     Picture* copy = nullptr;     // RenderContext::CopyTarget's
     Picture* stencil = nullptr;  // RenderContext::ReadStencil's
 };
 
 constexpr uint32_t kColor8888Gamma = 1;  // RB_COLOR_INFO format, the bytes of 8888's
 
-// s binds t as colour target i in the gamma form of 8888: draws write it encoded and blend it linear
+// s has colour target i in the gamma form of 8888
+bool GammaInfo(const State& s, uint32_t i);
+// s binds t as colour target i in that form: draws write it encoded and blend it linear
 bool GammaForm(const State& s, uint32_t i, const TargetBase& t);
-// color as t holds it when s clears it as colour target i
+// color as the console's bytes when s clears t as colour target i
 void HeldColor(const State& s, uint32_t i, const TargetBase& t, const float color[4], float held[4]);
+// a red, green or blue of those bytes as t holds it
+float ClearValue(const TargetBase& t, float v);
 
 }  // namespace gpu

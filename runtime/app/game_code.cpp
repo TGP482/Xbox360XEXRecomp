@@ -1075,9 +1075,14 @@ void PrepareShaders(const GameFiles& game) {
     gpu::ShaderTarget target = r == Renderer::Vulkan  ? gpu::ShaderTarget::Spirv
                                : r == Renderer::D3D11 ? gpu::ShaderTarget::Dxbc
                                                       : gpu::ShaderTarget::Dxil;
-    if (!*gpu::kPipelines || gpu::RecipesDone(target)) return;
+    bool own_list = gpu::g_list_shaders != nullptr;
+    if ((!*gpu::kPipelines && !own_list) || gpu::RecipesDone(target)) return;
     int64_t start = NowMs();
-    gpu::RecipeSet set = gpu::TranslateRecipes(target, gpu::Barycentrics(r), ReadGameShaders(game));
+    gpu::GameShaders shaders = ReadGameShaders(game);
+    gpu::RecipeSet set;
+    set.target = target;
+    if (own_list) gpu::g_list_shaders(shaders, set);
+    else set = gpu::TranslateRecipes(target, gpu::Barycentrics(r), shaders);
     if (set.built.empty()) {
         gpu::SetRecipesDone(target);
         return;
@@ -1115,7 +1120,8 @@ void PrepareShaders(const GameFiles& game) {
     LOGR("Shaders: %zu of %zu built (%zu failed) on %u threads in %lld ms", g_shaders.done.load(), set.built.size(),
          g_shaders.failed.load(), count, static_cast<long long>(NowMs() - start));
     if (!g_shaders.cancel) gpu::SetRecipesDone(target);
-    gpu::HandOver(std::move(set));
+    // the others find the shaders in the cache
+    if (!own_list && target != gpu::ShaderTarget::Dxbc) gpu::HandOver(std::move(set));
 }
 
 int Choose(const wchar_t* heading, const std::vector<std::wstring>& choices) {

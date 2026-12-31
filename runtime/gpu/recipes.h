@@ -74,6 +74,9 @@ struct RecipeSet {
 bool RecipesDone(ShaderTarget target);
 void SetRecipesDone(ShaderTarget target);
 RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders);
+// a game with renderers of its own: adds the shaders its own list draws with to set.built, for set.target, in place of
+// pipelines.txt. Set before main
+inline void (*g_list_shaders)(const GameShaders& shaders, RecipeSet& set) = nullptr;
 // from the start to the renderer, which makes the pipelines; an empty set for another target
 void HandOver(RecipeSet set);
 RecipeSet TakeRecipes(ShaderTarget target);

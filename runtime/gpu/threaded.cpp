@@ -105,6 +105,7 @@ struct Command {
     uint32_t id = 0;     // Hook
     uint32_t* where = nullptr;  // Signal
     uint32_t value = 0;
+    bool lands = false;  // Signal: draws before it exported memory the title reads without a lock
     std::function<void(Backend&, uint64_t)> job;
     std::shared_ptr<Gate> gate;  // Job: opens before it runs, null for none
 };
@@ -440,7 +441,10 @@ public:
         recorded_banks_.Record(s, *c, consts, fetches);
         CopyDraw(a, vs.fetches.size(), vs.fetch_anywhere, *c);
         ExportStream e = FindExportStream(s);
-        if (e.count) exports_.insert(e.base);
+        if (e.count) {
+            exports_.insert(e.base);
+            exported_ = exported_ || !locked_exports_.contains(e.base);
+        }
         Push(std::move(c));
     }
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
@@ -495,7 +499,8 @@ public:
         if (GateShut()) return;
         if (g_calls) g_calls.Add("cpu waits for the memory exports at %08X", base);
         exports_.clear();
-        Run([base](Backend& b, uint64_t) { b.ReadExports(base); });
+        locked_exports_.insert(base);
+        Run([this](Backend&, uint64_t) { LandExports(); });
         WaitForRan(recorded_);
     }
     void Present(const uint32_t front[6]) override {
@@ -580,6 +585,7 @@ public:
         std::unique_ptr<Command> c = New(Op::Signal);
         c->where = where;
         c->value = value;
+        c->lands = std::exchange(exported_, false);
         {
             std::lock_guard lock(queue_lock_);
             signal_where_ = where;
@@ -635,10 +641,17 @@ public:
         bool more = false;
         Flush();
         {
-            std::lock_guard lock(queue_lock_);
+            std::unique_lock lock(queue_lock_);
             if (!signal_where_) return false;
             if (SignalShut()) return true;
             auto signal = std::find_if(queue_.begin(), queue_.end(), IsSignal);
+            if (signal != queue_.end() && (*signal)->lands) {
+                more = std::any_of(std::next(signal), queue_.end(), IsSignal);
+                uint64_t seq = (*signal)->seq;
+                lock.unlock();
+                WaitForRan(seq);  // it passes once the exports are in memory
+                return more;
+            }
             uint64_t job = 0;
             for (auto it = queue_.begin(); it != signal; ++it) {
                 Command& c = **it;
@@ -885,6 +898,7 @@ private:
                 break;
             case Op::Poll: Answer({c.query, c.ended}); break;
             case Op::Signal:
+                if (c.lands) LandExports();
                 fences_.fetch_add(1, std::memory_order_release);
                 PassFence(c.where, c.value);
                 break;
@@ -899,6 +913,34 @@ private:
                 c.job = nullptr;  // what it holds is the title's again
                 break;
         }
+    }
+
+    // what the draws exported into guest memory, where the console's GPU has it by now
+    void LandExports() {
+        inner_->ReadExports(0);
+        exported_ranges_.clear();
+    }
+
+    // one of the draw's streams is memory a draw before it exported
+    bool ReadsExported(const Command& c) const {
+        if (exported_ranges_.empty()) return false;
+        return std::any_of(c.streams.begin(), c.streams.end(), [&](const StreamFetch& f) {
+            uintptr_t at = reinterpret_cast<uintptr_t>(f.data) - reinterpret_cast<uintptr_t>(mem::Base());
+            if (!f.data || at > UINT32_MAX) return false;
+            uint64_t first = mem::PhysicalFromVirtual(uint32_t(at));
+            uint64_t end = first + f.size - f.first;
+            return std::any_of(exported_ranges_.begin(), exported_ranges_.end(),
+                               [&](const auto& r) { return first < r.second && r.first < end; });
+        });
+    }
+
+    // state_'s export stream, for ReadsExported
+    void NoteExports() {
+        ExportStream e = FindExportStream(state_);
+        if (!e.count) return;
+        std::pair<uint64_t, uint64_t> range{e.base, uint64_t(e.base) + uint64_t(e.count) * e.bytes};
+        bool noted = std::find(exported_ranges_.begin(), exported_ranges_.end(), range) != exported_ranges_.end();
+        if (!noted) exported_ranges_.push_back(range);
     }
 
     // a draw with the state it runs in, kept for the renderer to record with the draws around it; of the float
@@ -999,14 +1041,20 @@ private:
             }
             // draws in a row go to the renderer together, the rest in order between them
             for (std::unique_ptr<Command>& c : batch) {
+                if (c->op == Op::Draw && ReadsExported(*c)) {
+                    DrawKept();
+                    LandExports();
+                }
                 if (c->op == Op::Draw && gather && kept_count_ < kBatchDraws) {
                     if (c->banks) ApplyBanks(*c);
                     c->draw.fences = fences_.load(std::memory_order_acquire);
                     Keep(*c);
+                    NoteExports();
                     continue;
                 }
                 DrawKept();
                 Execute(*c);
+                if (c->op == Op::Draw) NoteExports();
                 ran_.store(c->seq, std::memory_order_release);
                 // Stop frees the renderer as soon as its job has run
                 if (c->op != Op::Job) gather = inner_->BatchesDraws();
@@ -1036,7 +1084,8 @@ private:
         while (more()) {
             std::unique_ptr<Command>& c = batch.emplace_back(std::move(queue_.front()));
             queue_.pop_front();
-            if ((c->op == Op::Draw && c->draw.fenced) || c->op == Op::Job) reading_ = c->seq;
+            bool lands = c->op == Op::Signal && c->lands;
+            if ((c->op == Op::Draw && c->draw.fenced) || c->op == Op::Job || lands) reading_ = c->seq;
             if (c->op == Op::Present) break;
         }
     }
@@ -1071,6 +1120,7 @@ private:
     std::vector<Kept> kept_ = std::vector<Kept>(kBatchDraws);
     size_t kept_count_ = 0;
     uint64_t kept_last_ = 0;  // seq of the last kept draw
+    std::vector<std::pair<uint64_t, uint64_t>> exported_ranges_;  // physical, not in guest memory yet
     std::vector<EndedQuery> unanswered_;  // the render thread's
     std::thread thread_;
     std::mutex queue_lock_;  // the rest below
@@ -1086,6 +1136,8 @@ private:
     ResolveArgs resolve_;  // the last one recorded, and its command
     uint64_t resolve_seq_ = 0;
     std::unordered_set<uint32_t> exports_;  // where draws exported memory the title has not read yet
+    std::unordered_set<uint32_t> locked_exports_;  // of these, what the title locked before
+    bool exported_ = false;  // since the last Signal, to memory it never locked
     uint64_t ended_[kQuerySlots] = {};  // the command that ends each query
     uint64_t answered_[kQuerySlots];    // the EndQuery each answer is for
     uint32_t answers_[kQuerySlots] = {};

@@ -45,4 +45,11 @@ struct TargetBase {
     Picture* stencil = nullptr;  // RenderContext::ReadStencil's
 };
 
+constexpr uint32_t kColor8888Gamma = 1;  // RB_COLOR_INFO format, the bytes of 8888's
+
+// s binds t as colour target i in the gamma form of 8888: draws write it encoded and blend it linear
+bool GammaForm(const State& s, uint32_t i, const TargetBase& t);
+// color as t holds it when s clears it as colour target i
+void HeldColor(const State& s, uint32_t i, const TargetBase& t, const float color[4], float held[4]);
+
 }  // namespace gpu

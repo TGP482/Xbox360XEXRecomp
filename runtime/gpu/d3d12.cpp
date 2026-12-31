@@ -126,6 +126,7 @@ constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the frame before HDR10 encodes it
 constexpr uint32_t kOutRtv = kNullRtv + 1;  // HDR10's frame and overlay targets
 constexpr uint32_t kOutTargets = 2;
+constexpr uint32_t kGammaRtv = kOutRtv + kOutTargets;  // the gamma view of the 8888 target in each of the first slots
 
 enum : uint32_t {
     kRootVsConsts,
@@ -434,7 +435,6 @@ struct Exports {
     ExportStream stream;
     ComPtr<ID3D12Resource> buffer;
     uint8_t* map = nullptr;
-    bool pending = false;  // drawn to since its elements went to guest memory
 };
 
 // everything a pipeline depends on beyond the root signature
@@ -1250,8 +1250,9 @@ private:
     uint64_t steps_ = 0;  // clears and resolves so far
     std::atomic<bool> depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::mutex exports_lock_;  // the next two, as lanes draw side by side
-    std::unordered_map<uint32_t, Exports> exports_;  // by address
+    std::unordered_map<uint32_t, Exports> exports_;  // by address, drawn to and not in guest memory yet
     std::vector<ComPtr<ID3D12Resource>> outgrown_exports_;
+    std::vector<Exports> spare_exports_;  // read, for the next streams
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> resolve_pipelines_;
@@ -1553,7 +1554,7 @@ void D3D12Backend::CreateHeaps() {
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
         for (uint32_t i = 0; i < kSamplerCount; i++) dev_->CreateSampler(&fill, {cpu.ptr + SIZE_T(i) * sampler_inc_});
     }
-    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kOutRtv + kOutTargets, false, rtv_heap_);
+    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kGammaRtv + kRtvCount, false, rtv_heap_);
     dsv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPsTextures + kFrames, false, copy_heap_);
@@ -2036,6 +2037,10 @@ Target* D3D12Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
         rv.Format = t.fmt;
         rv.ViewDimension = t.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
         dev_->CreateRenderTargetView(t.res.Get(), &rv, Rtv(t.view));
+        if (resource == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            dev_->CreateRenderTargetView(t.res.Get(), &rv, Rtv(kGammaRtv + t.view));
+        }
         float black[4] = {};
         L().cl->ClearRenderTargetView(Rtv(t.view), black, 0, nullptr);
     }
@@ -2116,6 +2121,7 @@ bool RawResolve(const State& s, const ResolveArgs& r, const Target& src) {
 Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
+    if (sf.format == kColor8888Gamma) sf.format = 0;  // one target, drawn through a view of either form
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
@@ -3263,12 +3269,13 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
         Transition(t->res.Get(), t->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!b.rt) b.rt = t;
         b.color[i] = t;
-        k.rt_formats[i] = t->fmt;
+        bool gamma = GammaForm(s, i, *t);
+        k.rt_formats[i] = gamma ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : t->fmt;
         while (count < i) {
             k.rt_formats[count] = kNullRtvFormat;
             rtv[count++] = Rtv(kNullRtv);
         }
-        rtv[count++] = Rtv(t->view);
+        rtv[count++] = Rtv(gamma ? kGammaRtv + t->view : t->view);
     }
     Target* ds = nullptr;
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) {
@@ -4241,6 +4248,15 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::ExportBuffer(const State& s) {
     Exports& x = exports_[e.base];
     if (x.buffer && x.buffer->GetDesc().Width < e.Bytes()) outgrown_exports_.push_back(std::move(x.buffer));
     if (!x.buffer) {
+        auto fits = std::find_if(spare_exports_.begin(), spare_exports_.end(), [&](const Exports& spare) {
+            return spare.buffer->GetDesc().Width >= e.Bytes();
+        });
+        if (fits != spare_exports_.end()) {
+            x = std::move(*fits);
+            spare_exports_.erase(fits);
+        }
+    }
+    if (!x.buffer) {
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
         D3D12_RESOURCE_DESC bd = BufferDesc(std::max<uint64_t>(std::bit_ceil(e.Bytes()), 1 << 16));
         bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -4254,20 +4270,21 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Backend::ExportBuffer(const State& s) {
         std::memset(x.map, kExportUnwritten, size_t(bd.Width));
     }
     x.stream = e;
-    x.pending = true;
     return x.buffer->GetGPUVirtualAddress();
 }
 
 void D3D12Backend::ReadExports(uint32_t) {
+    if (exports_.empty()) return;
     Kick();
     WaitFence(fence_value_);
     for (auto& [base, x] : exports_) {
-        if (!x.pending) continue;
+        if (!x.buffer) continue;
         uint32_t written = PackExports(x.stream, x.map);
         if (cap_) CapExports(cap_, cap_i_++, x.stream, written);
         std::memset(x.map, kExportUnwritten, x.stream.Bytes());
-        x.pending = false;
+        spare_exports_.push_back(std::move(x));
     }
+    exports_.clear();
     outgrown_exports_.clear();
 }
 
@@ -4290,19 +4307,21 @@ void D3D12Backend::Clear(const State& s, uint32_t flags, const float color[4], f
                      color[0], color[1], color[2], color[3], z, stencil, r.x1, r.y1, r.x2, r.y2);
         CapState(s);
     }
-    auto clear = [&](Target* t, uint32_t which) {
+    auto clear = [&](Target* t, uint32_t which, uint32_t i) {
         if (!t) return;
         if (cap_ && !t->depth) CapStep(t);
+        float held[4];
+        HeldColor(s, i, *t, color, held);
         D3D12_RECT host = HostRect(r, t->scale);
-        ClearTarget(*t, which, color, z, uint8_t(stencil), whole ? nullptr : &host, whole ? 0 : 1);
-        if (whole) ClearSpan(*t, which, color, z, uint8_t(stencil));
+        ClearTarget(*t, which, held, z, uint8_t(stencil), whole ? nullptr : &host, whole ? 0 : 1);
+        if (whole) ClearSpan(*t, which, held, z, uint8_t(stencil));
     };
     for (uint32_t i = 0; i < 4; i++) {
-        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
+        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i, i);
     }
     if (!(flags & (kClearZ | kClearStencil))) return;
     PutDepth(s);
-    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil), 0);
 }
 
 // integer formats the host holds as floats, the value an integer fetch reads
@@ -4404,8 +4423,10 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
         bool whole = c.x1 <= 0 && c.y1 <= 0 && c.x2 >= int32_t(TargetWidth(s)) && c.y2 >= int32_t(height);
         D3D12_RECT host = HostRect(c, src->scale);
         uint8_t stencil = uint8_t(r.clear_stencil);
-        ClearTarget(*src, r.clear, r.clear_color, r.clear_z, stencil, whole ? nullptr : &host, whole ? 0 : 1);
-        if (whole) ClearSpan(*src, r.clear, r.clear_color, r.clear_z, stencil);
+        float held[4];
+        HeldColor(s, r.source < 4 ? r.source : 0, *src, r.clear_color, held);
+        ClearTarget(*src, r.clear, held, r.clear_z, stencil, whole ? nullptr : &host, whole ? 0 : 1);
+        if (whole) ClearSpan(*src, r.clear, held, r.clear_z, stencil);
     }
 }
 

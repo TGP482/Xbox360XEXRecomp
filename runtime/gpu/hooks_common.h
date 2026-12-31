@@ -35,7 +35,9 @@ TargetBase* FindTargetIn(M& targets, RenderHooks& hooks, const Edram& e, bool de
     if (!hooks.TargetKey(e, depth, key)) return nullptr;
     for (auto& [map_key, t] : targets) {
         const Edram& at = t.surface;
-        bool same = at.base == e.base && at.format == e.format && at.samples == e.samples && at.pitch == e.pitch;
+        bool gamma = e.format == kColor8888Gamma && at.format == 0;
+        bool same = at.base == e.base && (at.format == e.format || gamma) && at.samples == e.samples &&
+                    at.pitch == e.pitch;
         if (same && t.depth == depth && t.key == key) return &t;
     }
     return nullptr;

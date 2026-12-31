@@ -542,7 +542,6 @@ struct CpuRead {
 struct Exports {
     ExportStream stream;
     Buffer buffer;
-    bool pending = false;  // drawn to since its elements went to guest memory
 };
 
 // a translation of the title's microcode for one set of options
@@ -970,7 +969,7 @@ private:
         return std::min(scale, float(max_size_) / float(std::max(w, h)));
     }
     bool MakeTargetImage(Target& t);
-    VkImageView TargetView(Target& t);
+    VkImageView TargetView(Target& t, bool gamma = false);
     void DropTargets();
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
     Target* DepthTarget(const State& s, uint32_t height);
@@ -1239,7 +1238,8 @@ private:
     uint64_t steps_ = 0;  // clears and resolves so far
     std::atomic<bool> depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
-    std::unordered_map<uint32_t, Exports> exports_;    // by address
+    std::unordered_map<uint32_t, Exports> exports_;    // by address, drawn to and not in guest memory yet
+    std::vector<Exports> spare_exports_;               // read, for the next streams
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
     std::vector<Variant*> moduled_;  // variants holding this device's modules
     std::shared_ptr<PipelineBuilds> builds_ = std::make_shared<PipelineBuilds>();
@@ -1434,6 +1434,7 @@ VulkanBackend::~VulkanBackend() {
             for (Buffer& b : read.staging) DestroyBuffer(b);
         }
         for (auto& [base, x] : exports_) DestroyBuffer(x.buffer);
+        for (Exports& x : spare_exports_) DestroyBuffer(x.buffer);
         DestroyBuffer(still_buffer_);
         for (auto& lane : lanes_) {
             for (Frame& f : lane->frames) {
@@ -2670,10 +2671,9 @@ bool VulkanBackend::MakeTargetImage(Target& t) {
     return true;
 }
 
-// a colour target's attachment, in its own format where that is the sRGB one of its pair
-VkImageView VulkanBackend::TargetView(Target& t) {
-    if (t.depth || t.attach_format == t.img.format) return t.img.attach;
-    return View(t.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle, t.attach_format);
+// a target's attachment, an 8888 one's as its gamma form when asked
+VkImageView VulkanBackend::TargetView(Target& t, bool gamma) {
+    return gamma ? View(t.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle, VK_FORMAT_R8G8B8A8_SRGB) : t.img.attach;
 }
 
 // want samples, fewer until the GPU has them for every target format; 0 is 1
@@ -2709,6 +2709,7 @@ void VulkanBackend::DropTargets() {
 Target* VulkanBackend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
+    if (sf.format == kColor8888Gamma) sf.format = 0;  // one target, drawn through a view of either form
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
@@ -2768,6 +2769,11 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
     int open = -1;
     for (uint32_t i = 0; i <= kColorSlots && L().rendering; i++) {
         if (L().open[i] == &t.img) open = int(i);
+    }
+    // the gamma form would encode the held colour again
+    if (open >= 0 && !t.depth && L().open_views[open] != TargetView(t)) {
+        EndRendering();
+        open = -1;
     }
     if (open < 0 && !rect) {
         Transition(t.img, kCopyDest);
@@ -3679,8 +3685,9 @@ bool VulkanBackend::BindTargets(const State& s, const ShaderInfo& ps, Bound& b, 
         if (!b.rt) b.rt = rts[i];
         b.color[i] = rts[i];
         colors[i] = &rts[i]->img;
-        views[i] = TargetView(*rts[i]);
-        b.colors[i] = rts[i]->attach_format;
+        bool gamma = GammaForm(s, i, *rts[i]);
+        views[i] = TargetView(*rts[i], gamma);
+        b.colors[i] = gamma ? VK_FORMAT_R8G8B8A8_SRGB : rts[i]->attach_format;
     }
     b.ds = ds;
     b.scale = b.rt ? b.rt->scale : ds->scale;
@@ -4444,6 +4451,14 @@ VkDescriptorSet VulkanBackend::ExportSet(const State& s) {
     ExportStream e = FindExportStream(s);
     if (!e.count) return VK_NULL_HANDLE;
     Exports& x = exports_[e.base];
+    if (!x.buffer.buffer) {
+        auto fits = std::find_if(spare_exports_.begin(), spare_exports_.end(),
+                                 [&](const Exports& spare) { return spare.buffer.size >= e.Bytes(); });
+        if (fits != spare_exports_.end()) {
+            x = *fits;
+            spare_exports_.erase(fits);
+        }
+    }
     if (x.buffer.size < e.Bytes()) {
         Retire(x.buffer);
         VkDeviceSize size = std::max<VkDeviceSize>(std::bit_ceil(e.Bytes()), 1 << 16);
@@ -4463,21 +4478,22 @@ VkDescriptorSet VulkanBackend::ExportSet(const State& s) {
     w.pBufferInfo = &info;
     vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
     x.stream = e;
-    x.pending = true;
     return set;
 }
 
 void VulkanBackend::ReadExports(uint32_t) {
+    if (exports_.empty()) return;
     HostBarrier();
     Submit(true);
     Begin();
     for (auto& [base, x] : exports_) {
-        if (!x.pending) continue;
+        if (!x.buffer.buffer) continue;
         uint32_t written = PackExports(x.stream, x.buffer.mem.map);
         if (cap_) CapExports(cap_, cap_i_++, x.stream, written);
         std::memset(x.buffer.mem.map, kExportUnwritten, x.stream.Bytes());
-        x.pending = false;
+        spare_exports_.push_back(x);
     }
+    exports_.clear();
 }
 
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
@@ -4499,19 +4515,21 @@ void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], 
                      color[0], color[1], color[2], color[3], z, stencil, r.x1, r.y1, r.x2, r.y2);
         CapState(cap_, s);
     }
-    auto clear = [&](Target* t, uint32_t which) {
+    auto clear = [&](Target* t, uint32_t which, uint32_t i) {
         if (!t) return;
         if (cap_ && !t->depth) CapStep(t);
+        float held[4];
+        HeldColor(s, i, *t, color, held);
         RECT host = HostRect(r, t->scale);
-        ClearTarget(*t, which, color, z, uint8_t(stencil), whole ? nullptr : &host);
-        if (whole) ClearSpan(*t, which, color, z, uint8_t(stencil));
+        ClearTarget(*t, which, held, z, uint8_t(stencil), whole ? nullptr : &host);
+        if (whole) ClearSpan(*t, which, held, z, uint8_t(stencil));
     };
     for (uint32_t i = 0; i < 4; i++) {
-        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
+        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i, i);
     }
     if (!(flags & (kClearZ | kClearStencil))) return;
     PutDepth(s);
-    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil), 0);
 }
 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
@@ -4570,8 +4588,10 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         bool whole = c.x1 <= 0 && c.y1 <= 0 && c.x2 >= int32_t(TargetWidth(s)) && c.y2 >= int32_t(height);
         RECT host = HostRect(c, src->scale);
         uint8_t stencil = uint8_t(r.clear_stencil);
-        ClearTarget(*src, r.clear, r.clear_color, r.clear_z, stencil, whole ? nullptr : &host);
-        if (whole) ClearSpan(*src, r.clear, r.clear_color, r.clear_z, stencil);
+        float held[4];
+        HeldColor(s, r.source < 4 ? r.source : 0, *src, r.clear_color, held);
+        ClearTarget(*src, r.clear, held, r.clear_z, stencil, whole ? nullptr : &host);
+        if (whole) ClearSpan(*src, r.clear, held, r.clear_z, stencil);
     }
 }
 

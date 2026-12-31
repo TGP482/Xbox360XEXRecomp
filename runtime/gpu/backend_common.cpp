@@ -138,6 +138,19 @@ Edram ColorSurface(const State& s, uint32_t i) {
     return {Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
 }
 
+bool GammaForm(const State& s, uint32_t i, const TargetBase& t) {
+    return t.fmt == DXGI_FORMAT_R8G8B8A8_UNORM && Bits(ColorInfo(s, i), 16, 4) == kColor8888Gamma;
+}
+
+void HeldColor(const State& s, uint32_t i, const TargetBase& t, const float color[4], float held[4]) {
+    std::copy_n(color, 4, held);
+    if (!GammaForm(s, i, t)) return;
+    for (uint32_t c = 0; c < 3; c++) {
+        float v = std::clamp(color[c], 0.0f, 1.0f);
+        held[c] = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+    }
+}
+
 Edram DepthSurface(const State& s) {
     uint32_t info = s.Reg(kRbDepthInfo);
     return {Bits(info, 0, 12), Bits(info, 16, 1), SurfaceSamples(s), SurfacePitch(s)};

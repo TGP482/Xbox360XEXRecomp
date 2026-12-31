@@ -170,6 +170,7 @@ uint32_t Swizzle(const xenos::TextureFetch& t) {
 struct Target : TargetBase {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11RenderTargetView> gamma_rtv;  // an 8888 target as its gamma form
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> srv;  // the whole target, by sample when multisampled; depth as its float
     // the hooks', made when asked for: a gamma target as linear colour, a depth target's stencil
@@ -269,7 +270,6 @@ struct Exports {
     ComPtr<ID3D11Buffer> buffer;
     ComPtr<ID3D11Buffer> staging;
     ComPtr<ID3D11UnorderedAccessView> view;
-    bool pending = false;  // drawn to since its elements went to guest memory
 };
 
 // a translation of the title's microcode for one set of options
@@ -763,7 +763,8 @@ private:
     uint64_t steps_ = 0;  // clears and resolves so far
     std::atomic<bool> depth_drawn_ = false;  // a draw left depth bytes in a colour target (TargetBase::depth_bytes)
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
-    std::unordered_map<uint32_t, Exports> exports_;    // by address
+    std::unordered_map<uint32_t, Exports> exports_;    // by address, drawn to and not in guest memory yet
+    std::vector<Exports> spare_exports_;               // read, for the next streams
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
     std::unordered_map<const Variant*, ComPtr<ID3D11PixelShader>> pixel_shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D11BlendState>> blend_states_;
@@ -1207,6 +1208,10 @@ void D3D11Backend::MakeTargetViews(Target& t) {
         rv.Format = t.fmt;
         rv.ViewDimension = ms ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
         dev_->CreateRenderTargetView(t.tex.Get(), &rv, &t.rtv);
+        if (t.fmt == DXGI_FORMAT_R8G8B8A8_UNORM && t.surface.format == 0) {
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            dev_->CreateRenderTargetView(t.tex.Get(), &rv, &t.gamma_rtv);
+        }
     }
     t.srv = MakeTargetSrv(t, t.depth ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ReadFormat(t));
 }
@@ -1249,6 +1254,7 @@ void D3D11Backend::DropTargets() {
 Target* D3D11Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
     Edram sf = ColorSurface(s, i);
     uint32_t width = TargetWidth(s);
+    if (sf.format == kColor8888Gamma) sf.format = 0;  // one target, drawn through a view of either form
     // the integer form of a float target the title made is that target: a title saves a float target by copying
     // its bytes out through the integer form and drawing them back
     if (sf.format == kColor2_10_10_10) {
@@ -1996,7 +2002,7 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
         t->written = steps_;
         if (!b.rt) b.rt = t;
         b.color[i] = t;
-        rtv[i] = t->rtv.Get();
+        rtv[i] = GammaForm(s, i, *t) ? t->gamma_rtv.Get() : t->rtv.Get();
         count = i + 1;
     }
     Target* ds = nullptr;
@@ -2632,8 +2638,18 @@ ID3D11UnorderedAccessView* D3D11Backend::ExportView(const State& s) {
     if (!e.count) return nullptr;
     Exports& x = exports_[e.base];
     D3D11_BUFFER_DESC bd{};
-    if (x.buffer) x.buffer->GetDesc(&bd);
-    if (bd.ByteWidth < e.Bytes()) {
+    auto holds = [&](const Exports& has) {
+        if (has.buffer) has.buffer->GetDesc(&bd);
+        return has.buffer && bd.ByteWidth >= e.Bytes();
+    };
+    if (!x.buffer) {
+        auto fits = std::find_if(spare_exports_.begin(), spare_exports_.end(), holds);
+        if (fits != spare_exports_.end()) {
+            x = std::move(*fits);
+            spare_exports_.erase(fits);
+        }
+    }
+    if (!holds(x)) {
         x = {};
         bd = {};
         bd.ByteWidth = UINT(std::max<size_t>(std::bit_ceil(e.Bytes()), 1 << 16));
@@ -2655,7 +2671,6 @@ ID3D11UnorderedAccessView* D3D11Backend::ExportView(const State& s) {
         C()->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
     }
     x.stream = e;
-    x.pending = true;
     return x.view.Get();
 }
 
@@ -2667,8 +2682,7 @@ void D3D11Backend::SetExports(ID3D11UnorderedAccessView* view) {
 
 void D3D11Backend::ReadExports(uint32_t) {
     for (auto& [base, x] : exports_) {
-        if (!x.pending) continue;
-        x.pending = false;
+        if (!x.buffer) continue;
         C()->CopyResource(x.staging.Get(), x.buffer.Get());
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(C()->Map(x.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) continue;
@@ -2677,7 +2691,9 @@ void D3D11Backend::ReadExports(uint32_t) {
         C()->Unmap(x.staging.Get(), 0);
         const UINT unwritten[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
         C()->ClearUnorderedAccessViewUint(x.view.Get(), unwritten);
+        spare_exports_.push_back(std::move(x));
     }
+    exports_.clear();
 }
 
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
@@ -2699,19 +2715,21 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
                      color[0], color[1], color[2], color[3], z, stencil, r.x1, r.y1, r.x2, r.y2);
         CapState(cap_, s);
     }
-    auto clear = [&](Target* t, uint32_t which) {
+    auto clear = [&](Target* t, uint32_t which, uint32_t i) {
         if (!t) return;
         if (cap_ && !t->depth) CapStep(t);
+        float held[4];
+        HeldColor(s, i, *t, color, held);
         RECT host = HostRect(r, t->scale);
-        ClearTarget(*t, which, color, z, uint8_t(stencil), whole ? nullptr : &host);
-        if (whole) ClearSpan(*t, which, color, z, uint8_t(stencil));
+        ClearTarget(*t, which, held, z, uint8_t(stencil), whole ? nullptr : &host);
+        if (whole) ClearSpan(*t, which, held, z, uint8_t(stencil));
     };
     for (uint32_t i = 0; i < 4; i++) {
-        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i);
+        if (flags >> i & 1) clear(ColorTarget(s, i, height), 1u << i, i);
     }
     if (!(flags & (kClearZ | kClearStencil))) return;
     PutDepth(s);
-    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil));
+    clear(DepthTarget(s, height), flags & (kClearZ | kClearStencil), 0);
 }
 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
@@ -2769,8 +2787,10 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         bool whole = c.x1 <= 0 && c.y1 <= 0 && c.x2 >= int32_t(TargetWidth(s)) && c.y2 >= int32_t(height);
         RECT host = HostRect(c, src->scale);
         uint8_t stencil = uint8_t(r.clear_stencil);
-        ClearTarget(*src, r.clear, r.clear_color, r.clear_z, stencil, whole ? nullptr : &host);
-        if (whole) ClearSpan(*src, r.clear, r.clear_color, r.clear_z, stencil);
+        float held[4];
+        HeldColor(s, r.source < 4 ? r.source : 0, *src, r.clear_color, held);
+        ClearTarget(*src, r.clear, held, r.clear_z, stencil, whole ? nullptr : &host);
+        if (whole) ClearSpan(*src, r.clear, held, r.clear_z, stencil);
     }
 }
 

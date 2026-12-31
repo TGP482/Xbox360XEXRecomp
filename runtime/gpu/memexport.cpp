@@ -81,7 +81,8 @@ ExportStream FindExportStream(const State& s) {
         if (!std::exchange(logged, true)) LOGR("shader: memory export format %u left out", e.format);
         return {};
     }
-    if (uint64_t(e.base) + uint64_t(e.count) * l.Bytes() > mem::kPhysicalSize) return {};
+    e.bytes = l.Bytes();
+    if (uint64_t(e.base) + uint64_t(e.count) * e.bytes > mem::kPhysicalSize) return {};
     return e;
 }
 

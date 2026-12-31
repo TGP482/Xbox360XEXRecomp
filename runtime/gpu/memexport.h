@@ -11,6 +11,7 @@ namespace gpu {
 struct ExportStream {
     uint32_t base = 0;    // physical address
     uint32_t count = 0;   // elements, 0 for no stream
+    uint32_t bytes = 0;   // of an element in guest memory
     uint32_t format = 0;  // xenos::TexFormat
     uint32_t number = 0;  // 0 unorm, 1 snorm, 2 uint, 3 sint
     uint32_t flip = 0;    // xor of a byte's address, the stream's endian swap

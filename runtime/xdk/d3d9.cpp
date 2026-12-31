@@ -2214,15 +2214,18 @@ namespace {
 constexpr uint32_t kAcquire = 0xB1;  // KfAcquireSpinLock
 constexpr uint32_t kRelease = 0xB4;  // KfReleaseSpinLock
 
-// (ordinal, first two arguments): a kernel export as the library calls it, its result
+// (ordinal, first two arguments): a kernel export as the library calls it, its result; the argument registers stay
 uint32_t CallExport(PPCContext& ctx, uint8_t* base, uint32_t ordinal, uint32_t a0, uint32_t a1) {
     kernel::ExportFn fn = kernel::FindExport(kernel::Library::Kernel, ordinal);
     if (!fn) return 0;
+    const uint64_t saved[] = {ctx.r[3], ctx.r[4], ctx.r[5]};
     ctx.r[3] = a0;
     ctx.r[4] = a1;
     ctx.r[5] = 0;
     fn(ctx, base);
-    return uint32_t(ctx.r[3]);
+    uint32_t result = uint32_t(ctx.r[3]);
+    std::copy(std::begin(saved), std::end(saved), &ctx.r[3]);
+    return result;
 }
 
 // the title's swap callback (7978 on) with {front buffer given, swaps, vertical blanks, blank last shown at, percent of

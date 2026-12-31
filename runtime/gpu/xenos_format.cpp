@@ -40,6 +40,43 @@ void DecodeSize(uint32_t dword2, TextureFetch& t) {
 
 // dword 0: signs, clamps, pitch, tiled; 1: format, endian, base; 2: size; 3: swizzle, exponent adjust, filters;
 // 4: mip range, LOD bias; 5: dimension, packed mips, mip address
+// what a texel of f holds
+static uint32_t Components(TexFormat f) {
+    using F = TexFormat;
+    switch (f) {
+        case F::k_8:
+        case F::k_8_A:
+        case F::k_8_B:
+        case F::k_8_INTERLACED:
+        case F::k_16:
+        case F::k_16_INTERLACED:
+        case F::k_16_EXPAND:
+        case F::k_16_FLOAT:
+        case F::k_32:
+        case F::k_32_FLOAT:
+        case F::k_24_8:
+        case F::k_24_8_FLOAT:
+        case F::k_DXT3A:
+        case F::k_DXT5A: return 1;
+        case F::k_8_8:
+        case F::k_16_16:
+        case F::k_16_16_EXPAND:
+        case F::k_16_16_FLOAT:
+        case F::k_32_32:
+        case F::k_32_32_FLOAT:
+        case F::k_DXN:
+        case F::k_CTX1: return 2;
+        case F::k_5_6_5:
+        case F::k_6_5_5:
+        case F::k_10_11_11:
+        case F::k_11_11_10:
+        case F::k_10_11_11_AS_16_16_16_16:
+        case F::k_11_11_10_AS_16_16_16_16:
+        case F::k_32_32_32_FLOAT: return 3;
+        default: return 4;
+    }
+}
+
 TextureFetch DecodeTextureFetch(const uint32_t d[6]) {
     TextureFetch t;
     for (uint32_t i = 0; i < 4; i++) t.sign[i] = Sign(Bits(d[0], 2 + i * 2, 2));
@@ -51,7 +88,12 @@ TextureFetch DecodeTextureFetch(const uint32_t d[6]) {
     t.base = Bits(d[1], 12, 20) << kPageShift;
     t.dimension = Dimension(Bits(d[5], 9, 2));
     DecodeSize(d[2], t);
-    for (uint32_t i = 0; i < 4; i++) t.swizzle[i] = uint8_t(Bits(d[3], 1 + i * 3, 3));
+    // a component the format lacks reads its last one
+    uint32_t last = Components(t.format) - 1;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t from = Bits(d[3], 1 + i * 3, 3);
+        t.swizzle[i] = uint8_t(from < 4 ? std::min(from, last) : from);
+    }
     t.exp_adjust = SignedBits(d[3], 13, 6);
     t.mag_filter = Bits(d[3], 19, 2);
     t.min_filter = Bits(d[3], 21, 2);

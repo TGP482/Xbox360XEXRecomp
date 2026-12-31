@@ -3,3 +3,6 @@
 .vs/
 .vscode/
 .idea/
+
+# folders xdk_check scans on this PC
+/tools/xdk_check/xdk_paths.toml

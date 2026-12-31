@@ -1,0 +1,7 @@
+# Folders xdk_check scans. Copy to xdk_paths.toml beside this file and edit, git ignores that one.
+# Relative to this file or absolute, * matches any part of a name. Every xex, DLL and arcade package below them is
+# scanned. The configs of the game repo a folder is in are compared too.
+paths = [
+    "../../../*XEXRecomp/assets",
+    "D:/Xbox 360 games",
+]

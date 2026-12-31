@@ -32,6 +32,7 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/compiler.h"
+#include "gpu/recipes.h"
 #include "gpu/xenos_format.h"
 #include "kernel/memory.h"
 #include "xdk/d3d9.h"
@@ -332,6 +333,15 @@ bool SameObject(const ShaderEntry& e, uint32_t object, bool vertex) {
     return e.code == R32(object + (vertex ? kVsCode : kPsCode)) && e.bound == BoundShader(object, vertex);
 }
 
+// a bound shader's fetches as compiled, which its object keeps for the next binding
+void FindFileCode(uint32_t object, ShaderEntry& e) {
+    constexpr uint32_t kKeepsFetches = 0x368;  // the container's place in the objects that keep them
+    constexpr uint32_t kFetches = 0x44;
+    constexpr size_t kMostFetches = 32;
+    if (kVsContainer != kKeepsFetches || e.elements.size() > kMostFetches) return;
+    gpu::FindFileCode(*e.shader, e.elements, ReadWords(object + kFetches, uint32_t(e.elements.size() * 3)));
+}
+
 // a shader object however the title made it
 void ReadObject(uint32_t object, bool vertex) {
     ShaderEntry e;
@@ -341,6 +351,8 @@ void ReadObject(uint32_t object, bool vertex) {
     uint32_t container = object + (vertex ? kVsContainer : kPsContainer);
     if (!ReadContainer(container, e.code, vertex, e)) {
         LOGR("d3d: %s shader object %08X not understood", vertex ? "vertex" : "pixel", object);
+    } else if (e.bound) {
+        FindFileCode(object, e);
     }
     g_shaders[object] = std::move(e);
 }

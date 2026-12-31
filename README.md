@@ -153,7 +153,7 @@ Signatures only store the length and hashes of each function, never any library 
 - **Direct3D 9** - Implements the Xbox 360's version of Direct3D 9. The game's shaders are translated to HLSL, and drawing runs on its own thread.
 - **Pipelines Known Ahead** - `config/pipelines.txt` lists the pipelines the game draws with, as shader hashes and render states. The first start builds them for the chosen renderer from the player's own copy of the game, behind a progress window, so nothing on the list is missing the first time it is drawn. Later starts read them from the `cache` folder like any other.
   - New pipelines are recorded in the `cache` folder as you play, and the next `build.bat` adds them to the list. It holds no game code and can be committed.
-  - `build.bat` searches the game for the files that hold its shaders, plain or gzipped and up to 64 MB, and lists them in `shader_files` under `[xex]` in `config/game.toml`. Change that list by hand if it misses one, or delete the line to search again.
+  - `build.bat` searches the game for the files that hold its shaders, plain, gzipped or zipped and up to 64 MB, and lists them in `shader_files` under `[xex]` in `config/game.toml`. Change that list by hand if it misses one, or delete the line to search again.
   - Shaders the game compiles itself are in no file, so they are built the first time they are drawn.
 - **Custom Rendering** - Your port can add its own passes, render targets and shader changes on every renderer through `gpu::RenderHooks`.
 - **XAudio and XAudio2** - Implements both of the Xbox 360's audio engines, with XMA decoded through FFmpeg.

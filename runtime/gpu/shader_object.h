@@ -24,6 +24,8 @@ struct Shader {
     ShaderStage stage;
     std::vector<uint32_t> code;
     uint64_t hash = 0;  // of code
+    uint64_t file_hash = 0;  // a bound vertex shader's, of its code in the title's files; 0 where that is code
+    BoundFetches bound;
     ShaderInfo info;  // default options: what the title's Direct3D links and fetches by
     std::unique_ptr<ShaderHost> host[kShaderTargets];  // by ShaderTarget, set by the renderer's Adopt
 };

@@ -205,3 +205,19 @@ bool Gunzip(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most) 
     };
     return word(p) == Crc32(out) && word(p + 4) == uint32_t(out.size());
 }
+
+bool Unzip(const uint8_t* p, size_t n, std::vector<uint8_t>& out, size_t most) {
+    constexpr size_t kHeader = 30;
+    out.clear();
+    if (n < kHeader || p[0] != 'P' || p[1] != 'K' || p[2] != 3 || p[3] != 4) return false;
+    auto half = [&](size_t at) { return uint32_t(p[at]) | uint32_t(p[at + 1]) << 8; };
+    auto word = [&](size_t at) { return half(at) | half(at + 2) << 16; };
+    bool encrypted = half(6) & 1;
+    bool deflated = half(8) == 8;
+    size_t data = kHeader + half(26) + half(28);  // past the name and the extra field
+    if (encrypted || !deflated || data > n) return false;
+    Bits b{p + data, p + n};
+    if (!Inflate(b, out, most)) return false;
+    bool checks_follow = half(6) & 8;  // left at 0 in the header
+    return checks_follow || (word(14) == Crc32(out) && word(22) == uint32_t(out.size()));
+}

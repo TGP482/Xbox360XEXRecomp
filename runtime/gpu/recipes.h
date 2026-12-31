@@ -38,12 +38,13 @@ struct RecipeState {
 static_assert(sizeof(RecipeState) == 80);
 
 struct Recipe {
-    uint64_t vs = 0;  // Shader::hash
+    uint64_t vs = 0;  // Shader::hash, or file_hash when it is bound
     uint64_t ps = 0;  // 0 none
     ShaderOptions vs_opt;
     ShaderOptions ps_opt;
     RecipeState state;
     FetchLayouts layouts;
+    BoundFetches bound;
 };
 
 // microcode by Shader::hash
@@ -76,6 +77,10 @@ RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameSha
 // from the start to the renderer, which makes the pipelines; an empty set for another target
 void HandOver(RecipeSet set);
 RecipeSet TakeRecipes(ShaderTarget target);
+
+// sets a bound vertex shader's file_hash and bound; compiled: its fetches before that, three words for each of elements,
+// which name their instructions in the low 12 bits
+void FindFileCode(Shader& s, const std::vector<uint32_t>& elements, const std::vector<uint32_t>& compiled);
 
 // a draw's, written to cache\recipes_all.bin unless it is known; build.bat adds those to the list. Any thread
 void Record(Recipe r, const Shader& vs, const Shader* ps);

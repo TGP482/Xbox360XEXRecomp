@@ -1,7 +1,11 @@
 #include "gpu/recipes.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -42,7 +46,35 @@ uint64_t KeyOf(const Recipe& r) {
     uint64_t k = Hash64(&r.vs_opt, sizeof(r.vs_opt), r.vs);
     k = Hash64(&r.ps_opt, sizeof(r.ps_opt), k ^ r.ps);
     k = Hash64(&r.state, sizeof(r.state), k);
-    return Hash64(r.layouts.data(), r.layouts.size() * sizeof(FetchLayout), k);
+    k = Hash64(r.layouts.data(), r.layouts.size() * sizeof(FetchLayout), k);
+    return Hash64(r.bound.data(), r.bound.size() * sizeof(BoundFetch), k);
+}
+
+constexpr uint32_t kFetchWords = 3;
+constexpr uint32_t kSwizzleBits = 0xFFF;  // of a fetch's second word
+constexpr uint32_t kMiniShift = 30;
+
+// what binding a declaration leaves of a fetch: its registers, predicate and rounding
+bool SameFetch(const uint32_t* a, const uint32_t* b) {
+    constexpr uint32_t kKept[kFetchWords] = {0xC00FFFFF, 0xBFC0C000, 0x80000000};
+    for (uint32_t i = 0; i < kFetchWords; i++) {
+        if ((a[i] ^ b[i]) & kKept[i]) return false;
+    }
+    return true;
+}
+
+// the file's code with its fetches as D3D bound them, but for the constants, offsets and formats, which the
+// translation leaves to the draw
+void Bind(std::vector<uint32_t>& code, const BoundFetches& bound) {
+    const std::vector<uint32_t> file = code;
+    for (const BoundFetch& f : bound) {
+        size_t at = size_t(f.at) * kFetchWords;
+        size_t from = size_t(f.from) * kFetchWords;
+        if (std::max(at, from) + kFetchWords > code.size()) continue;
+        std::copy_n(&file[from], kFetchWords, &code[at]);
+        uint32_t& w = code[at + 1];
+        w = (w & ~(kSwizzleBits | 1u << kMiniShift)) | (f.swizzle & kSwizzleBits) | (f.mini & 1u) << kMiniShift;
+    }
 }
 
 // what the list and recipes_all.bin hold, and the file open for more
@@ -98,10 +130,13 @@ RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameSha
         opt.sampler_heap = target == ShaderTarget::Dxil;
         opt.barycentrics = barycentrics && !vertex;
         FetchLayouts layouts = vertex ? r.layouts : FetchLayouts{};
+        BoundFetches bound = vertex ? r.bound : BoundFetches{};
         uint64_t key = Hash64(layouts.data(), layouts.size() * sizeof(FetchLayout), Hash64(&opt, sizeof(opt), hash));
+        key = Hash64(bound.data(), bound.size() * sizeof(BoundFetch), key);
         auto [it, added] = places.emplace(key, set.built.size());
         if (added) {
-            const std::vector<uint32_t>& code = shaders.at(hash);
+            std::vector<uint32_t> code = shaders.at(hash);
+            Bind(code, bound);
             const wchar_t* profile = vertex ? L"vs_6_0" : opt.barycentrics ? L"ps_6_1" : L"ps_6_0";
             if (target == ShaderTarget::Dxbc) profile = vertex ? L"vs_5_0" : L"ps_5_0";
             ShaderInfo info;
@@ -132,9 +167,31 @@ RecipeSet TakeRecipes(ShaderTarget target) {
     return set.target == target ? std::move(set) : RecipeSet{};
 }
 
+void FindFileCode(Shader& s, const std::vector<uint32_t>& elements, const std::vector<uint32_t>& compiled) {
+    constexpr uint32_t kIndex = 0xFFF;
+    std::vector<uint32_t> file = s.code;
+    BoundFetches bound;
+    std::vector<bool> taken(elements.size());
+    for (size_t i = 0; i < elements.size(); i++) {
+        size_t at = elements[i] & kIndex;
+        if ((at + 1) * kFetchWords > s.code.size()) return;
+        const uint32_t* drawn = &s.code[at * kFetchWords];
+        size_t j = 0;
+        while (j < elements.size() && (taken[j] || !SameFetch(drawn, &compiled[j * kFetchWords]))) j++;
+        if (j == elements.size()) return;
+        taken[j] = true;
+        bound.push_back({uint16_t(at), uint16_t(elements[j] & kIndex), uint16_t(drawn[1] & kSwizzleBits),
+                         uint16_t(drawn[1] >> kMiniShift & 1)});
+        std::copy_n(&compiled[i * kFetchWords], kFetchWords, &file[at * kFetchWords]);
+    }
+    s.file_hash = Hash64(file.data(), file.size() * 4);
+    s.bound = std::move(bound);
+}
+
 void Record(Recipe r, const Shader& vs, const Shader* ps) {
     static Recorder* recorder = new Recorder;  // never freed: render threads may still run at exit
-    r.vs = vs.hash;
+    r.vs = vs.file_hash ? vs.file_hash : vs.hash;
+    r.bound = vs.bound;
     r.ps = ps ? ps->hash : 0;
     if (!ps) r.ps_opt = {};
     // the renderer's own
@@ -143,11 +200,14 @@ void Record(Recipe r, const Shader& vs, const Shader* ps) {
     std::lock_guard lock(recorder->lock);
     if (!recorder->known.insert(KeyOf(r)).second) return;
     // one write, so a crash or another instance never splits a record
-    RecipeRecord h{r.vs, r.ps, r.vs_opt, r.ps_opt, r.state, uint32_t(r.layouts.size())};
-    size_t bytes = r.layouts.size() * sizeof(FetchLayout);
-    std::vector<char> record(sizeof(h) + bytes);
-    std::memcpy(record.data(), &h, sizeof(h));
-    if (bytes) std::memcpy(&record[sizeof(h)], r.layouts.data(), bytes);
+    RecipeRecord h{r.vs, r.ps, r.vs_opt, r.ps_opt, r.state, uint32_t(r.layouts.size()), uint32_t(r.bound.size())};
+    std::vector<char> record;
+    auto add = [&](const void* p, size_t n) {
+        record.insert(record.end(), static_cast<const char*>(p), static_cast<const char*>(p) + n);
+    };
+    add(&h, sizeof(h));
+    add(r.layouts.data(), r.layouts.size() * sizeof(FetchLayout));
+    add(r.bound.data(), r.bound.size() * sizeof(BoundFetch));
     recorder->file.write(record.data(), std::streamsize(record.size())).flush();
 }
 

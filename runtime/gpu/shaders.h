@@ -117,6 +117,15 @@ struct FetchLayout {
 };
 using FetchLayouts = std::vector<FetchLayout>;
 
+// a vertex fetch of a shader D3D bound a declaration to: it sorts them and swizzles each as its element says
+struct BoundFetch {
+    uint16_t at = 0;       // instruction index
+    uint16_t from = 0;     // its index in the title's files
+    uint16_t swizzle = 0;  // Fetch::DstSwizzle
+    uint16_t mini = 0;     // Fetch::VertexMini
+};
+using BoundFetches = std::vector<BoundFetch>;
+
 constexpr uint32_t kSamplerHeapSlots = 2048;  // D3D12's most shader visible samplers
 constexpr uint32_t kMotionTarget = 4;  // past the title's four
 

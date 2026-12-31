@@ -89,6 +89,7 @@ struct Command {
     DrawArgs draw;
     std::vector<StreamFetch> streams;
     std::vector<uint8_t> data;  // indices, then each stream's vertices; Hook: its floats
+    ExportStream exports;       // Draw: the guest memory its shader writes
     bool held = false;          // its buffers held read only until it runs, in place of a copy
     ResolveArgs resolve;
     CopyArgs copy;
@@ -440,10 +441,13 @@ public:
         }
         recorded_banks_.Record(s, *c, consts, fetches);
         CopyDraw(a, vs.fetches.size(), vs.fetch_anywhere, *c);
-        ExportStream e = FindExportStream(s);
+        ExportStream& e = c->exports = FindExportStream(s);
         if (e.count) {
             exports_.insert(e.base);
-            exported_ = exported_ || !locked_exports_.contains(e.base);
+            if (!locked_exports_.contains(e.base)) {
+                exported_ = true;
+                last_export_ = recorded_ + 1;
+            }
         }
         Push(std::move(c));
     }
@@ -633,7 +637,8 @@ public:
         }
     }
     // draws queued before the signal copy what they read now, so the title never waits on the render thread behind
-    // it; a queued job can't, so it is waited for. Draws after it keep reading the title's buffers.
+    // it; a queued job can't, so it is waited for, nor draws while exports they may read are not in memory. Draws after
+    // it keep reading the title's buffers.
     bool PassNextSignal() override {
         uint32_t* where;
         uint32_t value;
@@ -652,10 +657,12 @@ public:
                 WaitForRan(seq);  // it passes once the exports are in memory
                 return more;
             }
+            bool landed = landed_ >= last_export_;
             uint64_t job = 0;
             for (auto it = queue_.begin(); it != signal; ++it) {
                 Command& c = **it;
-                if (c.op == Op::Draw && c.draw.fenced && !c.held) {
+                if (c.op == Op::Draw && c.draw.fenced && !c.held && !landed) job = c.seq;
+                if (c.op == Op::Draw && c.draw.fenced && !c.held && landed) {
                     bool whole = c.state.vs->info.fetch_anywhere;
                     c.held = HoldDraw(c, whole);
                     if (!c.held) Detach(c, whole);
@@ -688,6 +695,11 @@ public:
     }
 
 private:
+    struct Exported {
+        uint64_t first, end;  // physical
+        int64_t low = 0;      // vertices
+        int64_t high = 0;
+    };
     struct Gated {
         uint64_t seq;
         std::shared_ptr<Gate> gate;
@@ -919,6 +931,8 @@ private:
     void LandExports() {
         inner_->ReadExports(0);
         exported_ranges_.clear();
+        landed_ = ran_.load();
+        fences_.fetch_add(1, std::memory_order_release);  // what draws uploaded of that memory is old
     }
 
     // one of the draw's streams is memory a draw before it exported
@@ -930,17 +944,38 @@ private:
             uint64_t first = mem::PhysicalFromVirtual(uint32_t(at));
             uint64_t end = first + f.size - f.first;
             return std::any_of(exported_ranges_.begin(), exported_ranges_.end(),
-                               [&](const auto& r) { return first < r.second && r.first < end; });
+                               [&](const Exported& r) { return first < r.end && r.first < end; });
         });
     }
 
-    // state_'s export stream, for ReadsExported
-    void NoteExports() {
-        ExportStream e = FindExportStream(state_);
-        if (!e.count) return;
-        std::pair<uint64_t, uint64_t> range{e.base, uint64_t(e.base) + uint64_t(e.count) * e.bytes};
-        bool noted = std::find(exported_ranges_.begin(), exported_ranges_.end(), range) != exported_ranges_.end();
-        if (!noted) exported_ranges_.push_back(range);
+    static Exported ExportedBy(const Command& c) {
+        Exported x{c.exports.base, uint64_t(c.exports.base) + uint64_t(c.exports.count) * c.exports.bytes};
+        if (!VertexRange(c.draw, x.low, x.high)) x.high = x.low;
+        return x;
+    }
+
+    // a draw before it exported to the same memory: the host's GPU runs the two side by side, the console's in order.
+    // Draws of other vertices to one stream write elements of their own
+    bool ExportsAgain(const Command& c) const {
+        if (!c.exports.count || exported_ranges_.empty()) return false;
+        Exported x = ExportedBy(c);
+        return std::any_of(exported_ranges_.begin(), exported_ranges_.end(), [&](const Exported& r) {
+            bool same = r.first == x.first && r.end == x.end;
+            return same ? x.low < r.high && r.low < x.high : x.first < r.end && r.first < x.end;
+        });
+    }
+
+    void NoteExports(const Command& c) {
+        if (!c.exports.count) return;
+        Exported x = ExportedBy(c);
+        auto same = [&](const Exported& r) { return r.first == x.first && r.end == x.end; };
+        auto noted = std::find_if(exported_ranges_.begin(), exported_ranges_.end(), same);
+        if (noted == exported_ranges_.end()) {
+            exported_ranges_.push_back(x);
+            return;
+        }
+        noted->low = std::min(noted->low, x.low);
+        noted->high = std::max(noted->high, x.high);
     }
 
     // a draw with the state it runs in, kept for the renderer to record with the draws around it; of the float
@@ -1041,7 +1076,7 @@ private:
             }
             // draws in a row go to the renderer together, the rest in order between them
             for (std::unique_ptr<Command>& c : batch) {
-                if (c->op == Op::Draw && ReadsExported(*c)) {
+                if (c->op == Op::Draw && (ReadsExported(*c) || ExportsAgain(*c))) {
                     DrawKept();
                     LandExports();
                 }
@@ -1049,12 +1084,12 @@ private:
                     if (c->banks) ApplyBanks(*c);
                     c->draw.fences = fences_.load(std::memory_order_acquire);
                     Keep(*c);
-                    NoteExports();
+                    NoteExports(*c);
                     continue;
                 }
                 DrawKept();
                 Execute(*c);
-                if (c->op == Op::Draw) NoteExports();
+                if (c->op == Op::Draw) NoteExports(*c);
                 ran_.store(c->seq, std::memory_order_release);
                 // Stop frees the renderer as soon as its job has run
                 if (c->op != Op::Job) gather = inner_->BatchesDraws();
@@ -1120,7 +1155,7 @@ private:
     std::vector<Kept> kept_ = std::vector<Kept>(kBatchDraws);
     size_t kept_count_ = 0;
     uint64_t kept_last_ = 0;  // seq of the last kept draw
-    std::vector<std::pair<uint64_t, uint64_t>> exported_ranges_;  // physical, not in guest memory yet
+    std::vector<Exported> exported_ranges_;  // not in guest memory yet
     std::vector<EndedQuery> unanswered_;  // the render thread's
     std::thread thread_;
     std::mutex queue_lock_;  // the rest below
@@ -1146,6 +1181,8 @@ private:
     uint32_t queries_[kQuerySlots] = {};  // the title's number, by slot
     uint32_t carried_[kQuerySlots] = {};  // samples a renderer swapped out counted before the query ended
     std::atomic<uint64_t> ran_{0};
+    std::atomic<uint64_t> last_export_{0};  // the last draw that exported to memory the title never locked
+    std::atomic<uint64_t> landed_{0};       // exports up to this command are in guest memory
     std::atomic<uint64_t> fences_{0};  // passed, by either thread
     uint64_t queued_presents_ = 0;
     uint64_t renderer_first_ = 0;  // queued_presents_ as inner_ started

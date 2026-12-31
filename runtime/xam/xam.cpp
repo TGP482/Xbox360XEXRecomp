@@ -90,6 +90,7 @@ using namespace xam;
 
 // (handle, flags, buffer, buffer size, items out, overlapped)
 XAM_EXPORT(0x250, XamEnumerate) {
+    constexpr uint32_t kNoMoreFiles = 0x80070012;  // ERROR_NO_MORE_FILES as an HRESULT
     ObjectRef o = FromHandle(a[0]);
     auto* e = dynamic_cast<Enumerator*>(o.get());
     if (!e) return kInvalidHandle;
@@ -100,7 +101,8 @@ XAM_EXPORT(0x250, XamEnumerate) {
         std::memcpy(HostPtr(a[2] + i * e->item_size), item.data(), item.size());
     }
     if (a[4]) W32(a[4], count);
-    return Complete(a[5], count ? kErrorSuccess : kErrorNoMoreFiles, count);
+    if (!count) return Complete(a[5], kErrorNoMoreFiles, 0, kNoMoreFiles);
+    return Complete(a[5], kErrorSuccess, count);
 }
 
 namespace {

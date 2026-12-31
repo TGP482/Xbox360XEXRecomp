@@ -3,7 +3,7 @@
 #include "game_names.h"
 
 // what the runtime asks of the game; strings must be set, hooks may stay null
-// GAME_TITLE, GAME_EXE and GAME_XEX come from config/game.toml, L"" makes them wide
+// GAME_TITLE, GAME_EXE, GAME_XEX and GAME_LANGUAGES come from config/game.toml, L"" makes text wide
 const app::GameInfo app::kGame = {
     .title = L"" GAME_TITLE " - XEX Recomp",        // window and splash
     .short_title = L"" GAME_TITLE " - XEX Recomp",  // message boxes
@@ -31,5 +31,6 @@ const app::GameInfo app::kGame = {
     .font = nullptr,                      // reads a .ttf from the game's files for the F10 panel
     .picture_font = nullptr,              // or its letters as a picture
     .compiler_colours = {},               // first start compiler window, 0xFFRRGGBB as the F10 menu; 0 the default
+    .languages = {GAME_LANGUAGES},        // the ones the game is translated to, English alone when empty
     .keyboard = false,                    // src feeds it the keyboard and mouse, not the runtime
 };

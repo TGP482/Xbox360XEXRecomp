@@ -46,6 +46,9 @@ xex_config_value(GAME_PATH game.toml path)
 xex_config_value(GAME_LIBRARY game.toml library)
 xex_config_value(GAME_TITLE game.toml title_name)
 xex_config_value(GAME_PARTITIONS game.toml partitions)
+xex_config_list(GAME_LANGUAGES game.toml languages)
+list(TRANSFORM GAME_LANGUAGES PREPEND "app::k")
+list(JOIN GAME_LANGUAGES ", " GAME_LANGUAGES)
 get_filename_component(GAME_XEX "${GAME_PATH}" NAME)
 get_filename_component(GAME_EXE "${GAME_LIBRARY}" NAME_WLE)
 
@@ -55,6 +58,7 @@ file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/names/game_names.h @ONLY CONTENT
 "#define GAME_TITLE \"${GAME_TITLE}\"
 #define GAME_EXE \"${GAME_EXE}\"
 #define GAME_XEX \"${GAME_XEX}\"
+#define GAME_LANGUAGES ${GAME_LANGUAGES}
 ")
 
 add_xex_image(${GAME_EXE} ${GAME_XEX} game.toml ${GAME_PARTITIONS} game)

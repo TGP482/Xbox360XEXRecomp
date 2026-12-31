@@ -1226,7 +1226,7 @@ void PrintScan(const std::map<std::string, uint32_t>& symbols, const std::map<st
     if (!miss.empty()) std::fprintf(stderr, "  missing (0, the host traps if the game calls one):%s\n", miss.c_str());
 }
 
-// The game's name, from the XDBF resource the console lists it by
+// The game's name and languages, from the XDBF resource the console lists it by
 
 constexpr uint32_t kXdbfMagic = 0x58444246;  // "XDBF"
 constexpr uint32_t kXdbfHeader = 24;
@@ -1259,9 +1259,11 @@ std::string TitleString(const xex::Image& x, uint32_t table) {
     return {};
 }
 
-// the English title, else the first language's
-std::string ResourceTitle(const xex::Image& x) {
-    std::string first;
+// a language's id and the title in its string table
+using LanguageTitles = std::vector<std::pair<uint32_t, std::string>>;
+
+LanguageTitles ResourceTitles(const xex::Image& x) {
+    LanguageTitles titles;
     for (auto& r : x.resources) {
         if (!x.Contains(r.va, kXdbfHeader) || x.U32(r.va) != kXdbfMagic) continue;
         uint32_t entries = r.va + kXdbfHeader;
@@ -1271,12 +1273,35 @@ std::string ResourceTitle(const xex::Image& x) {
             uint32_t entry = entries + i * kXdbfEntry;
             if (!x.Contains(entry, kXdbfEntry)) break;
             if (U16(x, entry) != kStringTables) continue;
-            std::string title = TitleString(x, data + x.U32(entry + 10));
-            if (x.U32(entry + 6) == kEnglish && !title.empty()) return title;
-            if (first.empty()) first = title;
+            titles.push_back({x.U32(entry + 6), TitleString(x, data + x.U32(entry + 10))});
         }
     }
+    return titles;
+}
+
+// the English title, else the first language's
+std::string ResourceTitle(const LanguageTitles& titles) {
+    std::string first;
+    for (auto& [language, title] : titles) {
+        if (language == kEnglish && !title.empty()) return title;
+        if (first.empty()) first = title;
+    }
     return first;
+}
+
+// "English", "French": as app::Language names them without the k, by id
+std::string LanguageNames(const LanguageTitles& titles) {
+    constexpr const char* kNames[] = {
+        "English", "Japanese", "German", "French", "Spanish", "Italian", "Korean", "ChineseTraditional",
+        "Portuguese", "ChineseSimplified", "Polish", "Russian"};
+    std::string names;
+    for (uint32_t id = 1; id <= std::size(kNames); id++) {
+        auto has = [&](auto& t) { return t.first == id; };
+        if (std::none_of(titles.begin(), titles.end(), has)) continue;
+        if (!names.empty()) names += ", ";
+        names += std::string("\"") + kNames[id - 1] + "\"";
+    }
+    return names;
 }
 
 // the title as the window shows it: no trademark signs, single spaces, nothing a quoted string has to escape
@@ -1311,6 +1336,7 @@ struct ScanArgs {
     std::string name;
     std::string library;
     std::string title;
+    std::string languages;
 };
 
 std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build, const std::string& shader_files) {
@@ -1323,6 +1349,8 @@ std::string XexTable(const ScanArgs& args, const Image& img, uint16_t build, con
     s += "out = \"generated/" + args.name + "\"\n";
     s += "partitions = " + std::to_string(Partitions(img)) + "\n";
     s += "title_name = \"" + args.title + "\"  # shown in the window and message boxes\n";
+    if (!args.languages.empty())
+        s += "languages = [" + args.languages + "]  # check, some may not be translated\n";
     s += "library = \"" + args.library + "\"  # <exe>.dll, which the executable delay loads\n";
     if (!shader_files.empty()) s += "shader_files = " + shader_files + "\n";
     return s;
@@ -1345,7 +1373,9 @@ int Scan(ScanArgs args) {
             return 1;
         }
     }
-    args.title = CleanTitle(ResourceTitle(img.x));
+    LanguageTitles titles = ResourceTitles(img.x);
+    args.title = CleanTitle(ResourceTitle(titles));
+    args.languages = LanguageNames(titles);
     if (args.library.empty()) args.library = ExeName(args.title) + ".dll";
     std::fprintf(stderr, "  named %s, %s\n", args.title.c_str(), args.library.c_str());
     uint16_t build = 0;
@@ -1373,6 +1403,7 @@ int Scan(ScanArgs args) {
         for (auto& r : report) std::fprintf(stderr, "%s\n", r.c_str());
         return AddToConfig(args.out, build, symbols, data, layout, shader_files);
     }
+    if (!args.languages.empty()) std::fprintf(stderr, "  languages to check: %s\n", args.languages.c_str());
     PrintScan(symbols, data, report);
     if (!build) PrintLayout(layout);
     std::string s = XexTable(args, img, build, shader_files);

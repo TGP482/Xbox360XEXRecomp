@@ -8,31 +8,7 @@
 using ppc::Insn;
 using ppc::Op;
 
-namespace {
-
-constexpr uint32_t kThunkSize = 16;
-constexpr uint32_t kSprCtr = 9;
-constexpr uint32_t kSprLr = 8;
-constexpr size_t kTableWindow = 128;  // instructions searched back from a bctr
-constexpr uint32_t kMaxTableEntries = 4096;
-constexpr uint32_t kPadding = 0;
-
-// BO with bits 0x14 set branches whatever the condition and counter
-bool Always(uint32_t bo) { return (bo & 0x14) == 0x14; }
-
-bool EndsPath(const Insn& i) {
-    switch (i.op) {
-        case Op::b: return !i.Link();
-        case Op::bc:
-        case Op::bclr:
-        case Op::bcctr: return !i.Link() && Always(i.Bo());
-        case Op::tw:
-        case Op::twi: return i.Rt() == 31 && !i.DebugPrint();  // trap whatever the operands
-        default: return false;
-    }
-}
-
-// GPR an instruction writes, for the jump table walk: rD, rA (logical, rotate and shift forms) or none
+// rD, or rA for the logical, rotate and shift forms
 int GprWritten(const Insn& i) {
     switch (i.op) {
         case Op::lwz: case Op::lwzu: case Op::lbz: case Op::lbzu: case Op::lhz: case Op::lhzu: case Op::lha:
@@ -54,6 +30,30 @@ int GprWritten(const Insn& i) {
             return int(i.Ra());
         default:
             return -1;
+    }
+}
+
+namespace {
+
+constexpr uint32_t kThunkSize = 16;
+constexpr uint32_t kSprCtr = 9;
+constexpr uint32_t kSprLr = 8;
+constexpr size_t kTableWindow = 128;  // instructions searched back from a bctr
+constexpr uint32_t kMaxTableEntries = 4096;
+constexpr uint32_t kPadding = 0;
+
+// BO with bits 0x14 set branches whatever the condition and counter
+bool Always(uint32_t bo) { return (bo & 0x14) == 0x14; }
+
+bool EndsPath(const Insn& i) {
+    switch (i.op) {
+        case Op::b: return !i.Link();
+        case Op::bc:
+        case Op::bclr:
+        case Op::bcctr: return !i.Link() && Always(i.Bo());
+        case Op::tw:
+        case Op::twi: return i.Rt() == 31 && !i.DebugPrint();  // trap whatever the operands
+        default: return false;
     }
 }
 

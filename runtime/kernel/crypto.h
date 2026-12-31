@@ -1,6 +1,8 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace crypto {
 
@@ -8,6 +10,7 @@ namespace crypto {
 void ShaInit(void* ctx);
 void ShaUpdate(void* ctx, const uint8_t* data, size_t len);
 void ShaFinal(void* ctx, uint8_t digest[20]);
+std::string Sha1Hex(const std::vector<uint8_t>& data);
 
 // at least 84 bytes; the digest is left in the context, past its first 4 bytes
 void Md5Init(void* ctx);

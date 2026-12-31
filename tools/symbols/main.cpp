@@ -16,6 +16,7 @@
 
 #include "gpu/recipe_text.h"
 #include "shader_search.h"
+#include "kernel/crypto.h"
 #include "xex/package.h"
 #include "xex/xex.h"
 
@@ -540,6 +541,7 @@ struct Config {
     std::map<std::string, uint32_t> symbols;
     std::map<std::string, uint32_t> data;
     std::map<std::string, uint32_t> layout;
+    std::set<std::string> updates;  // SHA-1 of each title update it names
     bool xdk = false;  // its layout comes from the SDK
 };
 
@@ -552,6 +554,9 @@ bool LoadConfig(const fs::path& p, Config& cfg) {
             if (auto s = i.value<std::string>(); s && !LoadConfig(p.parent_path() / *s, cfg)) return false;
     if (auto v = t["xex"]["path"].value<std::string>()) cfg.xex = *v;
     if (t["xex"]["xdk"]) cfg.xdk = true;
+    if (auto a = t["update"].as_array())
+        for (auto& e : *a)
+            if (auto u = e.as_table()) cfg.updates.insert((*u)["sha1"].value_or(std::string()));
     for (auto [key, out] : {std::pair{"symbols", &cfg.symbols}, {"data", &cfg.data}, {"layout", &cfg.layout}})
         if (auto s = t[key].as_table())
             for (auto& [k, v] : *s) (*out)[std::string(k.str())] = uint32_t(v.value_or(int64_t(0)));
@@ -1327,6 +1332,74 @@ std::string ExeName(const std::string& title) {
     return exe.empty() ? "Game" : exe;
 }
 
+// Title updates the config lacks
+
+// updates.txt beside the config: a config's name and an update's SHA-1 on each line, for every update it was given. One
+// the config no longer has was removed by hand and stays out.
+struct SeenUpdates {
+    fs::path path;
+    std::string config;
+    std::set<std::string> seen;
+
+    explicit SeenUpdates(const fs::path& config_path)
+        : path(config_path.parent_path() / "updates.txt"), config(config_path.filename().string()) {
+        std::ifstream f(path);
+        std::string name;
+        for (std::string sha1; f >> name >> sha1;)
+            if (name == config) seen.insert(sha1);
+    }
+
+    void Add(const std::string& sha1) {
+        if (seen.insert(sha1).second) std::ofstream(path, std::ios::app) << config << " " << sha1 << "\n";
+    }
+};
+
+// why the package can't update this image, empty when it can
+std::string UpdateProblem(const std::vector<uint8_t>& file, const fs::path& xex, const xex::Image& base) {
+    if (file.empty()) return "can't be read";
+    xex::Package package;
+    std::string err;
+    if (!package.Load(file, err)) return err;
+    if (package.title_id != base.title_id) return "is for title " + Hex(package.title_id) + ", not this game";
+    xex::Image updated = base;
+    xex::ApplyUpdate(package, xex.filename().string(), updated, err);
+    return err;
+}
+
+int AddUpdates(const std::vector<fs::path>& packages, const fs::path& config_path, const fs::path& xex,
+               const xex::Image& base) {
+    Config cfg;
+    if (!LoadConfig(config_path, cfg)) return 1;
+    SeenUpdates seen(config_path);
+    ConfigFile file(config_path);
+    size_t lines = file.lines.size();
+    std::vector<std::string> named;  // by the config, once this is saved
+    for (const fs::path& path : packages) {
+        std::string name = path.filename().string();
+        std::ifstream f(path, std::ios::binary);
+        std::vector<uint8_t> package((std::istreambuf_iterator<char>(f)), {});
+        std::string sha1 = crypto::Sha1Hex(package);
+        if (!cfg.updates.count(sha1) && seen.seen.count(sha1)) {
+            std::fprintf(stderr, "  %s was taken out of the config, delete its line in %s to add it again\n",
+                         name.c_str(), seen.path.string().c_str());
+            continue;
+        }
+        if (!cfg.updates.count(sha1)) {
+            if (std::string problem = UpdateProblem(package, xex, base); !problem.empty()) {
+                std::fprintf(stderr, "  %s not added: %s\n", name.c_str(), problem.c_str());
+                continue;
+            }
+            file.lines.insert(file.lines.end(), {"", "# " + name + ", built in when it is in assets", "[[update]]",
+                                                 "sha1 = \"" + sha1 + "\""});
+            std::fprintf(stderr, "  added title update %s\n", name.c_str());
+        }
+        named.push_back(sha1);
+    }
+    if (file.lines.size() != lines && !file.Save(config_path)) return 1;
+    for (const std::string& sha1 : named) seen.Add(sha1);
+    return 0;
+}
+
 // Scan output
 
 struct ScanArgs {
@@ -1335,6 +1408,7 @@ struct ScanArgs {
     fs::path out;
     std::string name;
     std::string library;
+    std::vector<fs::path> updates;
     std::string title;
     std::string languages;
 };
@@ -1401,7 +1475,8 @@ int Scan(ScanArgs args) {
     std::string shader_files = search ? ShaderFiles(args.xex, img, args.xdk) : std::string();
     if (written) {
         for (auto& r : report) std::fprintf(stderr, "%s\n", r.c_str());
-        return AddToConfig(args.out, build, symbols, data, layout, shader_files);
+        if (AddToConfig(args.out, build, symbols, data, layout, shader_files)) return 1;
+        return AddUpdates(args.updates, args.out, args.xex, img.x);
     }
     if (!args.languages.empty()) std::fprintf(stderr, "  languages to check: %s\n", args.languages.c_str());
     PrintScan(symbols, data, report);
@@ -1413,9 +1488,12 @@ int Scan(ScanArgs args) {
     if (layout.like)
         s += "\n# the SDK has no layout for this XDK build, this one is made from " + std::to_string(layout.like) +
              "'s\n[layout]\n" + Table(layout.keys, &layout.check);
-    if (args.out.empty()) std::fwrite(s.data(), 1, s.size(), stdout);
-    else std::ofstream(args.out, std::ios::binary) << s;
-    return 0;
+    if (args.out.empty()) {
+        std::fwrite(s.data(), 1, s.size(), stdout);
+        return 0;
+    }
+    std::ofstream(args.out, std::ios::binary) << s;
+    return AddUpdates(args.updates, args.out, args.xex, img.x);
 }
 
 // the loaded image for xex2pe.py: base and entry as little endian words, then the memory from base
@@ -1467,21 +1545,24 @@ int main(int argc, char** argv) {
     std::string out = opt("--out");
     std::string name = opt("--name");
     std::string library = opt("--library");
-    std::string update = opt("--update");
+    std::vector<fs::path> updates;
+    for (std::string path = opt("--update"); !path.empty(); path = opt("--update")) updates.push_back(path);
     auto add_flag = std::find(a.begin(), a.end(), "--add");
     bool add = add_flag != a.end();
     if (add) a.erase(add_flag);
     if (!a.empty() && a[0] == "--sign" && a.size() >= 2 && !out.empty())
         return Sign(out, std::vector<fs::path>(a.begin() + 1, a.end()), add);
     if (a.size() == 2 && a[0] == "--record" && !out.empty()) return Record(a[1], out);
-    if (a.size() == 2 && a[0] == "--image" && !out.empty()) return WriteImage(a[1], update, out);
+    if (a.size() == 2 && a[0] == "--image" && !out.empty())
+        return WriteImage(a[1], updates.empty() ? fs::path() : updates[0], out);
     if (a.size() != 2) {
         std::fprintf(stderr,
                      "usage: xex_symbols <game.xex> <sdk>/xdk [--library <exe>.dll] [--out config/game.toml] [--name game]\n"
+                     "                   [--update <title update package>]...\n"
                      "       xex_symbols --sign <config.toml>... --out xdk/<build>/signatures.toml [--add]\n"
                      "       xex_symbols --record cache/recipes_all.bin --out config/pipelines.txt\n"
                      "       xex_symbols --image <game.xex> [--update <title update package>] --out image.bin\n");
         return 1;
     }
-    return Scan({a[0], a[1], out, name.empty() ? "game" : name, library});
+    return Scan({a[0], a[1], out, name.empty() ? "game" : name, library, updates});
 }

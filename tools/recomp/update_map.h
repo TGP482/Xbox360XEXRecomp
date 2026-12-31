@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -47,7 +48,11 @@ private:
     void Link(size_t a, size_t b);
     void PairData();
     void PairCalls();
+    std::optional<uint32_t> MovedField(size_t a) const;
 };
 
-// the config's addresses moved to where the update keeps them; false after listing the ones with no match
-bool Translate(const Config& base, const xex::Image& img, const UpdateMap& map, Config& out);
+// base addresses the update map has no match for, and what each belongs to
+using Unmatched = std::map<uint32_t, std::string>;
+
+// the config's addresses moved to where the update keeps them
+Unmatched Translate(const Config& base, const xex::Image& img, const UpdateMap& map, Config& out);

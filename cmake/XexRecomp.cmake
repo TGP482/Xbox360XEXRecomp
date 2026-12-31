@@ -44,7 +44,7 @@ add_custom_target(xex_overrides
     BYPRODUCTS ${XEX_OVERRIDES}
     VERBATIM)
 
-# what the SDK lacks for each image, as xex_recomp lists it
+# the console functions and title update addresses each image lacks, as xex_recomp lists them
 set(XEX_MISSING_DIR ${CMAKE_BINARY_DIR}/missing)
 file(MAKE_DIRECTORY ${XEX_MISSING_DIR})
 
@@ -97,23 +97,26 @@ target_link_libraries(xex_recomp PRIVATE tomlplusplus::tomlplusplus)
 add_executable(xex_symbols ${XEX_SDK_DIR}/tools/symbols/main.cpp ${XEX_SDK_DIR}/tools/symbols/shader_search.cpp
     ${XEX_SDK_DIR}/runtime/xex/xex.cpp ${XEX_SDK_DIR}/runtime/xex/lzx.cpp ${XEX_SDK_DIR}/runtime/xex/package.cpp
     ${XEX_SDK_DIR}/runtime/core/gzip.cpp ${XEX_SDK_DIR}/runtime/core/lzma.cpp
-    ${XEX_SDK_DIR}/runtime/gpu/recipe_text.cpp)
+    ${XEX_SDK_DIR}/runtime/gpu/recipe_text.cpp ${XEX_SDK_DIR}/runtime/kernel/crypto.cpp)
 target_include_directories(xex_symbols PRIVATE ${XEX_SDK_DIR}/runtime)
 target_compile_definitions(xex_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xex_symbols PRIVATE tomlplusplus::tomlplusplus)
 
-# The target `symbols`: scans <xex> in assets and writes the config, or adds what it lacks. Runs again when the scanner,
-# the SDK's xdk folders or the config change.
+# The target `symbols`: scans <xex> in assets and writes the config, or adds what it lacks, the title updates in assets
+# (TU_*) too. Runs again when the scanner, the SDK's xdk folders, the title updates or the config change.
 function(add_xex_scan xex config)
     set(path ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
     set(stamp ${CMAKE_BINARY_DIR}/${config}.scanned)
-    file(GLOB sets CONFIGURE_DEPENDS ${XEX_SDK_DIR}/xdk/*/*.toml)
+    file(GLOB sets CONFIGURE_DEPENDS ${XEX_SDK_DIR}/xdk/*/*.toml ${CMAKE_CURRENT_SOURCE_DIR}/config/updates.txt)
+    # in the command, so a new one runs it again whatever its date
+    file(GLOB updates CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/TU_*)
+    list(TRANSFORM updates PREPEND "--update;")
     if(EXISTS ${path})
         list(APPEND sets ${path})
     endif()
     add_custom_command(
         OUTPUT ${stamp}
-        COMMAND xex_symbols ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${XEX_SDK_DIR}/xdk --out ${path}
+        COMMAND xex_symbols ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xex} ${XEX_SDK_DIR}/xdk --out ${path} ${updates}
         COMMAND ${CMAKE_COMMAND} -E touch ${stamp}
         DEPENDS xex_symbols ${sets}
         COMMENT "Scanning ${xex}"
@@ -379,7 +382,7 @@ function(add_xex_image target xex config partitions game_dir)
     set_property(TARGET ${target} PROPERTY XEX_MISSING ${missing})
     add_custom_target(missing_${target} ALL
         COMMAND ${CMAKE_COMMAND} -E cat $<TARGET_PROPERTY:${target},XEX_MISSING>
-        COMMENT "Console functions the SDK lacks for ${target}, if any (kept in ${XEX_MISSING_DIR}):"
+        COMMENT "What ${target} still needs, if anything (kept in ${XEX_MISSING_DIR}):"
         COMMAND_EXPAND_LISTS VERBATIM)
     add_dependencies(missing_${target} ${target}_code)
     add_xex_modules(${target} ${config} ${game_dir})

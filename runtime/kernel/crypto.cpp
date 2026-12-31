@@ -266,6 +266,20 @@ void ShaFinal(void* ctx, uint8_t digest[20]) {
     std::memcpy(ctx, &s, sizeof(s));
 }
 
+std::string Sha1Hex(const std::vector<uint8_t>& data) {
+    alignas(8) uint8_t ctx[sizeof(Sha)];
+    uint8_t digest[20];
+    ShaInit(ctx);
+    ShaUpdate(ctx, data.data(), data.size());
+    ShaFinal(ctx, digest);
+    std::string hex;
+    for (uint8_t b : digest) {
+        hex += "0123456789abcdef"[b >> 4];
+        hex += "0123456789abcdef"[b & 15];
+    }
+    return hex;
+}
+
 void Md5Init(void* ctx) {
     Md5 s{0, {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476}, {}};
     std::memcpy(ctx, &s, sizeof(s));

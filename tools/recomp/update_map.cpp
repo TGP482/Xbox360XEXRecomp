@@ -1,14 +1,15 @@
 #include "update_map.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <string>
 
 namespace {
 
 constexpr uint32_t kAddi = 14;
 constexpr uint32_t kAddis = 15;
+constexpr uint32_t kBranchCond = 16;
 constexpr uint32_t kBranch = 18;
+constexpr uint32_t kBranchReg = 19;
 constexpr uint32_t kOri = 24;
 constexpr uint32_t kBlr = 0x4E800020;
 
@@ -51,33 +52,57 @@ std::vector<Anchor> Rising(const std::vector<Anchor>& anchors) {
     return run;
 }
 
+// What the registers hold as code runs on, as far as lis, addi and ori alone tell.
+struct Registers {
+    uint32_t value[32] = {};
+    bool known[32] = {};
+
+    // the address a D form adds up, 0 when it isn't known
+    uint32_t Address(uint32_t w) const {
+        uint32_t op = w >> 26;
+        uint32_t base = op == kOri ? w >> 21 & 31 : w >> 16 & 31;  // ori keeps its operands the other way round
+        return IsDForm(op) && base && known[base] ? value[base] + Low(w, op) : 0;
+    }
+
+    void Step(uint32_t at, uint32_t w, uint32_t address) {
+        uint32_t op = w >> 26;
+        bool link = (op == kBranch || op == kBranchCond || op == kBranchReg) && (w & 1);
+        if (link) std::fill(known, known + 13, false);  // a call keeps r14 and up
+        int gpr = GprWritten({at, w, ppc::Decode(w)});
+        if (gpr < 0) return;
+        bool lis = op == kAddis && !(w >> 16 & 31);
+        known[gpr] = lis || (address && (op == kAddi || op == kOri));
+        value[gpr] = lis ? w << 16 : address;
+    }
+};
+
 // The code sections' words with branch displacements and the halves of lis built addresses cleared. A lis is known
 // until the next blr.
 void ReadCode(const xex::Image& img, std::vector<uint32_t>& va, std::vector<uint32_t>& word,
               std::vector<uint32_t>& formed, std::vector<uint32_t>& branch) {
     for (const xex::Section& s : img.sections) {
         if (!(s.flags & xex::kExecute)) continue;
-        uint32_t high[32] = {};
-        bool known[32] = {};
+        bool high[32] = {};
+        Registers registers;
         for (uint32_t at = s.va; at + 4 <= s.va + s.size && img.Contains(at, 4); at += 4) {
             uint32_t w = img.U32(at);
             uint32_t op = w >> 26;
             uint32_t rd = w >> 21 & 31;
             uint32_t ra = w >> 16 & 31;
-            uint32_t address = 0;
+            uint32_t address = registers.Address(w);
             uint32_t target = 0;
+            registers.Step(at, w, address);
             if (w == kBlr) {
-                std::fill(std::begin(known), std::end(known), false);
+                std::fill(std::begin(high), std::end(high), false);
+                registers = {};
             } else if (op == kBranch) {
                 int32_t li = int32_t(w << 6) >> 6 & ~3;
                 target = (w & 2) ? uint32_t(li) : at + uint32_t(li);
                 w &= 0xFC000003;
             } else if (op == kAddis) {
-                known[rd] = ra == 0;
-                high[rd] = w << 16;
+                high[rd] = ra == 0;
                 if (!ra) w &= 0xFFFF0000;
-            } else if (IsDForm(op) && ra && known[ra]) {
-                address = high[ra] + Low(w, op);
+            } else if (IsDForm(op) && ra && high[ra]) {
                 w &= IsDsForm(op) ? 0xFFFF0003 : 0xFFFF0000;
             }
             va.push_back(at);
@@ -291,14 +316,22 @@ void UpdateMap::Set(uint32_t base, uint32_t updated) {
     manual_back_[updated] = base;
 }
 
+// a load, store or sum between matched words whose offset alone differs, as the field it is for moved
+std::optional<uint32_t> UpdateMap::MovedField(size_t a) const {
+    if (!a || a + 1 >= link_.size() || link_[a - 1] < 0 || link_[a + 1] != link_[a - 1] + 2) return std::nullopt;
+    size_t b = size_t(link_[a - 1]) + 1;
+    bool same = blink_[b] < 0 && IsDForm(a_.word[a] >> 26) && a_.word[a] >> 16 == b_.word[b] >> 16;
+    return same ? std::optional(b_.va[b]) : std::nullopt;
+}
+
 std::optional<uint32_t> UpdateMap::Code(uint32_t va) const {
     if (auto m = manual_.find(va); m != manual_.end()) return m->second;
     auto it = std::lower_bound(a_.va.begin(), a_.va.end(), va);
     if (it == a_.va.end() || *it != va) return std::nullopt;
-    int32_t b = link_[size_t(it - a_.va.begin())];
-    if (b >= 0) return b_.va[size_t(b)];
+    size_t a = size_t(it - a_.va.begin());
+    if (link_[a] >= 0) return b_.va[size_t(link_[a])];
     if (auto c = calls_.find(va); c != calls_.end()) return c->second;
-    return std::nullopt;
+    return MovedField(a);
 }
 
 std::optional<uint32_t> UpdateMap::BaseCode(uint32_t va) const {
@@ -325,7 +358,7 @@ std::optional<uint32_t> UpdateMap::Data(uint32_t va) const {
 
 namespace {
 
-// moves every address of the base image the config holds, offsets and zeros kept; misses are listed
+// moves every address of the base image the config holds, offsets and zeros kept
 class Mover {
 public:
     Mover(const xex::Image& img, const UpdateMap& map) : img_(img), map_(map) {}
@@ -335,8 +368,7 @@ public:
     uint32_t Move(uint32_t va, const std::string& what) {
         if (!va || !img_.Contains(va)) return va;
         if (std::optional<uint32_t> to = Find(va)) return *to;
-        std::fprintf(stderr, "update: no match for %s %08X, give it in [update.addresses]\n", what.c_str(), va);
-        ok = false;
+        missing.emplace(va, what);
         return va;
     }
 
@@ -346,7 +378,7 @@ public:
         return Move(end - 4, what) + 4;
     }
 
-    bool ok = true;
+    Unmatched missing;
 
 private:
     const xex::Image& img_;
@@ -355,7 +387,7 @@ private:
 
 }  // namespace
 
-bool Translate(const Config& base, const xex::Image& img, const UpdateMap& map, Config& out) {
+Unmatched Translate(const Config& base, const xex::Image& img, const UpdateMap& map, Config& out) {
     Mover m(img, map);
     out = base;
     out.entry = m.Move(base.entry, "[xex] entry");
@@ -391,5 +423,5 @@ bool Translate(const Config& base, const xex::Image& img, const UpdateMap& map, 
     out.data_ranges.clear();
     for (auto& [lo, hi] : base.data_ranges)
         out.data_ranges.push_back({m.Move(lo, "[xex] data_ranges"), m.MoveEnd(hi, "[xex] data_ranges end")});
-    return m.ok;
+    return m.missing;
 }

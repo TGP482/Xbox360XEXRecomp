@@ -92,6 +92,8 @@ struct HostNeed {
     std::vector<uint32_t> callers;  // nearest first
 };
 
+int GprWritten(const ppc::Insn& i);  // the register an instruction writes, -1 for none
+
 class Analysis {
 public:
     Analysis(const xex::Image& img, const Config& cfg);

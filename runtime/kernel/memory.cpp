@@ -75,14 +75,9 @@ static void UnmapSpace(uint8_t* b) {
     }
 }
 
-// physical memory is committed as it is handed out, through the 64 KB window, which shows it at its own address
-static bool CommitPhysical(uint32_t pa, uint32_t size) {
-    return VirtualAlloc(g_base + kPhysical64k + pa, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
-}
-
 static uint8_t* Reserve() {
-    HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, kPhysicalSize,
-                                    nullptr);
+    // committed whole: the console's GPU reads any physical page, allocated or not
+    HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kPhysicalSize, nullptr);
     // a fixed base keeps crash dumps comparable between runs
     for (uint64_t hint : {0x100000000ull, 0x200000000ull, 0x300000000ull, 0ull}) {
         void* want = hint ? reinterpret_cast<void*>(hint - kEdge) : nullptr;
@@ -488,14 +483,12 @@ uint32_t AllocPhysical(uint32_t size, uint32_t protect, uint32_t lowest, uint32_
     uint32_t hi = std::min(highest, kPhysicalSize - 1);
     // highest fit first: low memory stays free for requests limited to it
     uint32_t pa = g_physical.Alloc(size, align, lowest, hi, true);
-    // committing again would reset a watched page's protection behind the watch
-    if (pa) Unwatch(VirtualFromPhysical(pa), size);
-    if (!pa || !CommitPhysical(pa, size)) {
+    if (!pa) {
         LOGE("memory: physical allocation of %X bytes failed (%X..%X align %X), %llu KB in use", size, lowest,
              highest, align, (unsigned long long)(g_physical.Used() >> 10));
-        if (pa) g_physical.Free(pa);
         return 0;
     }
+    Unwatch(VirtualFromPhysical(pa), size);
     for (uint32_t p = pa; p < pa + size; p += kPage) g_physical_committed[p >> 12] = 1;
     uint32_t va = WindowAddress(page, pa);
     std::memset(g_base + va, 0, size);

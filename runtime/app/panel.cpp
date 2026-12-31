@@ -28,6 +28,7 @@
 
 #include <imgui_internal.h>
 
+#include "app/achievement_sound.h"
 #include "app/app.h"
 #include "app/keys_page.h"
 #include "audio/xaudio2.h"
@@ -1639,6 +1640,8 @@ bool StepPopup() {
         if (a.id == g_unlocked.front()) g_popup = a;
     }
     g_unlocked.pop_front();
+    // one carried over a relaunch already had its sound
+    if (g_carried_age == 0) PlayAchievementSound();
     g_popup_age = std::exchange(g_carried_age, 0.0f);
     return true;
 }

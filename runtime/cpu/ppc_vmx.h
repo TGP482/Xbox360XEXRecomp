@@ -463,7 +463,7 @@ inline uint32_t ppc_float_to_half(float f) {
 }
 
 // D3D formats of vupkd3d128 and vpkd3d128: values travel as floats whose low mantissa bits hold the field, around
-// 1.0 (colours unpacked) or 3.0 (everything else); guest word 3 is host lane 0
+// 1.0 (colours unpacked, a 2 bit w) or 3.0 (everything else); guest word 3 is host lane 0
 inline uint32_t ppc_biased(int32_t v) { return uint32_t(0x40400000 + v); }
 inline int32_t ppc_unbias(uint32_t bits, int32_t lo, int32_t hi) {
     return int32_t(ppc_clamp(int64_t(int32_t(bits)) - 0x40400000, lo, hi));
@@ -495,6 +495,12 @@ inline PPCVec ppc_vupkd3d(PPCVec vb, uint32_t type) {
             PPC_NOTE_ONCE("vupkd3d128 NORMSHORT2");
             x = ppc_biased(int16_t(w3 >> 16));
             y = ppc_biased(int16_t(w3));
+            break;
+        case 2:  // NORMPACKED32, 10 signed bits each from x up, then w
+            x = ppc_biased(int32_t(w3 << 22) >> 22);
+            y = ppc_biased(int32_t(w3 << 12) >> 22);
+            z = ppc_biased(int32_t(w3 << 2) >> 22);
+            w = one | (w3 >> 30);
             break;
         case 3:  // FLOAT16_2
             x = ppc_float_bits(ppc_half_to_float(w3 >> 16));
@@ -535,6 +541,10 @@ inline PPCVec ppc_vpkd3d(PPCVec vd, PPCVec vb, uint32_t type, uint32_t words, ui
         case 1:  // NORMSHORT2
             PPC_NOTE_ONCE("vpkd3d128 NORMSHORT2");
             packed[3] = uint32_t(ppc_unbias(s[3], -32767, 32767)) << 16 | (ppc_unbias(s[2], -32767, 32767) & 0xFFFF);
+            break;
+        case 2:  // NORMPACKED32
+            packed[3] = uint32_t(ppc_unbias(s[0], 0, 3)) << 30 | (ppc_unbias(s[1], -511, 511) & 0x3FF) << 20 |
+                        (ppc_unbias(s[2], -511, 511) & 0x3FF) << 10 | (ppc_unbias(s[3], -511, 511) & 0x3FF);
             break;
         case 3:  // FLOAT16_2
             packed[3] = ppc_float_to_half(f[3]) << 16 | ppc_float_to_half(f[2]);

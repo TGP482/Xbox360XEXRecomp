@@ -132,6 +132,7 @@ void LiveChanged() {
     if (!app::kGame.live) return;
     Notify(kNotifySigninChanged, kUserZero);
     Notify(kNotifyLiveConnectionChanged, OnLive() ? kLiveConnected : kLiveDisconnected);
+    ShareStats();
 }
 
 uint64_t OfflineXuid() {

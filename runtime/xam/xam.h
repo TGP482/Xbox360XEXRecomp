@@ -102,9 +102,14 @@ void ListUserPlaylists(Enumerator& e, uint32_t count);
 bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result);
 // the file the signed in player's stats are kept in, empty for stats.bin beside the profile; read on next use
 void UseStatsFile(const std::string& path);
+void ShareStats();    // with the linked players
+void TakeStats(uint32_t address, const std::vector<uint8_t>& sent);  // from the linked player with this address
+void MatchStarted();  // whoever writes our results first, the title or its host, writes them all
 
 // the session messages of XMsgStartIORequest, false for any other message
 bool SessionMessage(uint32_t message, uint32_t args);
+bool HostsMatch(uint32_t object);  // the title does, by its session object
+bool HostedBy(uint32_t address);   // a match we are in, by this linked player
 
 // the XUserWriteAchievements message of XMsgStartIORequest, false for any other message
 bool AchievementsMessage(uint32_t message, uint32_t args, uint32_t& result);

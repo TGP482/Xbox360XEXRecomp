@@ -1,16 +1,24 @@
 // Leaderboards kept on the PC. What the title writes with XSessionWriteStats is added into a stats file beside the
-// profile as its SPA's leaderboard columns aggregate, and XUserReadStats and the stats enumerators read it back. Only
-// the signed in player has stats here, so a leaderboard lists that player alone.
+// profile as its SPA's leaderboard columns aggregate, and XUserReadStats and the stats enumerators read it back. Linked
+// players send each other theirs, and stay listed here while they are away.
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/log.h"
 #include "kernel/memory.h"
+#include "xam/bytes.h"
+#include "xam/link.h"
 #include "xam/user_data.h"
 #include "xam/xam.h"
 
@@ -73,9 +81,35 @@ struct Value {
     uint64_t bits = 0;  // int32, float and int64 as their bits, double as its bits
 };
 
+using Stats = std::map<uint32_t, std::map<uint32_t, Value>>;  // view id, property id
+
+// a stat in the files and between players. Older files have anything in the type's upper bytes
+struct Record {
+    uint32_t view;
+    uint32_t property;
+    uint64_t type;
+    uint64_t bits;
+};
+
+struct Player {
+    uint64_t xuid = 0;
+    std::string name;
+    Stats stats;
+    uint32_t address = 0;  // on the link, when last heard
+};
+constexpr size_t kMaxOthers = 500;
+
+// what a player sends: their leaderboards, or as the host of a match what it gave somebody in it
+enum Kind : uint8_t { kBoards, kResults };
+
+// whoever reports our results for the match, so they are not counted twice where everyone in it does
+enum class Writer { Nobody, Title, Host };
+std::atomic<Writer> g_writer{Writer::Nobody};
+
 std::mutex g_lock;
-std::map<uint32_t, std::vector<Column>> g_views;           // the SPA's leaderboards by view id
-std::map<uint32_t, std::map<uint32_t, Value>> g_stats;     // view id, property id
+std::map<uint32_t, std::vector<Column>> g_views;  // the SPA's leaderboards by view id
+Stats g_stats;                                    // ours
+std::vector<Player> g_others;                     // everyone met online, the last one first
 std::string g_file;
 bool g_loaded = false;
 
@@ -123,39 +157,88 @@ void LoadViews() {
 }
 
 std::string DefaultFile() { return ProfileDir() + "/stats.bin"; }
+std::string OthersFile() { return DataDir() + "/leaderboards.bin"; }
+
+Bytes ReadFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(f), {});
+}
+
+void WriteFile(const std::string& path, const Bytes& bytes) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())))
+        LOGE("stats: %s could not be written", path.c_str());
+}
+
+void PutStats(Bytes& out, const Stats& stats) {
+    for (const auto& [view, properties] : stats)
+        for (const auto& [property, v] : properties) Put(out, Record{view, property, v.type, v.bits});
+}
+
+Stats GetStats(Reader& reader) {
+    Stats stats;
+    while (reader.More()) {
+        Record r = reader.Get<Record>();
+        if (reader.Ok()) stats[r.view][r.property] = {uint8_t(r.type), r.bits};
+    }
+    return stats;
+}
+
+void PutPlayer(Bytes& out, uint64_t xuid, const std::string& name, const Stats& stats) {
+    std::array<char, kGamertagChars> text{};
+    name.copy(text.data(), text.size() - 1);
+    Put(out, xuid);
+    Put(out, text);
+    PutStats(out, stats);
+}
+
+Player GetPlayer(Reader& reader) {
+    Player p;
+    p.xuid = reader.Get<uint64_t>();
+    for (char c : reader.Get<std::array<char, kGamertagChars>>())
+        if (uint8_t(c) >= ' ') p.name += c;
+    p.name.resize(std::min<size_t>(p.name.size(), kGamertagChars - 1));
+    p.stats = GetStats(reader);
+    return p;
+}
+
+void LoadOthers() {
+    Bytes file = ReadFile(OthersFile());
+    Reader reader(file);
+    while (reader.More()) {
+        Bytes player = reader.Take(reader.Get<uint32_t>());
+        Reader one(player);
+        Player p = GetPlayer(one);
+        if (one.Ok()) g_others.push_back(std::move(p));
+    }
+}
+
+void SaveOthers() {
+    Bytes file;
+    for (const Player& p : g_others) {
+        Bytes player;
+        PutPlayer(player, p.xuid, p.name, p.stats);
+        Put(file, uint32_t(player.size()));
+        file.insert(file.end(), player.begin(), player.end());
+    }
+    WriteFile(OthersFile(), file);
+}
 
 void Load() {
     if (g_loaded) return;
     g_loaded = true;
     if (g_views.empty()) LoadViews();
     if (g_file.empty()) g_file = DefaultFile();
-    g_stats.clear();
-    FILE* f = std::fopen(g_file.c_str(), "rb");
-    if (!f) return;
-    struct {
-        uint32_t view, property;
-        Value value;
-    } record;
-    while (std::fread(&record, sizeof(record), 1, f) == 1) g_stats[record.view][record.property] = record.value;
-    std::fclose(f);
+    Bytes file = ReadFile(g_file);
+    Reader reader(file);
+    g_stats = GetStats(reader);
+    if (g_others.empty()) LoadOthers();
 }
 
 void Save() {
-    FILE* f = std::fopen(g_file.c_str(), "wb");
-    if (!f) {
-        LOGE("stats: %s could not be written", g_file.c_str());
-        return;
-    }
-    for (auto& [view, properties] : g_stats) {
-        for (auto& [property, value] : properties) {
-            struct {
-                uint32_t view, property;
-                Value value;
-            } record{view, property, value};
-            std::fwrite(&record, sizeof(record), 1, f);
-        }
-    }
-    std::fclose(f);
+    Bytes file;
+    PutStats(file, g_stats);
+    WriteFile(g_file, file);
 }
 
 const Column* FindColumn(uint32_t view, uint32_t property) {
@@ -197,37 +280,116 @@ void Store(uint32_t view, uint32_t property, const Value& v) {
     kept = sum ? Add(kept, v) : v;
 }
 
+void Share() {
+    if (!OnLive()) return;
+    Bytes out{kBoards};
+    PutPlayer(out, Xuid(), Gamertag(), g_stats);
+    link::ShareStats(out);
+}
+
+// a match's results for our player
+void AddResults(const Stats& results, Writer writer) {
+    Writer first = Writer::Nobody;
+    if (!g_writer.compare_exchange_strong(first, writer) && first != writer) return;
+    for (const auto& [view, properties] : results)
+        for (const auto& [property, v] : properties) Store(view, property, v);
+    Save();
+    Share();
+    LOGR("stats: %zu views written%s", results.size(), writer == Writer::Host ? " by the host" : "");
+}
+
+// Live kept what a host reports for the others in its match, here each of them does
+void SendResults(uint64_t xuid, const Stats& results) {
+    auto p = std::find_if(g_others.begin(), g_others.end(), [&](const Player& other) { return other.xuid == xuid; });
+    if (p == g_others.end()) return;
+    Bytes out{kResults};
+    PutPlayer(out, xuid, "", results);
+    link::SendStats(p->address, out);
+}
+
 uint32_t WriteStats(uint32_t args) {
     uint64_t xuid = R64(args + 8);
-    uint32_t count = R32(args + 16);
     uint32_t views = R32(args + 20);
-    if (!Ours(xuid)) return kErrorSuccess;
-    for (uint32_t i = 0; i < count; i++) {
+    Stats results;
+    for (uint32_t i = 0; i < R32(args + 16); i++) {
         uint32_t view = views + i * kWrittenView;
         uint32_t properties = R32(view + 8);
         for (uint32_t j = 0; j < R32(view + 4); j++) {
             uint32_t p = properties + j * kPropertySize;
-            Store(R32(view), R32(p), ReadValue(p + kPropertyData));
+            results[R32(view)][R32(p)] = ReadValue(p + kPropertyData);
         }
     }
-    Save();
-    LOGR("stats: %u views written", count);
+    if (Ours(xuid)) AddResults(results, Writer::Title);
+    else if (HostsMatch(R32(args))) SendResults(xuid, results);
     return kErrorSuccess;
 }
 
-// a column's value for our player, or its type at zero for another
-Value Stat(uint32_t view, uint16_t attribute, bool ours) {
+// only what this title's leaderboards have
+void Check(Stats& stats) {
+    for (auto& [view, properties] : stats)
+        std::erase_if(properties, [view = view](const auto& stat) {
+            return !FindColumn(view, stat.first) || stat.second.type != TypeOfProperty(stat.first);
+        });
+    std::erase_if(stats, [](const auto& view) { return view.second.empty(); });
+}
+
+void TakeBoards(Player&& p) {
+    constexpr uint64_t kLiveAccount = 0x0009;  // the top 16 bits
+    if (p.xuid >> 48 != kLiveAccount || Ours(p.xuid)) return;
+    LOGR("stats: %zu leaderboards from %s", p.stats.size(), p.name.c_str());
+    std::erase_if(g_others, [&](const Player& other) { return other.xuid == p.xuid; });
+    g_others.insert(g_others.begin(), std::move(p));
+    if (g_others.size() > kMaxOthers) g_others.pop_back();
+    SaveOthers();
+}
+
+const Stats* StatsOf(uint64_t xuid) {
+    if (Ours(xuid)) return &g_stats;
+    for (const Player& p : g_others)
+        if (p.xuid == xuid) return &p.stats;
+    return nullptr;
+}
+
+std::string NameOf(uint64_t xuid) {
+    if (Ours(xuid)) return Gamertag();
+    for (const Player& p : g_others)
+        if (p.xuid == xuid) return p.name;
+    return "";
+}
+
+// a column's value for a player, or its type at zero for one with none
+Value Stat(uint32_t view, uint16_t attribute, const Stats* player) {
     auto it = g_views.find(view);
     if (it == g_views.end()) return {};
     for (const Column& c : it->second) {
         if (c.attribute != attribute) continue;
         Value zero{TypeOfProperty(c.property), 0};
-        auto stats = g_stats.find(view);
-        if (!ours || stats == g_stats.end()) return zero;
+        if (!player) return zero;
+        auto stats = player->find(view);
+        if (stats == player->end()) return zero;
         auto kept = stats->second.find(c.property);
         return kept != stats->second.end() ? kept->second : zero;
     }
     return {};
+}
+
+// everyone with stats in a leaderboard, the best first
+std::vector<uint64_t> Ranked(uint32_t view) {
+    std::vector<std::pair<int64_t, uint64_t>> rated;
+    auto add = [&](uint64_t xuid, const Stats& stats) {
+        if (stats.contains(view)) rated.push_back({int64_t(Stat(view, kColumnRating, &stats).bits), xuid});
+    };
+    add(Xuid(), g_stats);
+    for (const Player& p : g_others) add(p.xuid, p.stats);
+    std::stable_sort(rated.begin(), rated.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<uint64_t> out;
+    for (const auto& player : rated) out.push_back(player.second);
+    return out;
+}
+
+// where a player is in that list, its size when not there
+size_t PlaceOf(const std::vector<uint64_t>& ranked, uint64_t xuid) {
+    return size_t(std::find(ranked.begin(), ranked.end(), Ours(xuid) ? Xuid() : xuid) - ranked.begin());
 }
 
 void PutString(Space& space, uint32_t data, const char* text) {
@@ -240,41 +402,34 @@ void PutString(Space& space, uint32_t data, const char* text) {
     W32(data + kDataValue + 4, at);
 }
 
-void PutColumn(Space& space, uint32_t column, uint32_t view, uint16_t attribute, uint32_t rank, bool ours) {
+void PutColumn(Space& space, uint32_t column, uint32_t view, uint16_t attribute, uint32_t rank, uint64_t xuid) {
     W16(column, attribute);
     uint32_t data = column + kColumnData;
     if (attribute == kColumnGamertag) {
-        PutString(space, data, ours ? Gamertag().c_str() : "");
+        PutString(space, data, NameOf(xuid).c_str());
         return;
     }
-    Value v = attribute == kColumnRank ? Value{kInt32, rank} : Stat(view, attribute, ours);
+    Value v = attribute == kColumnRank ? Value{kInt32, rank} : Stat(view, attribute, StatsOf(xuid));
     W8(data + kDataType, v.type);
     if (v.type == kInt32 || v.type == kFloat) W32(data + kDataValue, uint32_t(v.bits));
     else W64(data + kDataValue, v.bits);
 }
 
-// our player's row ranks first, any other XUID's is empty
-void PutRow(Space& space, uint32_t row, uint32_t spec, uint64_t xuid) {
+// rank 0 for a player who is not on the leaderboard
+void PutRow(Space& space, uint32_t row, uint32_t spec, uint32_t rank, uint64_t xuid) {
     uint32_t view = R32(spec);
     uint32_t count = R32(spec + 4);
-    bool ours = Ours(xuid);
-    uint32_t rank = ours ? 1 : 0;
     W64(row, xuid);
     W32(row + kRowRank, rank);
-    W64(row + kRowRating, Stat(view, kColumnRating, ours).bits);
-    std::string name = ours ? Gamertag() : "";
+    W64(row + kRowRating, Stat(view, kColumnRating, StatsOf(xuid)).bits);
+    std::string name = NameOf(xuid);
     std::memcpy(HostPtr(row + kRowGamertag), name.c_str(), std::min<size_t>(name.size() + 1, kGamertagChars));
     uint32_t columns = space.Take(count * kColumnSize);
     if (!columns) return;
     W32(row + kRowColumnCount, count);
     W32(row + kRowColumns, columns);
     for (uint32_t i = 0; i < count; i++)
-        PutColumn(space, columns + i * kColumnSize, view, R16(spec + kSpecColumns + i * 2), rank, ours);
-}
-
-bool HasStats(uint32_t view) {
-    auto it = g_stats.find(view);
-    return it != g_stats.end() && !it->second.empty();
+        PutColumn(space, columns + i * kColumnSize, view, R16(spec + kSpecColumns + i * 2), rank, xuid);
 }
 
 // XUSER_STATS_READ_RESULTS at the space's start: a view per spec, a row per XUID
@@ -288,12 +443,17 @@ void PutResults(Space& space, uint32_t specs, uint32_t spec_count, const std::ve
         uint32_t spec = specs + i * kSpecSize;
         uint32_t view = views + i * kViewSize;
         uint32_t rows = space.Take(uint32_t(xuids.size()) * kRowSize);
+        std::vector<uint64_t> ranked = Ranked(R32(spec));
         W32(view, R32(spec));
-        W32(view + 4, HasStats(R32(spec)) ? 1 : 0);
+        W32(view + 4, uint32_t(ranked.size()));
         if (!rows) continue;
         W32(view + 8, uint32_t(xuids.size()));
         W32(view + 12, rows);
-        for (size_t r = 0; r < xuids.size(); r++) PutRow(space, rows + uint32_t(r) * kRowSize, spec, xuids[r]);
+        for (size_t r = 0; r < xuids.size(); r++) {
+            size_t place = PlaceOf(ranked, xuids[r]);
+            uint32_t rank = place < ranked.size() ? uint32_t(place) + 1 : 0;
+            PutRow(space, rows + uint32_t(r) * kRowSize, spec, rank, xuids[r]);
+        }
     }
 }
 
@@ -325,10 +485,35 @@ bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result) {
 }
 
 void UseStatsFile(const std::string& path) {
-    std::lock_guard lock(g_lock);
-    g_file = path.empty() ? DefaultFile() : path;
-    g_loaded = false;
+    {
+        std::lock_guard lock(g_lock);
+        g_file = path.empty() ? DefaultFile() : path;
+        g_loaded = false;
+    }
+    ShareStats();
 }
+
+void ShareStats() {
+    if (!OnLive()) return;
+    std::lock_guard lock(g_lock);
+    Load();
+    Share();
+}
+
+void TakeStats(uint32_t address, const Bytes& sent) {
+    std::lock_guard lock(g_lock);
+    Load();
+    Reader reader(sent);
+    uint8_t kind = reader.Get<uint8_t>();
+    Player p = GetPlayer(reader);
+    if (!reader.Ok()) return;
+    Check(p.stats);
+    p.address = address;
+    if (kind == kBoards) TakeBoards(std::move(p));
+    if (kind == kResults && Ours(p.xuid) && HostedBy(address)) AddResults(p.stats, Writer::Host);
+}
+
+void MatchStarted() { g_writer = Writer::Nobody; }
 
 }  // namespace xam
 
@@ -336,8 +521,8 @@ namespace kernel {
 
 using namespace xam;
 
-// (title, by rank, rank or XUID, rows, spec count, specs, buffer size out, handle out): our player is every
-// leaderboard's only row, at rank 1, listed by rank from 1 or around our XUID
+// (title, by rank, rank or XUID, rows, spec count, specs, buffer size out, handle out): the first spec's leaderboard
+// from a rank on, or with a player in the middle
 XAM_EXPORT(0x2F7, XamUserCreateStatsEnumerator) {
     constexpr uint32_t kTextBytes = 64;  // the gamertag column's text, room for each
     bool by_rank = a[1] != 0;
@@ -346,9 +531,12 @@ XAM_EXPORT(0x2F7, XamUserCreateStatsEnumerator) {
     uint32_t spec_count = a[4];
     std::lock_guard lock(g_lock);
     Load();
-    bool listed = by_rank ? key <= 1 : Ours(key);
     std::vector<uint64_t> xuids;
-    if (listed && a[3]) xuids.push_back(by_rank ? Xuid() : key);
+    if (spec_count) xuids = Ranked(R32(specs));
+    size_t place = by_rank ? std::max<uint64_t>(key, 1) - 1 : PlaceOf(xuids, key);
+    size_t rows = a[3];
+    size_t first = std::min(by_rank || place == xuids.size() ? place : place - std::min(place, rows / 2), xuids.size());
+    xuids = {xuids.begin() + first, xuids.begin() + std::min(first + rows, xuids.size())};
     uint32_t bytes = kResultsSize + spec_count * kViewSize;
     for (uint32_t i = 0; i < spec_count; i++)
         bytes += uint32_t(xuids.size()) * (kRowSize + R32(specs + i * kSpecSize + 4) * (kColumnSize + kTextBytes));

@@ -24,6 +24,10 @@ std::vector<Player> Players();  // the others, none when the link is off
 // the matches we host, in session.cpp's own bytes, kept up to date on every linked PC
 void Share(const std::vector<uint8_t>& matches);
 std::vector<std::pair<uint32_t, std::vector<uint8_t>>> Matches();  // the others' by address
+// leaderboards, in stats.cpp's own bytes, which always arrive. Every linked player gets our newest ones, and the one
+// with this address the results of a match we hosted
+void ShareStats(const std::vector<uint8_t>& stats);
+void SendStats(uint32_t address, const std::vector<uint8_t>& results);
 // asked over and over while the title finds no match to join: true once it is this player's turn to host one
 bool OursToHost();
 

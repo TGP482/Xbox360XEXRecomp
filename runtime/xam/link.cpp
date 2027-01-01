@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -64,11 +65,19 @@ constexpr size_t kMark = 4;
 constexpr size_t kHeader = 1 + kMark + 8;
 constexpr size_t kTag = 16;
 // its text starts with one of these
-enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed, kMatches, kLooking };
+enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed, kMatches, kLooking, kPart, kTaken };
 constexpr size_t kPingBody = 8 + kernel::kXnAddrSize;  // the sender's clock and XNADDR, then its name
 constexpr size_t kDataBody = 4;                        // from and to, then the title's packet
 constexpr size_t kOther = sizeof(Id) + 6;              // kOthers: id, address and port of each player we hear
 // kPassOn: an id and a packet for that player, who gets the packet alone as kPassed
+// kPart: this, then some of a parcel. kTaken: the number of one that is all there
+struct PartHead {
+    uint32_t number;
+    uint16_t part;
+    uint16_t parts;
+};
+constexpr size_t kPartSize = 1000;  // fits in a packet on any route
+constexpr size_t kMaxParts = 256;
 
 // Windows' crypto
 
@@ -180,6 +189,13 @@ bool MakeSecret(const std::string& password, Key& out) {
 
 // Players
 
+// something that has to arrive. Its parts go out with every beat until the player says they are all there
+struct Parcel {
+    uint32_t number = 0;
+    bool boards = false;
+    Bytes data;
+};
+
 struct Peer {
     Peer(const Key& out, const Key& in) : out(out), in(in) {}
 
@@ -201,12 +217,17 @@ struct Peer {
     int ping = 0;
     Bytes matches;  // the open ones it hosts
     Clock::time_point looked{};  // for a match, and found none
+    std::deque<Parcel> outbox;  // the first one is on its way
+    uint32_t coming = 0;        // the number of the one on its way here
+    std::vector<Bytes> parts;   // what is here of it
+    uint32_t taken = 0;         // the last whole one
 };
 
 // where a player's counters stood when it went. One that returns has the same key, and a counter must never repeat
 struct Past {
     uint64_t sent = 0;
     uint64_t newest = 0;
+    uint32_t taken = 0;
 };
 
 // a player another one told us about
@@ -230,7 +251,8 @@ struct Group {
     std::map<Id, Past> past;
     std::map<Id, Other> others;
     std::vector<sockaddr_in> met;  // to be remembered
-    uint32_t given = 0;  // made up addresses
+    uint32_t given = 0;    // made up addresses
+    uint32_t parcels = 0;  // their numbers
     Clock::time_point beat{};
     // for a match, and found none
     Clock::time_point looked{};
@@ -241,6 +263,7 @@ struct Group {
 std::mutex g_lock;
 std::unique_ptr<Group> g_group;
 Bytes g_matches;  // ours
+Bytes g_boards;
 int g_run = 0;  // counts Connect and Disconnect, so the thread of an old one ends
 std::atomic<bool> g_on{false};
 
@@ -307,7 +330,7 @@ Bytes Ping(Peer& p) {
 
 void Drop(const Peer& p) {
     Group& g = *g_group;
-    g.past[p.id] = {p.sent, p.newest};
+    g.past[p.id] = {p.sent, p.newest, p.taken};
     std::erase_if(g.peers, [&](const std::unique_ptr<Peer>& other) { return other.get() == &p; });
 }
 
@@ -329,6 +352,7 @@ Peer* AddPeer(const uint8_t* id, View point) {
     p.address = NewAddress();
     p.sent = g.past[p.id].sent;
     p.newest = g.past[p.id].newest;
+    p.taken = g.past[p.id].taken;
     return &p;
 }
 
@@ -377,6 +401,70 @@ bool Fresh(Peer& p, uint64_t counter) {
     return true;
 }
 
+// a title's packet on its way to it
+struct Delivery {
+    uint32_t address;
+    uint16_t from;
+    uint16_t to;
+    Bytes data;
+};
+
+void SendParcel(Peer& p) {
+    const Parcel& parcel = p.outbox.front();
+    View left = parcel.data;
+    PartHead head{parcel.number, 0, uint16_t((left.size() + kPartSize - 1) / kPartSize)};
+    for (; !left.empty(); head.part++) {
+        View part = left.first(std::min(left.size(), kPartSize));
+        Seal(p, kPart, {View(reinterpret_cast<uint8_t*>(&head), sizeof(head)), part});
+        left = left.subspan(part.size());
+    }
+}
+
+void Post(Peer& p, bool boards, const Bytes& data) {
+    if (data.empty() || data.size() > kPartSize * kMaxParts) return;
+    // newer leaderboards take the place of ones that have not left yet
+    if (boards)
+        std::erase_if(p.outbox, [first = p.outbox.empty() ? 0 : p.outbox[0].number](const Parcel& old) {
+            return old.boards && old.number != first;
+        });
+    p.outbox.push_back({++g_group->parcels, boards, data});
+    if (p.outbox.size() == 1) SendParcel(p);
+}
+
+// what came, for after the lock
+struct Arrived {
+    std::vector<Delivery> packets;
+    std::vector<std::pair<uint32_t, Bytes>> stats;  // and whose address it came from
+};
+
+void OnPart(Peer& p, View body, Arrived& out) {
+    PartHead head;
+    if (!p.linked || body.size() <= sizeof(head)) return;
+    std::memcpy(&head, body.data(), sizeof(head));
+    if (head.number > p.taken) {
+        if (head.parts > kMaxParts || head.part >= head.parts) return;
+        if (head.number != p.coming) p.parts.clear();
+        p.coming = head.number;
+        p.parts.resize(head.parts);
+        p.parts[head.part].assign(body.begin() + sizeof(head), body.end());
+        if (std::any_of(p.parts.begin(), p.parts.end(), [](const Bytes& part) { return part.empty(); })) return;
+        Bytes& whole = out.stats.emplace_back(p.address, Bytes()).second;
+        for (const Bytes& part : p.parts) whole.insert(whole.end(), part.begin(), part.end());
+        p.parts.clear();
+        p.taken = head.number;
+    }
+    Seal(p, kTaken, {body.first(sizeof(head.number))});
+}
+
+void OnTaken(Peer& p, View body) {
+    uint32_t number;
+    if (body.size() != sizeof(number) || p.outbox.empty()) return;
+    std::memcpy(&number, body.data(), sizeof(number));
+    if (p.outbox.front().number != number) return;
+    p.outbox.pop_front();
+    if (!p.outbox.empty()) SendParcel(p);
+}
+
 void OnPing(Peer& p, View body) {
     if (body.size() < kPingBody) return;
     Seal(p, kPong, {body.first(8)});
@@ -387,6 +475,7 @@ void OnPing(Peer& p, View body) {
     if (p.linked) return;
     p.linked = true;
     LOGR("link: %s joined", p.name.c_str());
+    Post(p, true, g_boards);
 }
 
 // the players we hear ourselves, for p to greet. They all get this at once, and two that greet each other at the same
@@ -439,24 +528,16 @@ void PassOn(View body) {
     if (Peer* to = Between(id)) Seal(*to, kPassed, {body.subspan(sizeof(Id))});
 }
 
-// a title's packet on its way to it
-struct Delivery {
-    uint32_t address;
-    uint16_t from;
-    uint16_t to;
-    Bytes data;
-};
-
-void OnData(Peer& p, View body, std::vector<Delivery>& out) {
+void OnData(Peer& p, View body, Arrived& out) {
     if (!p.linked || body.size() < kDataBody) return;
     uint16_t ports[2];
     std::memcpy(ports, body.data(), sizeof(ports));
-    out.push_back({p.address, ports[0], ports[1], Bytes(body.begin() + kDataBody, body.end())});
+    out.packets.push_back({p.address, ports[0], ports[1], Bytes(body.begin() + kDataBody, body.end())});
 }
 
-void OnPacket(View packet, const From& from, std::vector<Delivery>& out);
+void OnPacket(View packet, const From& from, Arrived& out);
 
-void OnSealed(View packet, const From& from, std::vector<Delivery>& out) {
+void OnSealed(View packet, const From& from, Arrived& out) {
     if (packet.size() < kHeader + 1 + kTag) return;
     auto& peers = g_group->peers;
     auto sender = [&](const std::unique_ptr<Peer>& p) { return !std::memcmp(p->id.data(), &packet[1], kMark); };
@@ -492,6 +573,8 @@ void OnSealed(View packet, const From& from, std::vector<Delivery>& out) {
             break;
         case kMatches: p.matches.assign(body.begin(), body.end()); break;
         case kLooking: p.looked = Clock::now(); break;
+        case kPart: OnPart(p, body, out); break;
+        case kTaken: OnTaken(p, body); break;
         // one player in between at most
         case kPassOn:
             if (p.linked && !from.between) PassOn(body);
@@ -502,7 +585,7 @@ void OnSealed(View packet, const From& from, std::vector<Delivery>& out) {
     }
 }
 
-void OnPacket(View packet, const From& from, std::vector<Delivery>& out) {
+void OnPacket(View packet, const From& from, Arrived& out) {
     if (packet.empty()) return;
     if (packet[0] == kHello) OnHello(packet, from);
     if (packet[0] == kSealed) OnSealed(packet, from, out);
@@ -520,6 +603,7 @@ void Beat() {
             if (!Direct(p) && p.at.sin_port) SendRaw(Ping(p), p.at);
             if (p.linked) TellOthers(p);
             if (p.linked) Seal(p, kMatches, {g_matches});
+            if (!p.outbox.empty()) SendParcel(p);
             bool remember = p.linked && Direct(p) && !p.met && !kernel::Private(p.at.sin_addr.s_addr);
             if (remember) g.met.push_back(p.at);
             p.met |= remember;
@@ -623,7 +707,7 @@ bool OpenSocket(Group& g) {
     return false;
 }
 
-void Receive(std::vector<Delivery>& out) {
+void Receive(Arrived& out) {
     constexpr int kAtOnce = 256;  // a flood must not hold the lock
     static uint8_t buffer[65536];
     for (int i = 0; i < kAtOnce; i++) {
@@ -660,7 +744,7 @@ void Run(int run, std::string password) {
         FD_SET(s, &set);
         timeval wait{0, 50000};
         ::select(0, &set, nullptr, nullptr, &wait);
-        std::vector<Delivery> out;
+        Arrived out;
         std::vector<sockaddr_in> met;
         {
             std::lock_guard lock(g_lock);
@@ -671,7 +755,8 @@ void Run(int run, std::string password) {
         }
         for (const sockaddr_in& at : met) Remember(at);
         // without the lock, as net.cpp asks the link things while it holds its own
-        for (const Delivery& d : out) kernel::ToTitle(d.address, d.from, d.to, d.data.data(), int(d.data.size()));
+        for (const Delivery& d : out.packets) kernel::ToTitle(d.address, d.from, d.to, d.data.data(), int(d.data.size()));
+        for (const auto& [address, sent] : out.stats) TakeStats(address, sent);
     }
 }
 
@@ -759,6 +844,19 @@ std::vector<std::pair<uint32_t, Bytes>> Matches() {
     for (auto& p : g_group->peers)
         if (p->linked && !p->matches.empty()) out.push_back({p->address, p->matches});
     return out;
+}
+
+void ShareStats(const Bytes& stats) {
+    std::lock_guard lock(g_lock);
+    g_boards = stats;
+    if (!g_group) return;
+    for (auto& p : g_group->peers)
+        if (p->linked) Post(*p, true, g_boards);
+}
+
+void SendStats(uint32_t address, const Bytes& results) {
+    std::lock_guard lock(g_lock);
+    if (Peer* p = Find(address)) Post(*p, false, results);
 }
 
 // of the players looking at the same time it is the one with the lowest id

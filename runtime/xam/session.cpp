@@ -4,11 +4,11 @@
 #include <array>
 #include <map>
 #include <mutex>
-#include <span>
 #include <utility>
 #include <vector>
 
 #include "core/log.h"
+#include "xam/bytes.h"
 #include "xam/link.h"
 #include "xam/user_data.h"
 #include "xam/xam.h"
@@ -18,8 +18,6 @@ namespace xam {
 using namespace kernel;
 
 namespace {
-
-using Bytes = std::vector<uint8_t>;
 
 // what the messages set, and their arguments
 constexpr uint32_t kMsgContext = 0xB0006;   // user, 64 bit XUID at 8, context, value
@@ -69,6 +67,7 @@ struct Session {
     std::array<uint8_t, 16> key{};
     std::vector<Member> players;
     bool started = false;
+    uint32_t host = 0;  // the linked player's address, 0 when it is ours
 };
 
 // an open match as its host tells the others. Its contexts follow, then each property's id, size and value
@@ -112,6 +111,8 @@ void Create(uint32_t args) {
         OwnXnAddr(static_cast<uint8_t*>(HostPtr(info + kInfoAddress)));
         Random(info + kInfoKey, 16);
         Random(R32(args + 0x18), 8);
+    } else {
+        s.host = link::AddressOf(static_cast<const uint8_t*>(HostPtr(info + kInfoAddress)));
     }
     std::memcpy(s.id.data(), HostPtr(info), s.id.size());
     std::memcpy(s.key.data(), HostPtr(info + kInfoKey), s.key.size());
@@ -182,12 +183,6 @@ std::array<uint32_t, 4> Slots(const Session& s) {
     return {s.public_slots - filled_public, s.private_slots - filled_private, filled_public, filled_private};
 }
 
-template <class T>
-void Put(Bytes& out, const T& value) {
-    const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
-    out.insert(out.end(), bytes, bytes + sizeof(T));
-}
-
 // shows the linked players every match of ours they can join
 void Share() {
     std::map<uint32_t, Bytes> properties = g_properties;
@@ -213,34 +208,6 @@ void Share() {
 }
 
 // Searching
-
-// what another player sent, so it can be anything
-class Reader {
-public:
-    explicit Reader(std::span<const uint8_t> left) : left_(left) {}
-    bool Ok() const { return ok_; }
-    bool More() const { return ok_ && !left_.empty(); }
-
-    Bytes Take(size_t size) {
-        ok_ = ok_ && size <= left_.size();
-        if (!ok_) return {};
-        Bytes out(left_.begin(), left_.begin() + size);
-        left_ = left_.subspan(size);
-        return out;
-    }
-
-    template <class T>
-    T Get() {
-        T value{};
-        Bytes bytes = Take(sizeof(T));
-        if (ok_) std::memcpy(&value, bytes.data(), sizeof(T));
-        return value;
-    }
-
-private:
-    std::span<const uint8_t> left_;
-    bool ok_ = true;
-};
 
 std::vector<Match> Matches() {
     std::vector<Match> out;
@@ -367,6 +334,7 @@ bool SessionMessage(uint32_t message, uint32_t args) {
         case kMsgStart:
         case kMsgEnd:
             g_sessions[R32(args)].started = message == kMsgStart;
+            if (message == kMsgStart) MatchStarted();
             LOGR("session: match %s", message == kMsgStart ? "started" : "over");
             break;
         case kMsgRegister: Register(args); return true;
@@ -376,6 +344,17 @@ bool SessionMessage(uint32_t message, uint32_t args) {
     }
     Share();
     return true;
+}
+
+bool HostsMatch(uint32_t object) {
+    std::lock_guard lock(g_lock);
+    auto it = g_sessions.find(object);
+    return it != g_sessions.end() && (it->second.flags & kHost);
+}
+
+bool HostedBy(uint32_t address) {
+    std::lock_guard lock(g_lock);
+    return std::any_of(g_sessions.begin(), g_sessions.end(), [&](const auto& s) { return s.second.host == address; });
 }
 
 }  // namespace xam

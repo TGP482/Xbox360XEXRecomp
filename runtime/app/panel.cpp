@@ -1889,7 +1889,11 @@ void EndRow(const RowBox& box) {
 bool ItemFocused() {
     // the arrow keys start from the row under the mouse, its own arrows included
     bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
-    if (hovered && !g_show_focus) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+    if (hovered && !g_show_focus) {
+        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        // set by it after a press by key or button, a mouse that stays still could then click nothing on the row
+        ImGui::GetCurrentContext()->NavDisableMouseHover = false;
+    }
     NoteLit();
     if (!ImGui::IsItemFocused()) return false;
     g_hidden_focus = ImGui::IsItemVisible() && !hovered;

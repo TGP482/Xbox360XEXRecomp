@@ -387,6 +387,7 @@ int Send(const Socket& k, const uint8_t* data, int len, const sockaddr_in* to) {
     uint32_t address = to ? to->sin_addr.s_addr : 0;
     bool everyone = address == INADDR_BROADCAST;
     if (!everyone) g_peer_sent = GetTickCount64();
+    if (g_instance) PortOf(k.s);  
     if (link::MadeUp(address) || (everyone && link::On())) {
         link::Send(address, PortOf(k.s), to->sin_port, data, len);
         return len;

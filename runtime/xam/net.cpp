@@ -297,9 +297,7 @@ bool Hears(uint32_t address) {
     if (address == g_local || address == htonl(INADDR_LOOPBACK)) return true;
     if (link::On()) return false;
     if (!app::g_dashboard || Private(address)) return true;
-    for (const Card& card : Cards())
-        if ((address & card.mask) == (card.address & card.mask)) return true;
-    return address == JoinAddress();
+    return OnNetworkOf(Cards(), address) || address == JoinAddress();
 }
 
 // one datagram, or a stream's next bytes, which have no sender
@@ -497,6 +495,11 @@ std::vector<Card> Cards() {
         if (up && mask) out.push_back({card.iiAddress.AddressIn.sin_addr.s_addr, mask});
     }
     return out;
+}
+
+bool OnNetworkOf(const std::vector<Card>& cards, uint32_t address) {
+    return std::any_of(cards.begin(), cards.end(),
+                       [&](const Card& card) { return (address & card.mask) == (card.address & card.mask); });
 }
 
 // never to a port of another program on this PC

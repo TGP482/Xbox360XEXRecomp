@@ -58,8 +58,7 @@ void DrawServer() {
     std::vector<link::Player> players = link::Players();
     for (const link::Player& player : players) PlayerRow(player);
     if (players.empty()) GreyRow(on ? "LOOKING FOR PLAYERS" : "NOT CONNECTED");
-    constexpr size_t kHardToGuess = 8;
-    SetHint(s.server_password.size() < kHardToGuess
+    SetHint(s.server_password.size() < link::kHardToGuess
                 ? "Use 8 letters or more, strangers can guess a shorter password"
                 : "Type the same password, and each other's IP over the internet");
 }

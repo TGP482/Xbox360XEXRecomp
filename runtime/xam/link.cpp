@@ -19,8 +19,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <thread>
+#include <utility>
 
 #include "app/app.h"
 #include "core/log.h"
@@ -53,6 +55,9 @@ constexpr auto kSettle = std::chrono::milliseconds(500);
 constexpr auto kLookedLately = std::chrono::seconds(1);
 constexpr auto kWaitedLong = std::chrono::seconds(5);
 constexpr auto kPause = std::chrono::milliseconds(250);  // between a player's parcels, as each is written to disk
+// strangers get this many wrong passwords between them, then nobody hears one until the time is up
+constexpr size_t kMostGuesses = 16;
+constexpr auto kGuessTime = std::chrono::minutes(10);
 constexpr char kResume[] = "XEX_LINK";  // in the environment while the link is on, which a restarted title inherits
 
 // a greeting: kHello, public key, and an HMAC only someone with the password can make
@@ -257,7 +262,12 @@ struct Group {
     KeyPair pair;
     Id id{};
     SOCKET socket = INVALID_SOCKET;
+    bool easy = false;  // the password is short
     std::vector<sockaddr_in> tries;  // where others may be, greeted every beat
+    std::vector<kernel::Card> cards;
+    std::set<Key> guesses;  // proofs made with a wrong password. A player who mistyped it sends the same one every time
+    Clock::time_point guessed{};
+    bool told_easy = false;
     std::vector<std::unique_ptr<Peer>> peers;
     std::map<Id, Past> past;
     std::map<Id, Other> others;
@@ -381,10 +391,39 @@ void Heard(Peer& p, const From& from, bool newest) {
     p.direct = Clock::now();
 }
 
+// not on our networks, nobody typed the address in, and no player told us about it
+bool Stranger(const sockaddr_in& at) {
+    Group& g = *g_group;
+    uint32_t address = at.sin_addr.s_addr;
+    auto tried = [&](const sockaddr_in& other) { return other.sin_addr.s_addr == address; };
+    auto told = [&](const auto& other) { return tried(other.second.at); };
+    return !kernel::Private(address) && !kernel::OnNetworkOf(g.cards, address) &&
+           std::none_of(g.tries.begin(), g.tries.end(), tried) && std::none_of(g.others.begin(), g.others.end(), told);
+}
+
+void Guessed(View proof) {
+    Group& g = *g_group;
+    Key guess;
+    std::memcpy(guess.data(), proof.data(), guess.size());
+    g.guesses.insert(guess);
+    if (g.guesses.size() == kMostGuesses) LOGR("link: strangers are guessing the password, not heard for a while");
+}
+
 void OnHello(View packet, const From& from) {
     Group& g = *g_group;
     if (packet.size() != kHelloSize) return;
-    if (!Same(Hmac(g.secret, {packet.first(kHelloBody)}), packet.subspan(kHelloBody))) return;
+    bool stranger = !from.between && Stranger(from.at);
+    if (stranger && g.guesses.size() >= kMostGuesses) return;
+    View proof = packet.subspan(kHelloBody);
+    if (!Same(Hmac(g.secret, {packet.first(kHelloBody)}), proof)) {
+        if (stranger) Guessed(proof);
+        return;
+    }
+    if (stranger && g.easy) {
+        bool told = std::exchange(g.told_easy, true);
+        if (!told) LOGR("link: a player was not let in, a password under 8 letters needs their IP in FRIEND'S IP");
+        return;
+    }
     View point = packet.subspan(1, sizeof(Point));
     Id id = IdOf(g.secret, point);
     if (id == g.id) return;
@@ -625,6 +664,11 @@ void Beat() {
     Clock::time_point now = Clock::now();
     if (now - g.beat < kBeat) return;
     g.beat = now;
+    g.cards = kernel::Cards();
+    if (now - g.guessed > kGuessTime) {
+        g.guesses.clear();
+        g.guessed = now;
+    }
     for (size_t i = g.peers.size(); i-- > 0;) {
         Peer& p = *g.peers[i];
         if (now - p.heard <= kGone) {
@@ -698,7 +742,8 @@ void AddPlace(Group& g, uint32_t address) {
 void AddTries(Group& g) {
     AddPlace(g, INADDR_BROADCAST);
     // Windows sends that through one network card only
-    for (const kernel::Card& card : kernel::Cards()) AddPlace(g, card.address | ~card.mask);
+    g.cards = kernel::Cards();
+    for (const kernel::Card& card : g.cards) AddPlace(g, card.address | ~card.mask);
     AddPlace(g, htonl(INADDR_LOOPBACK));
     AddPlace(g, kernel::JoinAddress());
     std::vector<sockaddr_in> met = ReadMet();
@@ -741,6 +786,7 @@ void Run(int run, std::string password) {
     auto group = std::make_unique<Group>();
     bool made = MakeSecret(password, group->secret) && group->pair.Ok() && OpenSocket(*group);
     group->id = IdOf(group->secret, group->pair.point);
+    group->easy = password.size() < kHardToGuess;
     AddTries(*group);
     SOCKET s = group->socket;
     {

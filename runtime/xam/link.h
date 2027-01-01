@@ -7,6 +7,8 @@
 
 namespace xam::link {
 
+constexpr size_t kHardToGuess = 8;  // letters. Under that a stranger stays out even with the right password
+
 // for a page to draw and press
 void Connect(const std::string& password);
 void Disconnect();
@@ -59,6 +61,7 @@ struct Card {
     uint32_t mask;
 };
 std::vector<Card> Cards();  // this PC's network cards, a VPN's too
+bool OnNetworkOf(const std::vector<Card>& cards, uint32_t address);
 // a player's packet, from its made up address and port to the title's socket on port to
 void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len);
 

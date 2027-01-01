@@ -697,34 +697,49 @@ void Beat() {
     }
 }
 
-// where players past the LAN were last met, the latest first, an address and a port a line
+// where players past the LAN were last met, the latest first: an address, a port and which password they had, so they
+// only hear from us again with that one
+struct Met {
+    sockaddr_in at{};
+    uint32_t password = 0;
+};
+
 std::string MetFile() { return kernel::DataDir() + "/players.txt"; }
 
-std::vector<sockaddr_in> ReadMet() {
-    std::vector<sockaddr_in> met;
+uint32_t MarkOf(const Key& secret) {
+    constexpr uint8_t kMet[] = {'m', 'e', 't'};
+    Key hash = Hmac(secret, {kMet});
+    uint32_t mark;
+    std::memcpy(&mark, hash.data(), sizeof(mark));
+    return mark;
+}
+
+std::vector<Met> ReadMet() {
+    std::vector<Met> met;
     std::ifstream file(MetFile());
     std::string address;
     uint16_t port = 0;
-    while (met.size() < kMaxMet && file >> address >> port) {
-        sockaddr_in at{};
-        at.sin_family = AF_INET;
-        at.sin_port = htons(port);
-        if (inet_pton(AF_INET, address.c_str(), &at.sin_addr) == 1) met.push_back(at);
+    Met m;
+    while (met.size() < kMaxMet && file >> address >> port >> m.password) {
+        m.at.sin_family = AF_INET;
+        m.at.sin_port = htons(port);
+        if (inet_pton(AF_INET, address.c_str(), &m.at.sin_addr) == 1) met.push_back(m);
     }
     return met;
 }
 
-void Remember(const sockaddr_in& at) {
-    std::vector<sockaddr_in> met = ReadMet();
-    std::erase_if(met, [&](const sockaddr_in& old) {
-        return old.sin_addr.s_addr == at.sin_addr.s_addr && old.sin_port == at.sin_port;
+void Remember(const Met& player) {
+    std::vector<Met> met = ReadMet();
+    std::erase_if(met, [&](const Met& old) {
+        bool same = old.at.sin_addr.s_addr == player.at.sin_addr.s_addr && old.at.sin_port == player.at.sin_port;
+        return same && old.password == player.password;
     });
-    met.insert(met.begin(), at);
+    met.insert(met.begin(), player);
     std::ofstream file(MetFile());
-    for (const sockaddr_in& m : met) {
+    for (const Met& m : met) {
         char address[INET_ADDRSTRLEN] = {};
-        inet_ntop(AF_INET, &m.sin_addr, address, sizeof(address));
-        file << address << ' ' << ntohs(m.sin_port) << '\n';
+        inet_ntop(AF_INET, &m.at.sin_addr, address, sizeof(address));
+        file << address << ' ' << ntohs(m.at.sin_port) << ' ' << m.password << '\n';
     }
 }
 
@@ -738,7 +753,7 @@ void AddPlace(Group& g, uint32_t address) {
     }
 }
 
-// every network, other copies on this PC, the friend's IP, and where players were before
+// every network, other copies on this PC, the friend's IP, and where players with this password were before
 void AddTries(Group& g) {
     AddPlace(g, INADDR_BROADCAST);
     // Windows sends that through one network card only
@@ -746,8 +761,9 @@ void AddTries(Group& g) {
     for (const kernel::Card& card : g.cards) AddPlace(g, card.address | ~card.mask);
     AddPlace(g, htonl(INADDR_LOOPBACK));
     AddPlace(g, kernel::JoinAddress());
-    std::vector<sockaddr_in> met = ReadMet();
-    g.tries.insert(g.tries.end(), met.begin(), met.end());
+    uint32_t password = MarkOf(g.secret);
+    for (const Met& m : ReadMet())
+        if (m.password == password) g.tries.push_back(m.at);
 }
 
 bool OpenSocket(Group& g) {
@@ -789,6 +805,7 @@ void Run(int run, std::string password) {
     group->easy = password.size() < kHardToGuess;
     AddTries(*group);
     SOCKET s = group->socket;
+    uint32_t mark = MarkOf(group->secret);
     {
         std::lock_guard lock(g_lock);
         if (run != g_run) return;
@@ -815,7 +832,7 @@ void Run(int run, std::string password) {
             Beat();
             met.swap(g_group->met);
         }
-        for (const sockaddr_in& at : met) Remember(at);
+        for (const sockaddr_in& at : met) Remember({at, mark});
         // without the lock, as net.cpp asks the link things while it holds its own
         for (const Delivery& d : out.packets) kernel::ToTitle(d.address, d.from, d.to, d.data.data(), int(d.data.size()));
         for (const auto& [address, sent] : out.stats) TakeStats(address, sent);

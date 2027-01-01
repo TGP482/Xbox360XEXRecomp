@@ -1,16 +1,37 @@
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <map>
 #include <mutex>
+#include <random>
 
 #include "app/app.h"
+#include "xam/link.h"
 #include "xam/xam.h"
 
 namespace xam {
 
 namespace {
+
 std::mutex g_name_lock;
+
+// random, so no two players have the same one, and kept for the next time
+uint64_t LiveXuid() {
+    static const uint64_t xuid = [] {
+        constexpr uint64_t kLiveAccount = 0x0009;  // the top 16 bits, a guest has more of them set
+        std::string path = kernel::DataDir() + "/xuid.bin";
+        uint64_t id = 0;
+        std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(&id), sizeof(id));
+        if (id >> 48 == kLiveAccount) return id;
+        std::random_device windows;
+        id = kLiveAccount << 48 | uint64_t(windows() & 0xFFFF) << 32 | windows();
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(&id), sizeof(id));
+        return id;
+    }();
+    return xuid;
 }
+
+}  // namespace
 
 std::string Gamertag() {
     std::lock_guard<std::mutex> lock(g_name_lock);
@@ -22,6 +43,18 @@ bool SignedIn(uint32_t user) {
     std::lock_guard<std::mutex> lock(g_name_lock);
     return user == 0 && (!app::kGame.sign_in || !app::Get().gamertag.empty());
 }
+
+bool OnLive() { return app::kGame.live && link::On() && SignedIn(0); }
+
+void LiveChanged() {
+    if (!app::kGame.live) return;
+    Notify(kNotifySigninChanged, kUserZero);
+    Notify(kNotifyLiveConnectionChanged, OnLive() ? kLiveConnected : kLiveDisconnected);
+}
+
+uint64_t Xuid() { return OnLive() ? LiveXuid() : kOfflineXuid; }
+
+bool Ours(uint64_t xuid) { return xuid == kOfflineXuid || (app::kGame.live && xuid == LiveXuid()); }
 
 void SignIn(const std::string& name) {
     {
@@ -41,31 +74,42 @@ using namespace xam;
 namespace {
 
 constexpr uint32_t kSignedInLocally = 1;
+constexpr uint32_t kSignedInToLive = 2;
+
+uint32_t SigninState(uint32_t user) {
+    if (!SignedIn(user)) return 0;
+    return OnLive() ? kSignedInToLive : kSignedInLocally;
+}
 
 }  // namespace
 
-// (user, type, XUID out)
+// (user, types wanted, XUID out)
 XAM_EXPORT(0x20A, XamUserGetXUID) {
+    constexpr uint32_t kOffline = 1;
     if (!SignedIn(a[0])) return kErrorNoSuchUser;
-    W64(a[2], kOfflineXuid);
+    W64(a[2], a[1] == kOffline ? kOfflineXuid : Xuid());
     return kErrorSuccess;
 }
 
-XAM_EXPORT(0x210, XamUserGetSigninState) { return SignedIn(a[0]) ? kSignedInLocally : 0; }
+XAM_EXPORT(0x210, XamUserGetSigninState) { return SigninState(a[0]); }
 
-// (user, flags, info out): the offline profile, signed in locally
+// (user, flags, info out)
 XAM_EXPORT(0x227, XamUserGetSigninInfo) {
     constexpr uint32_t kNoSuchUser = 0x80070525;  // ERROR_NO_SUCH_USER as an HRESULT
     // XUSER_SIGNIN_INFO: xuid, info flags, signin state, guest number, sponsor user, name
     constexpr uint32_t kInfoSize = 0x28;
+    constexpr uint32_t kInfoFlags = 0x8;
     constexpr uint32_t kInfoState = 0xC;
     constexpr uint32_t kInfoName = 0x18;
     constexpr uint32_t kNameChars = 16;
+    constexpr uint32_t kOfflineXuidOnly = 2;
+    constexpr uint32_t kLiveEnabled = 1;
     if (!SignedIn(a[0])) return kNoSuchUser;
     uint32_t info = a[2];
     std::memset(HostPtr(info), 0, kInfoSize);
-    W64(info, kOfflineXuid);
-    W32(info + kInfoState, kSignedInLocally);
+    W64(info, a[1] & kOfflineXuidOnly ? kOfflineXuid : Xuid());
+    W32(info + kInfoFlags, OnLive() ? kLiveEnabled : 0);
+    W32(info + kInfoState, SigninState(a[0]));
     static_assert(kMaxGamertag < kNameChars);
     std::string name = Gamertag();
     std::memcpy(HostPtr(info + kInfoName), name.c_str(), name.size());
@@ -91,8 +135,11 @@ XAM_EXPORT(0x2F5, XamReadTile) { return Complete(a[7], kErrorNotFound); }
 // (XUID): the console's number for the United States
 XAM_EXPORT(0x218, XamUserGetOnlineCountryFromXUID) { return 103; }
 
-// (XUID): no Live membership
-XAM_EXPORT(0x217, XamUserGetMembershipTierFromXUID) { return 0; }
+// (XUID): gold, which playing online takes, or no membership
+XAM_EXPORT(0x217, XamUserGetMembershipTierFromXUID) {
+    constexpr uint32_t kGold = 6;
+    return OnLive() ? kGold : 0;
+}
 
 // (user, device type, id out): a headset, microphone or other USB device plugged into the user's controller
 XAM_EXPORT(0x208, XamUserGetDeviceContext) {

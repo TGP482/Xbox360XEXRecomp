@@ -640,11 +640,12 @@ void Run(int run, std::string typed) {
         std::lock_guard lock(g_lock);
         if (run != g_run) return;
         LOGR("link: %s", made ? "looking for players" : "could not start");
-        if (!made) {
-            g_on = false;
-            return;
-        }
-        g_group = std::move(group);
+        g_on = made;
+        if (made) g_group = std::move(group);
+    }
+    if (!made) {
+        LiveChanged();
+        return;
     }
     for (;;) {
         fd_set set;
@@ -677,13 +678,16 @@ Peer* Find(uint32_t address) {
 }  // namespace
 
 void Connect(const std::string& name, const std::string& password) {
-    std::lock_guard lock(g_lock);
-    if (g_on) return;
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-    g_on = true;
-    SetEnvironmentVariableA(kResume, "1");
-    std::thread(Run, ++g_run, Typed(name, password)).detach();
+    {
+        std::lock_guard lock(g_lock);
+        if (g_on) return;
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        g_on = true;
+        SetEnvironmentVariableA(kResume, "1");
+        std::thread(Run, ++g_run, Typed(name, password)).detach();
+    }
+    LiveChanged();
 }
 
 // on a thread of its own, a name can take seconds to look up
@@ -708,14 +712,17 @@ void Disconnect() {
 }
 
 void Close() {
-    std::lock_guard lock(g_lock);
-    if (!g_on) return;
-    if (g_group)
-        for (auto& p : g_group->peers) Seal(*p, kBye, {});
-    g_group.reset();
-    g_run++;
-    g_on = false;
-    LOGR("link: off");
+    {
+        std::lock_guard lock(g_lock);
+        if (!g_on) return;
+        if (g_group)
+            for (auto& p : g_group->peers) Seal(*p, kBye, {});
+        g_group.reset();
+        g_run++;
+        g_on = false;
+        LOGR("link: off");
+    }
+    LiveChanged();
 }
 
 bool On() { return g_on; }

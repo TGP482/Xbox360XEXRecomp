@@ -35,12 +35,20 @@ enum : uint32_t {
     kNotifySigninChanged = 0x0A,
     kNotifyStorageDevicesChanged = 0x0B,
 };
+// and of the Live area
+constexpr uint32_t kNotifyLiveConnectionChanged = 0x02000001;
+constexpr uint32_t kLiveConnected = 0x001510F0;     // XONLINE_S_LOGON_CONNECTION_ESTABLISHED
+constexpr uint32_t kLiveDisconnected = 0x001510F1;  // XONLINE_S_LOGON_DISCONNECTED
 
 constexpr uint32_t kUserIndexNone = 0xFF;
 constexpr uint32_t kUserZero = 1;  // its bit in a notification
 constexpr uint64_t kOfflineXuid = 0xE000000000000001ull;
 // user 0 is; nobody until the player names a profile, in a game that asks for one
 bool SignedIn(uint32_t user);
+bool OnLive();         // on Live too: the title plays there and the link is on
+void LiveChanged();    // the link went on or off
+uint64_t Xuid();       // the one the title sees now, a Live account's or the offline profile's
+bool Ours(uint64_t xuid);  // either
 
 // XOVERLAPPED: the result is written, the event set and the completion routine queued, before the call returns
 // ERROR_IO_PENDING; without one the result is the return value

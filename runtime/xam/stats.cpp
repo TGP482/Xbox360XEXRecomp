@@ -207,7 +207,7 @@ uint32_t WriteStats(uint32_t args) {
     uint64_t xuid = R64(args + 8);
     uint32_t count = R32(args + 16);
     uint32_t views = R32(args + 20);
-    if (xuid != kOfflineXuid) return kErrorSuccess;
+    if (!Ours(xuid)) return kErrorSuccess;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t view = views + i * kWrittenView;
         uint32_t properties = R32(view + 8);
@@ -279,7 +279,7 @@ void PutColumn(Space& space, uint32_t column, uint32_t view, uint16_t attribute,
 void PutRow(Space& space, uint32_t row, uint32_t spec, uint64_t xuid) {
     uint32_t view = R32(spec);
     uint32_t count = R32(spec + 4);
-    bool ours = xuid == kOfflineXuid;
+    bool ours = Ours(xuid);
     uint32_t rank = ours ? 1 : 0;
     W64(row, xuid);
     W32(row + kRowRank, rank);
@@ -368,9 +368,9 @@ XAM_EXPORT(0x2F7, XamUserCreateStatsEnumerator) {
     uint32_t spec_count = a[4];
     std::lock_guard lock(g_lock);
     Load();
-    bool listed = by_rank ? key <= 1 : key == kOfflineXuid;
+    bool listed = by_rank ? key <= 1 : Ours(key);
     std::vector<uint64_t> xuids;
-    if (listed && a[3]) xuids.push_back(kOfflineXuid);
+    if (listed && a[3]) xuids.push_back(by_rank ? Xuid() : key);
     uint32_t bytes = kResultsSize + spec_count * kViewSize;
     for (uint32_t i = 0; i < spec_count; i++)
         bytes += uint32_t(xuids.size()) * (kRowSize + R32(specs + i * kSpecSize + 4) * (kColumnSize + kTextBytes));

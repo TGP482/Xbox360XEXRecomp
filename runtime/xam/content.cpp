@@ -327,7 +327,7 @@ XAM_EXPORT(0x266, XamContentGetLicenseMask) {
 // (user, XCONTENT_DATA, is creator out, XUID out, overlapped)
 XAM_EXPORT(0x262, XamContentGetCreator) {
     if (a[2]) W32(a[2], 1);
-    if (a[3]) W64(a[3], kOfflineXuid);
+    if (a[3]) W64(a[3], Xuid());
     return Complete(a[4], kErrorSuccess);
 }
 

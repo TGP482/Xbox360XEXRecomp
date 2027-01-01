@@ -44,6 +44,7 @@ constexpr uint32_t kOptStartupParams = 1;    // XNET_OPTID_STARTUP_PARAMS
 constexpr uint32_t kSocketError = 0xFFFFFFFF;
 constexpr uint32_t kLinkUp = 0x01 | 0x02 | 0x08;   // active, 100 Mbps, full duplex
 constexpr uint32_t kXnAddrEthernet = 0x02 | 0x04;  // ethernet, static address
+constexpr uint32_t kXnAddrOnline = 0x80;           // signed in to Live
 constexpr uint32_t kConnected = 2;                 // XNET_CONNECT_STATUS_CONNECTED
 constexpr uint32_t kLost = 3;                      // and _LOST
 constexpr uint32_t kNetDown = WSAENETDOWN;
@@ -1137,7 +1138,7 @@ XAM_EXPORT(0x48, NetDll_XNetQosRelease) { return 0; }
 // (caller, XNADDR out)
 XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {
     OwnXnAddr(static_cast<uint8_t*>(HostPtr(a[1])));
-    return kXnAddrEthernet;
+    return xam::OnLive() ? kXnAddrEthernet | kXnAddrOnline : kXnAddrEthernet;
 }
 
 // (caller, address out): the title's own address

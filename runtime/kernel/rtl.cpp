@@ -370,7 +370,8 @@ std::string FormatOne(const std::string& fmt, size_t& i, GuestArgs& args, bool w
     char buf[512];
     switch (conv) {
         case '%': return "%";
-        case 'c': return std::string(1, char(args.Next()));
+        case 'c':
+        case 'C': return std::string(1, char(args.Next()));
         case 's':
         case 'S': {
             bool wide_text = (conv == 'S') != wide || long_text;
@@ -391,9 +392,12 @@ std::string FormatOne(const std::string& fmt, size_t& i, GuestArgs& args, bool w
             return buf;
         }
         case 'p': return FormatNumber("%08", 'X', args.Next(), false);
-        case 'n': args.Next(); return {};
-        default: return FormatNumber(spec, conv, args.Next(), long_long);
+        case 'n':
+        case 'Z': args.Next(); return {};  // pointers the host would follow
+        default: break;
     }
+    if (!std::strchr("diouxX", conv)) return std::string(1, conv);
+    return FormatNumber(spec, conv, args.Next(), long_long);
 }
 
 std::string Format(const std::string& fmt, GuestArgs args, bool wide) {

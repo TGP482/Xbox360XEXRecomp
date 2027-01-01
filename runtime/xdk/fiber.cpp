@@ -8,6 +8,10 @@
 #endif
 #include <windows.h>
 
+#include <mutex>
+#include <utility>
+#include <vector>
+
 #include "xdk/hle.h"
 
 #if HAS_SwitchToFiber
@@ -20,7 +24,7 @@ constexpr uint32_t kFiberStackTop = 0x4;
 constexpr uint32_t kFiberStackLimit = 0xC;
 constexpr uint32_t kFiberStart = 0x1C;
 constexpr uint32_t kFiberR1 = 0x30;
-constexpr uint32_t kFiberHost = 0x98;  // the host fiber, in r14's place: the host keeps the registers
+constexpr uint32_t kFiberHost = 0x98;  // its host fiber's place in g_hosts, where r14 was: the host keeps the registers
 constexpr uint32_t kFiberR31 = 0x120;
 
 constexpr uint32_t kKthreadFiber = 0x164;  // the thread's current fiber
@@ -31,8 +35,28 @@ constexpr size_t kHostCalls = 1u << 20;
 
 uint32_t CurrentFiber() { return R32(Current()->kthread + kKthreadFiber); }
 
-void* HostOf(uint32_t fiber) { return reinterpret_cast<void*>(uintptr_t(R64(fiber + kFiberHost))); }
-void SetHost(uint32_t fiber, void* host) { W64(fiber + kFiberHost, reinterpret_cast<uintptr_t>(host)); }
+// the title never holds the pointers: one it could overwrite would run any code on the PC
+std::mutex g_hosts_lock;
+std::vector<void*> g_hosts{nullptr};
+
+void* HostOf(uint32_t fiber) {
+    std::lock_guard lock(g_hosts_lock);
+    uint64_t at = R64(fiber + kFiberHost);
+    return at < g_hosts.size() ? g_hosts[at] : nullptr;
+}
+
+void SetHost(uint32_t fiber, void* host) {
+    std::lock_guard lock(g_hosts_lock);
+    W64(fiber + kFiberHost, g_hosts.size());
+    g_hosts.push_back(host);
+}
+
+// its host fiber, which nothing finds any more
+void* TakeHost(uint32_t fiber) {
+    std::lock_guard lock(g_hosts_lock);
+    uint64_t at = R64(fiber + kFiberHost);
+    return at < g_hosts.size() ? std::exchange(g_hosts[at], nullptr) : nullptr;
+}
 
 // the calling thread's host fiber, made from the thread on its first switch
 void* ThisHostFiber() {
@@ -62,7 +86,7 @@ PPC_FUNC(GUEST(SwitchToFiber)) {
     uint32_t from = CurrentFiber();
     uint32_t to = uint32_t(ctx.r[3]);
     if (to == from) return;
-    SetHost(from, ThisHostFiber());
+    if (HostOf(from) != ThisHostFiber()) SetHost(from, ThisHostFiber());
     if (!HostOf(to)) SetHost(to, NewHostFiber(to));
     if (!HostOf(from) || !HostOf(to)) ppc_trap(ctx, to, "no host fiber for a guest fiber");
     W32(Current()->kthread + kKthreadFiber, to);
@@ -79,7 +103,8 @@ PPC_EXTERN_FUNC(GUEST_ORIG(DeleteFiber));
 // (fiber): the current one ends its thread, whose host fiber goes with it
 PPC_FUNC(GUEST(DeleteFiber)) {
     uint32_t fiber = uint32_t(ctx.r[3]);
-    if (fiber != CurrentFiber() && HostOf(fiber)) ::DeleteFiber(HostOf(fiber));
+    void* host = TakeHost(fiber);
+    if (host && fiber != CurrentFiber()) ::DeleteFiber(host);
     GUEST_ORIG(DeleteFiber)(ctx, base);
 }
 #endif

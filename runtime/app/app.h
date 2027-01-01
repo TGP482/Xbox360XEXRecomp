@@ -159,7 +159,7 @@ struct PictureFont {
         uint16_t top;
         uint16_t right;
         uint16_t bottom;
-        int16_t before;  // room to its left
+        int16_t before;  // room to its left, below 0 it starts left of the pen
         int16_t advance;
     };
     uint32_t width = 0;

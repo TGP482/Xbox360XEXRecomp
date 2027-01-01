@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -75,6 +76,13 @@ Clock::time_point g_retry;  // when to look for a device again
 Clock::time_point g_due;    // when the next frame is due without one
 std::atomic<uint32_t> g_mode{kOutputAuto};
 std::atomic<bool> g_mode_changed{false};
+
+struct Over {
+    std::span<const float> samples;
+    float volume;
+    size_t at = 0;
+};
+std::vector<Over> g_over;
 
 // the console's stereo downmix: centre and back pair at -3 dB, no sub
 constexpr float kFold = 0.7071f;
@@ -168,6 +176,16 @@ void Queue(Device& d, const float* samples, uint32_t frames) {
     d.fed = true;
 }
 
+void AddOver(std::vector<float>& mix) {
+    for (Over& o : g_over) {
+        for (size_t i = 0; i < mix.size() && o.at < o.samples.size(); i += kChannels, o.at += 2) {
+            mix[i] += o.samples[o.at] * o.volume;
+            mix[i + 1] += o.samples[o.at + 1] * o.volume;
+        }
+    }
+    std::erase_if(g_over, [](const Over& o) { return o.at >= o.samples.size(); });
+}
+
 // a starved voice crackles: one more buffer is queued each time, and what went unused for a while is dropped
 void SetTarget(Device& d, uint32_t queued) {
     d.least = std::min(d.least, queued);
@@ -252,6 +270,12 @@ void WaitForRoom() {
 
 void Submit(const float* samples, uint32_t frames) {
     std::lock_guard lock(g_lock);
+    std::vector<float> mix;
+    if (!g_over.empty()) {
+        mix.assign(samples, samples + size_t(frames) * kChannels);
+        AddOver(mix);
+        samples = mix.data();
+    }
     if (!g_device) g_due += std::chrono::microseconds(1000000ull * frames / kOutputRate);
     else if (frames <= kMaxFrames) Queue(*g_device, samples, frames);
 }
@@ -260,6 +284,12 @@ void SubmitStereo(const float* samples, uint32_t frames) {
     std::vector<float> wide(size_t(frames) * kChannels);
     for (uint32_t i = 0; i < frames; i++) std::copy_n(samples + i * 2, 2, &wide[i * kChannels]);
     Submit(wide.data(), frames);
+}
+
+void PlayOver(std::span<const float> samples, float volume) {
+    std::lock_guard lock(g_lock);
+    std::erase_if(g_over, [&](const Over& o) { return o.samples.data() == samples.data(); });
+    g_over.push_back({samples, volume});
 }
 
 void SetOutputMode(uint32_t mode) {

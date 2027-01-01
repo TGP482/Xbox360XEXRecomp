@@ -76,7 +76,7 @@ enum class Sound {
     Press,
     Page,    // the panel opened or closed, or shows another page
 };
-void SetSounds(void (*play)(Sound sound));  // called from the frame, play it on the game's own thread
+void SetSounds(void (*play)(Sound sound));  // called from the frame; audio::PlayOver is heard while the game loads too
 void Play(Sound sound);                     // for a row drawn by hand, the last one in a frame is heard
 
 // for a game that lists its achievements differently or keeps its own record of them; either may be null

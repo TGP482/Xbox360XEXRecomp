@@ -2,6 +2,7 @@
 // The host's audio: an XAudio2 voice the engine's mix plays through
 #include <atomic>
 #include <cstdint>
+#include <span>
 
 namespace audio {
 
@@ -20,6 +21,9 @@ inline std::atomic<uint32_t> g_starved{0};
 void Submit(const float* samples, uint32_t frames);
 // stereo float frames on the front pair, for game copies of the XAudio HLE that fold to stereo themselves
 void SubmitStereo(const float* samples, uint32_t frames);
+// a sound of the host's own on top of the mix, heard while the game loads too: stereo frames the caller keeps, from
+// their start again when they still play
+void PlayOver(std::span<const float> samples, float volume);
 
 // the audio output setting, any thread; a change applies at the next submit
 constexpr uint32_t kOutputAuto = 0;  // every speaker the default device has

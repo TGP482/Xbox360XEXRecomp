@@ -10,6 +10,7 @@ namespace xam::link {
 // for a page to draw and press
 void Connect(const std::string& name, const std::string& password);
 void Disconnect();
+void AddFriend();  // the friend's IP was typed while connected
 void Resume();  // connects again when the title restarted itself while the link was on
 void Close();   // for that restart
 bool On();  // from Connect until Disconnect

@@ -42,8 +42,8 @@ void DrawServer() {
     ImGui::BeginDisabled(on);
     TextRow("SERVER NAME", s.server_name);
     TextRow("PASSWORD", s.server_password, ImGuiInputTextFlags_Password);
-    TextRow("FRIEND'S IP", s.join_ip);
     ImGui::EndDisabled();
+    if (TextRow("FRIEND'S IP", s.join_ip) && on) link::AddFriend();
     ImGui::BeginDisabled(s.server_name.empty());
     if (ButtonRow(on ? "DISCONNECT" : "CONNECT", "connect")) {
         if (on)

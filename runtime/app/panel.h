@@ -91,7 +91,8 @@ bool ItemFocused();  // ImGui::IsItemFocused, false while the mouse is used
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
 bool ButtonRow(const char* label, const char* id = nullptr);  // true when picked, with an id when its label changes
-void TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags = 0);  // typed in, saved with each key
+// typed in and saved with each key, true once the player is done with a new text
+bool TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags = 0);
 void SetHint(const char* text);                       // beside the buttons, for this frame
 
 // for a row drawn by hand: the label on the left, the value and its arrows on the right

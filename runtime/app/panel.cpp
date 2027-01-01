@@ -1844,7 +1844,7 @@ bool ButtonRow(const char* label, const char* id) {
     return picked;
 }
 
-void TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags) {
+bool TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags) {
     char typed[64];
     std::snprintf(typed, sizeof(typed), "%s", setting.c_str());
     RowBox box = MeasureRow();
@@ -1856,9 +1856,11 @@ void TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags)
         setting = typed;
         Save();
     }
+    bool done = ImGui::IsItemDeactivatedAfterEdit();
     ItemFocused();
     ImGui::PopID();
     EndRow(box);
+    return done;
 }
 
 bool IsOpen() { return g_open.load(std::memory_order_relaxed); }

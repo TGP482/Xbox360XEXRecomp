@@ -44,8 +44,10 @@ constexpr int kPorts = 8;
 constexpr size_t kMaxPlayers = 31;
 constexpr size_t kMaxName = 16;
 constexpr size_t kMaxMet = 16;
+constexpr size_t kMaxOthers = 64;
 constexpr auto kBeat = std::chrono::seconds(1);
 constexpr auto kGone = std::chrono::seconds(10);
+constexpr auto kQuiet = std::chrono::seconds(3);  // with nothing straight from a player, go through another one
 constexpr char kResume[] = "XEX_LINK";  // in the environment while the link is on, which a restarted title inherits
 
 // a greeting: kHello, id, public key, and an HMAC only someone with the name and password can make
@@ -58,9 +60,11 @@ constexpr size_t kMark = 4;
 constexpr size_t kHeader = 1 + kMark + 8;
 constexpr size_t kTag = 16;
 // its text starts with one of these
-enum Kind : uint8_t { kPing, kPong, kData, kBye };
+enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed };
 constexpr size_t kPingBody = 8 + kernel::kXnAddrSize;  // the sender's clock and XNADDR, then its name
 constexpr size_t kDataBody = 4;                        // from and to, then the title's packet
+constexpr size_t kOther = sizeof(Id) + 6;              // kOthers: id, address and port of each player we hear
+// kPassOn: an id and a packet for that player, who gets the packet alone as kPassed
 
 // Windows' crypto
 
@@ -184,7 +188,9 @@ struct Peer {
 
     Id id{};
     uint32_t address = 0;
-    sockaddr_in at{};  // where its packets come from
+    sockaddr_in at{};            // where its packets come from, or may
+    Clock::time_point direct{};  // when one last came straight from there
+    Id via{};                    // a player who hears us both, and passes packets on while nothing comes straight
     Cipher out;
     Cipher in;
     uint64_t sent = 0;
@@ -192,6 +198,7 @@ struct Peer {
     uint64_t seen = ~0ull;  // the newest and the 63 before it, a bit each
     Clock::time_point heard = Clock::now();
     bool linked = false;  // it proved it has the key
+    bool met = false;     // remembered
     std::array<uint8_t, kernel::kXnAddrSize> xnaddr{};
     std::string name;
     int ping = 0;
@@ -201,6 +208,13 @@ struct Peer {
 struct Past {
     uint64_t sent = 0;
     uint64_t newest = 0;
+};
+
+// a player another one told us about
+struct Other {
+    sockaddr_in at{};
+    Id via{};
+    Clock::time_point told{};
 };
 
 struct Group {
@@ -215,6 +229,7 @@ struct Group {
     std::vector<sockaddr_in> tries;  // where others may be, greeted every beat
     std::vector<std::unique_ptr<Peer>> peers;
     std::map<Id, Past> past;
+    std::map<Id, Other> others;
     std::vector<sockaddr_in> met;  // to be remembered
     uint32_t given = 0;  // made up addresses
     Clock::time_point beat{};
@@ -232,7 +247,21 @@ void SendRaw(View packet, const sockaddr_in& to) {
              reinterpret_cast<const sockaddr*>(&to), sizeof(to));
 }
 
-void Seal(Peer& p, Kind kind, std::initializer_list<View> parts) {
+Peer* ById(const uint8_t* id) {
+    for (auto& p : g_group->peers)
+        if (!std::memcmp(p->id.data(), id, sizeof(Id))) return p.get();
+    return nullptr;
+}
+
+bool Direct(const Peer& p) { return Clock::now() - p.direct < kQuiet; }
+
+// the player with this id, when it can pass packets on
+Peer* Between(const Id& id) {
+    Peer* p = ById(id.data());
+    return p && p->linked && Direct(*p) ? p : nullptr;
+}
+
+Bytes Sealed(Peer& p, Kind kind, std::initializer_list<View> parts) {
     Bytes text{kind};
     for (View part : parts) text.insert(text.end(), part.begin(), part.end());
     Bytes packet(kHeader + text.size() + kTag);
@@ -240,8 +269,19 @@ void Seal(Peer& p, Kind kind, std::initializer_list<View> parts) {
     packet[0] = kSealed;
     std::memcpy(&packet[1], g_group->id.data(), kMark);
     std::memcpy(&packet[1 + kMark], &counter, sizeof(counter));
-    if (p.out.Run(true, packet.data(), text, &packet[kHeader], &packet[kHeader + text.size()])) SendRaw(packet, p.at);
+    p.out.Run(true, packet.data(), text, &packet[kHeader], &packet[kHeader + text.size()]);
+    return packet;
 }
+
+void SendTo(const Peer& p, View packet) {
+    Peer* between = Direct(p) ? nullptr : Between(p.via);
+    if (between)
+        SendRaw(Sealed(*between, kPassOn, {p.id, packet}), between->at);
+    else if (p.at.sin_port)
+        SendRaw(packet, p.at);
+}
+
+void Seal(Peer& p, Kind kind, std::initializer_list<View> parts) { SendTo(p, Sealed(p, kind, parts)); }
 
 Bytes Hello() {
     Bytes packet{kHello};
@@ -252,13 +292,13 @@ Bytes Hello() {
     return packet;
 }
 
-void Ping(Peer& p) {
+Bytes Ping(Peer& p) {
     int64_t now = Now();
     uint8_t own[kernel::kXnAddrSize];
     kernel::OwnXnAddr(own);
     std::string name = Gamertag();
-    Seal(p, kPing, {View(reinterpret_cast<uint8_t*>(&now), sizeof(now)), own,
-                    View(reinterpret_cast<const uint8_t*>(name.data()), std::min(name.size(), kMaxName))});
+    return Sealed(p, kPing, {View(reinterpret_cast<uint8_t*>(&now), sizeof(now)), own,
+                             View(reinterpret_cast<const uint8_t*>(name.data()), std::min(name.size(), kMaxName))});
 }
 
 void Drop(const Peer& p) {
@@ -288,22 +328,35 @@ Peer* AddPeer(const uint8_t* id, View point) {
     return &p;
 }
 
-void OnHello(View packet, const sockaddr_in& from) {
+// how a packet came: straight from an address, or through another player
+struct From {
+    sockaddr_in at{};
+    const Peer* between = nullptr;
+};
+
+void Heard(Peer& p, const From& from, bool newest) {
+    if (from.between) {
+        p.via = from.between->id;
+        return;
+    }
+    if (newest || !Direct(p)) p.at = from.at;  // its router may have moved it to another port
+    p.direct = Clock::now();
+}
+
+void OnHello(View packet, const From& from) {
     Group& g = *g_group;
     if (packet.size() != kHelloSize) return;
     if (!Same(Hmac(g.secret, {packet.first(kHelloBody)}), packet.subspan(kHelloBody))) return;
     const uint8_t* id = &packet[1];
     if (Same(View(id, sizeof(Id)), g.id)) return;
-    auto known = [&](const std::unique_ptr<Peer>& p) { return Same(p->id, View(id, sizeof(Id))); };
-    auto it = std::find_if(g.peers.begin(), g.peers.end(), known);
-    Peer* p = it != g.peers.end() ? it->get() : nullptr;
+    Peer* p = ById(id);
     if (p && p->linked) return;
     bool met = p != nullptr;
     if (!met) p = AddPeer(id, packet.subspan(1 + sizeof(Id), sizeof(Point)));
     if (!p) return;
-    p->at = from;
-    if (!met) SendRaw(Hello(), from);
-    Ping(*p);
+    Heard(*p, from, true);
+    if (!met) SendTo(*p, Hello());
+    SendTo(*p, Ping(*p));
 }
 
 // false for a packet that came before, or is older than the last 64
@@ -330,7 +383,56 @@ void OnPing(Peer& p, View body) {
     if (p.linked) return;
     p.linked = true;
     LOGR("link: %s joined", p.name.c_str());
-    if (!kernel::Private(p.at.sin_addr.s_addr)) g_group->met.push_back(p.at);
+}
+
+// the players we hear ourselves, for p to greet. They all get this at once, and two that greet each other at the same
+// time open both routers
+void TellOthers(Peer& p) {
+    Bytes list;
+    for (auto& other : g_group->peers) {
+        if (other.get() == &p || !Between(other->id)) continue;
+        size_t at = list.size();
+        list.resize(at + kOther);
+        std::memcpy(&list[at], other->id.data(), sizeof(Id));
+        std::memcpy(&list[at + sizeof(Id)], &other->at.sin_addr, 4);
+        std::memcpy(&list[at + sizeof(Id) + 4], &other->at.sin_port, 2);
+    }
+    if (!list.empty()) Seal(p, kOthers, {list});
+}
+
+// an address from a list, no port when it means nothing here
+sockaddr_in Listed(View other) {
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    std::memcpy(&at.sin_addr, &other[sizeof(Id)], 4);
+    uint8_t first = other[sizeof(Id)];
+    bool multicast = first >= 224;
+    bool usable = first && !multicast && !kernel::Private(at.sin_addr.s_addr);
+    if (usable) std::memcpy(&at.sin_port, &other[sizeof(Id) + 4], 2);
+    return at;
+}
+
+void OnOthers(const Peer& from, View list) {
+    Group& g = *g_group;
+    for (; list.size() >= kOther; list = list.subspan(kOther)) {
+        Id id;
+        std::memcpy(id.data(), list.data(), sizeof(Id));
+        sockaddr_in at = Listed(list);
+        if (id == g.id) continue;
+        if (Peer* p = ById(id.data())) {
+            p->via = from.id;
+            if (!Direct(*p) && at.sin_port) p->at = at;
+        } else if (g.others.contains(id) || g.others.size() < kMaxOthers) {
+            g.others[id] = {at, from.id, Clock::now()};
+        }
+    }
+}
+
+void PassOn(View body) {
+    if (body.size() <= sizeof(Id)) return;
+    Id id;
+    std::memcpy(id.data(), body.data(), sizeof(Id));
+    if (Peer* to = Between(id)) Seal(*to, kPassed, {body.subspan(sizeof(Id))});
 }
 
 // a title's packet on its way to it
@@ -348,7 +450,9 @@ void OnData(Peer& p, View body, std::vector<Delivery>& out) {
     out.push_back({p.address, ports[0], ports[1], Bytes(body.begin() + kDataBody, body.end())});
 }
 
-void OnSealed(View packet, const sockaddr_in& from, std::vector<Delivery>& out) {
+void OnPacket(View packet, const From& from, std::vector<Delivery>& out);
+
+void OnSealed(View packet, const From& from, std::vector<Delivery>& out) {
     if (packet.size() < kHeader + 1 + kTag) return;
     auto& peers = g_group->peers;
     auto sender = [&](const std::unique_ptr<Peer>& p) { return !std::memcmp(p->id.data(), &packet[1], kMark); };
@@ -364,7 +468,7 @@ void OnSealed(View packet, const sockaddr_in& from, std::vector<Delivery>& out) 
     bool newest = counter > p.newest;
     if (!Fresh(p, counter)) return;
     p.heard = Clock::now();
-    if (newest) p.at = from;  // its router may have moved it to another port
+    Heard(p, from, newest);
     View body = View(text).subspan(1);
     switch (text[0]) {
         case kPing: OnPing(p, body); break;
@@ -379,7 +483,23 @@ void OnSealed(View packet, const sockaddr_in& from, std::vector<Delivery>& out) 
             LOGR("link: %s left", p.name.c_str());
             Drop(p);
             break;
+        case kOthers:
+            if (p.linked) OnOthers(p, body);
+            break;
+        // one player in between at most
+        case kPassOn:
+            if (p.linked && !from.between) PassOn(body);
+            break;
+        case kPassed:
+            if (p.linked && !from.between) OnPacket(body, {{}, &p}, out);
+            break;
     }
+}
+
+void OnPacket(View packet, const From& from, std::vector<Delivery>& out) {
+    if (packet.empty()) return;
+    if (packet[0] == kHello) OnHello(packet, from);
+    if (packet[0] == kSealed) OnSealed(packet, from, out);
 }
 
 void Beat() {
@@ -390,7 +510,12 @@ void Beat() {
     for (size_t i = g.peers.size(); i-- > 0;) {
         Peer& p = *g.peers[i];
         if (now - p.heard <= kGone) {
-            Ping(p);
+            SendTo(p, Ping(p));
+            if (!Direct(p) && p.at.sin_port) SendRaw(Ping(p), p.at);
+            if (p.linked) TellOthers(p);
+            bool remember = p.linked && Direct(p) && !p.met && !kernel::Private(p.at.sin_addr.s_addr);
+            if (remember) g.met.push_back(p.at);
+            p.met |= remember;
             continue;
         }
         if (p.linked) LOGR("link: %s is gone", p.name.c_str());
@@ -399,7 +524,13 @@ void Beat() {
     Bytes hello = Hello();
     for (const sockaddr_in& at : g.tries) SendRaw(hello, at);
     for (auto& p : g.peers)
-        if (!p->linked) SendRaw(hello, p->at);  // the first one may have got lost
+        if (!p->linked) SendTo(*p, hello);  // the first one may have got lost
+    std::erase_if(g.others, [&](const auto& other) { return now - other.second.told > kQuiet; });
+    for (auto& [id, other] : g.others) {
+        if (ById(id.data())) continue;
+        if (other.at.sin_port) SendRaw(hello, other.at);
+        if (Peer* between = Between(other.via)) Seal(*between, kPassOn, {id, hello});
+    }
 }
 
 // where players past the LAN were last met, the latest first, an address and a port a line
@@ -447,20 +578,21 @@ std::vector<uint32_t> Networks(SOCKET s) {
     return out;
 }
 
+void AddPlace(Group& g, uint32_t address) {
+    for (int i = 0; address && i < kPorts; i++) {
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_port = htons(uint16_t(kPort + i));
+        at.sin_addr.s_addr = address;
+        g.tries.push_back(at);
+    }
+}
+
 // every network, other copies on this PC, the friend's IP, and where players were before
 void AddTries(Group& g) {
-    std::vector<uint32_t> places = Networks(g.socket);
-    places.push_back(htonl(INADDR_LOOPBACK));
-    if (uint32_t join = kernel::JoinAddress()) places.push_back(join);
-    for (uint32_t address : places) {
-        for (int i = 0; i < kPorts; i++) {
-            sockaddr_in at{};
-            at.sin_family = AF_INET;
-            at.sin_port = htons(uint16_t(kPort + i));
-            at.sin_addr.s_addr = address;
-            g.tries.push_back(at);
-        }
-    }
+    for (uint32_t address : Networks(g.socket)) AddPlace(g, address);
+    AddPlace(g, htonl(INADDR_LOOPBACK));
+    AddPlace(g, kernel::JoinAddress());
     std::vector<sockaddr_in> met = ReadMet();
     g.tries.insert(g.tries.end(), met.begin(), met.end());
 }
@@ -493,9 +625,7 @@ void Receive(std::vector<Delivery>& out) {
         int n = ::recvfrom(g_group->socket, reinterpret_cast<char*>(buffer), sizeof(buffer), 0,
                            reinterpret_cast<sockaddr*>(&from), &size);
         if (n <= 0) return;
-        View packet(buffer, size_t(n));
-        if (packet[0] == kHello) OnHello(packet, from);
-        if (packet[0] == kSealed) OnSealed(packet, from, out);
+        OnPacket(View(buffer, size_t(n)), {from, nullptr}, out);
     }
 }
 
@@ -554,6 +684,16 @@ void Connect(const std::string& name, const std::string& password) {
     g_on = true;
     SetEnvironmentVariableA(kResume, "1");
     std::thread(Run, ++g_run, Typed(name, password)).detach();
+}
+
+// on a thread of its own, a name can take seconds to look up
+void AddFriend() {
+    std::lock_guard lock(g_lock);
+    std::thread([run = g_run] {
+        uint32_t address = kernel::JoinAddress();
+        std::lock_guard lock(g_lock);
+        if (g_group && run == g_run) AddPlace(*g_group, address);
+    }).detach();
 }
 
 void Resume() {

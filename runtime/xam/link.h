@@ -35,6 +35,7 @@ namespace kernel {
 constexpr uint32_t kXnAddrSize = 0x24;
 void OwnXnAddr(uint8_t* out);
 uint32_t JoinAddress();  // the join IP setting's, 0 for none
+bool Private(uint32_t address);  // only reached on its own network
 // a player's packet, from its made up address and port to the title's socket on port to
 void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len);
 

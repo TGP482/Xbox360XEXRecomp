@@ -210,6 +210,7 @@ void LogSettings() {
     toml::table table = Table();
     // players post their logs
     if (!Get().server_password.empty()) table.insert_or_assign("server_password", "hidden");
+    if (!Get().join_ip.empty()) table.insert_or_assign("join_ip", "hidden");
     std::ostringstream text;
     text << table;
     std::istringstream lines(text.str());

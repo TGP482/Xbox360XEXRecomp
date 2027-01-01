@@ -42,6 +42,7 @@ void DrawServer() {
     ImGui::BeginDisabled(on);
     TextRow("SERVER NAME", s.server_name);
     TextRow("PASSWORD", s.server_password, ImGuiInputTextFlags_Password);
+    TextRow("FRIEND'S IP", s.join_ip);
     ImGui::EndDisabled();
     ImGui::BeginDisabled(s.server_name.empty());
     if (ButtonRow(on ? "DISCONNECT" : "CONNECT", "connect")) {
@@ -55,7 +56,7 @@ void DrawServer() {
     std::vector<link::Player> players = link::Players();
     for (const link::Player& player : players) PlayerRow(player);
     if (players.empty()) GreyRow(on ? "LOOKING FOR PLAYERS" : "NOT CONNECTED");
-    SetHint("Players who type the same server name and password meet");
+    SetHint("Type the same name and password, and each other's IP over the internet");
 }
 
 }  // namespace app::panel

@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,6 +43,7 @@ constexpr uint16_t kPort = 30740;  // the first free one of kPorts, as two copie
 constexpr int kPorts = 8;
 constexpr size_t kMaxPlayers = 31;
 constexpr size_t kMaxName = 16;
+constexpr size_t kMaxMet = 16;
 constexpr auto kBeat = std::chrono::seconds(1);
 constexpr auto kGone = std::chrono::seconds(10);
 constexpr char kResume[] = "XEX_LINK";  // in the environment while the link is on, which a restarted title inherits
@@ -213,6 +215,7 @@ struct Group {
     std::vector<sockaddr_in> tries;  // where others may be, greeted every beat
     std::vector<std::unique_ptr<Peer>> peers;
     std::map<Id, Past> past;
+    std::vector<sockaddr_in> met;  // to be remembered
     uint32_t given = 0;  // made up addresses
     Clock::time_point beat{};
 };
@@ -324,8 +327,10 @@ void OnPing(Peer& p, View body) {
     View name = body.subspan(kPingBody).first(std::min(body.size() - kPingBody, kMaxName));
     p.name.assign(name.begin(), name.end());
     std::erase_if(p.name, [](char c) { return uint8_t(c) < ' '; });
-    if (!p.linked) LOGR("link: %s joined", p.name.c_str());
+    if (p.linked) return;
     p.linked = true;
+    LOGR("link: %s joined", p.name.c_str());
+    if (!kernel::Private(p.at.sin_addr.s_addr)) g_group->met.push_back(p.at);
 }
 
 // a title's packet on its way to it
@@ -397,10 +402,58 @@ void Beat() {
         if (!p->linked) SendRaw(hello, p->at);  // the first one may have got lost
 }
 
-// the LAN, other copies on this PC, and the join IP
+// where players past the LAN were last met, the latest first, an address and a port a line
+std::string MetFile() { return kernel::DataDir() + "/players.txt"; }
+
+std::vector<sockaddr_in> ReadMet() {
+    std::vector<sockaddr_in> met;
+    std::ifstream file(MetFile());
+    std::string address;
+    uint16_t port = 0;
+    while (met.size() < kMaxMet && file >> address >> port) {
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_port = htons(port);
+        if (inet_pton(AF_INET, address.c_str(), &at.sin_addr) == 1) met.push_back(at);
+    }
+    return met;
+}
+
+void Remember(const sockaddr_in& at) {
+    std::vector<sockaddr_in> met = ReadMet();
+    std::erase_if(met, [&](const sockaddr_in& old) {
+        return old.sin_addr.s_addr == at.sin_addr.s_addr && old.sin_port == at.sin_port;
+    });
+    met.insert(met.begin(), at);
+    std::ofstream file(MetFile());
+    for (const sockaddr_in& m : met) {
+        char address[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &m.sin_addr, address, sizeof(address));
+        file << address << ' ' << ntohs(m.sin_port) << '\n';
+    }
+}
+
+// the broadcast address of every network card, a VPN's too: Windows sends 255.255.255.255 through one of them only
+std::vector<uint32_t> Networks(SOCKET s) {
+    INTERFACE_INFO cards[32];
+    DWORD size = 0;
+    std::vector<uint32_t> out{INADDR_BROADCAST};
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0, cards, sizeof(cards), &size, nullptr, nullptr)) return out;
+    for (const INTERFACE_INFO& card : std::span(cards, size / sizeof(cards[0]))) {
+        bool up = (card.iiFlags & IFF_UP) && !(card.iiFlags & IFF_LOOPBACK);
+        uint32_t mask = card.iiNetmask.AddressIn.sin_addr.s_addr;
+        if (up && mask) out.push_back(card.iiAddress.AddressIn.sin_addr.s_addr | ~mask);
+    }
+    return out;
+}
+
+// every network, other copies on this PC, the friend's IP, and where players were before
 void AddTries(Group& g) {
-    for (uint32_t address : {uint32_t(INADDR_BROADCAST), uint32_t(htonl(INADDR_LOOPBACK)), kernel::JoinAddress()}) {
-        for (int i = 0; address && i < kPorts; i++) {
+    std::vector<uint32_t> places = Networks(g.socket);
+    places.push_back(htonl(INADDR_LOOPBACK));
+    if (uint32_t join = kernel::JoinAddress()) places.push_back(join);
+    for (uint32_t address : places) {
+        for (int i = 0; i < kPorts; i++) {
             sockaddr_in at{};
             at.sin_family = AF_INET;
             at.sin_port = htons(uint16_t(kPort + i));
@@ -408,6 +461,8 @@ void AddTries(Group& g) {
             g.tries.push_back(at);
         }
     }
+    std::vector<sockaddr_in> met = ReadMet();
+    g.tries.insert(g.tries.end(), met.begin(), met.end());
 }
 
 bool OpenSocket(Group& g) {
@@ -468,12 +523,15 @@ void Run(int run, std::string typed) {
         timeval wait{0, 50000};
         ::select(0, &set, nullptr, nullptr, &wait);
         std::vector<Delivery> out;
+        std::vector<sockaddr_in> met;
         {
             std::lock_guard lock(g_lock);
             if (run != g_run) return;
             Receive(out);
             Beat();
+            met.swap(g_group->met);
         }
+        for (const sockaddr_in& at : met) Remember(at);
         // without the lock, as net.cpp asks the link things while it holds its own
         for (const Delivery& d : out) kernel::ToTitle(d.address, d.from, d.to, d.data.data(), int(d.data.size()));
     }

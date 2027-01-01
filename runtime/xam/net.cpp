@@ -107,16 +107,14 @@ std::string Ip(uint32_t a) {
 
 std::string Addr(const sockaddr_in& a) { return Ip(a.sin_addr.s_addr) + ":" + std::to_string(ntohs(a.sin_port)); }
 
+}  // namespace
+
 bool Private(uint32_t a) {
     uint8_t b0 = a & 0xFF;
     uint8_t b1 = (a >> 8) & 0xFF;
     return b0 == 10 || b0 == 127 || (b0 == 172 && (b1 & 0xF0) == 16) || (b0 == 192 && b1 == 168) ||
            (b0 == 169 && b1 == 254);
 }
-
-uint64_t NatKey(uint32_t address, uint16_t port) { return uint64_t(address) << 16 | port; }
-
-}  // namespace
 
 // the F10 join address, resolved when it changes
 uint32_t JoinAddress() {
@@ -141,11 +139,13 @@ uint32_t JoinAddress() {
         address = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
         freeaddrinfo(res);
     }
-    if (!text.empty()) LOGR("net: join %s is %s", text.c_str(), address ? Ip(address).c_str() : "not found");
+    if (!text.empty()) LOGR("net: join address %s", address ? "found" : "not found");  // players post their logs
     return address;
 }
 
 namespace {
+
+uint64_t NatKey(uint32_t address, uint16_t port) { return uint64_t(address) << 16 | port; }
 
 // the address of the route out, no packet is sent
 uint32_t PrimaryAddress() {
@@ -268,7 +268,7 @@ std::vector<Span> Spans(uint32_t bufs, uint32_t count) {
 void NotePeer(uint32_t sock, const sockaddr_in& src) {
     uint32_t peer = src.sin_addr.s_addr;
     if (peer == g_local || Private(peer)) return;
-    if (g_remote.exchange(peer) != peer) LOGR("net: peer %s", Addr(src).c_str());
+    if (g_remote.exchange(peer) != peer) LOGR("net: new peer on port %u", ntohs(src.sin_port));
     auto it = g_sockets.find(sock);
     std::lock_guard lock(g_nat_lock);
     if (it != g_sockets.end() && it->second.port) g_nat[NatKey(peer, it->second.port)] = src.sin_port;

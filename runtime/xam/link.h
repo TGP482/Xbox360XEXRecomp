@@ -3,7 +3,6 @@
 #pragma once
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace xam::link {
@@ -23,7 +22,12 @@ std::vector<Player> Players();  // the others, none when the link is off
 
 // the matches we host, in session.cpp's own bytes, kept up to date on every linked PC
 void Share(const std::vector<uint8_t>& matches);
-std::vector<std::pair<uint32_t, std::vector<uint8_t>>> Matches();  // the others' by address
+struct Host {
+    uint32_t address;
+    std::string name;
+    std::vector<uint8_t> matches;
+};
+std::vector<Host> Matches();  // the others'
 // leaderboards, in stats.cpp's own bytes, which always arrive. Every linked player gets our newest ones, and the one
 // with this address the results of a match we hosted
 void ShareStats(const std::vector<uint8_t>& stats);
@@ -50,6 +54,11 @@ void OwnXnAddr(uint8_t* out);
 void Random(uint32_t va, uint32_t n);  // fills n bytes of guest memory
 uint32_t JoinAddress();  // the join IP setting's, 0 for none
 bool Private(uint32_t address);  // only reached on its own network
+struct Card {
+    uint32_t address;
+    uint32_t mask;
+};
+std::vector<Card> Cards();  // this PC's network cards, a VPN's too
 // a player's packet, from its made up address and port to the title's socket on port to
 void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len);
 

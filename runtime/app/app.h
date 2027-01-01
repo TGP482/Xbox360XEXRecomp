@@ -3,11 +3,13 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace input {
+struct Action;
 struct Pad;
 }
 namespace xam {
@@ -245,6 +247,8 @@ struct GameInfo {
     // locked, the setting dimmed, until its own clock is seen to follow shorter frames (app/frame_rate.cpp)
     std::optional<bool> title_frame_rate;
     bool keyboard;  // the game's repo feeds it the keyboard and mouse, in place of the runtime's (core/keys.h)
+    // what its keys do, in place of a controller's buttons. Its repo reads them from the runtime, keyboard stays false
+    std::span<const input::Action> (*keys)();
 };
 extern const GameInfo kGame;
 const Release* FoundRelease();  // the release FindGame found, null for the game this executable was made from

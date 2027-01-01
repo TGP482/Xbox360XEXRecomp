@@ -195,9 +195,7 @@ void PutPlayer(Bytes& out, uint64_t xuid, const std::string& name, const Stats& 
 Player GetPlayer(Reader& reader) {
     Player p;
     p.xuid = reader.Get<uint64_t>();
-    for (char c : reader.Get<std::array<char, kGamertagChars>>())
-        if (uint8_t(c) >= ' ') p.name += c;
-    p.name.resize(std::min<size_t>(p.name.size(), kGamertagChars - 1));
+    p.name = SentName(reader.Take(kGamertagChars));
     p.stats = GetStats(reader);
     return p;
 }
@@ -252,8 +250,8 @@ const Column* FindColumn(uint32_t view, uint32_t property) {
 Value Add(const Value& a, const Value& b) {
     Value out = b;
     switch (b.type) {
-        case kInt32: out.bits = uint32_t(int32_t(a.bits) + int32_t(b.bits)); break;
-        case kInt64: out.bits = uint64_t(int64_t(a.bits) + int64_t(b.bits)); break;
+        case kInt32: out.bits = uint32_t(a.bits + b.bits); break;
+        case kInt64: out.bits = a.bits + b.bits; break;
         case kDouble: out.bits = std::bit_cast<uint64_t>(std::bit_cast<double>(a.bits) + std::bit_cast<double>(b.bits)); break;
         case kFloat: {
             float sum = std::bit_cast<float>(uint32_t(a.bits)) + std::bit_cast<float>(uint32_t(b.bits));
@@ -336,6 +334,9 @@ void Check(Stats& stats) {
 void TakeBoards(Player&& p) {
     constexpr uint64_t kLiveAccount = 0x0009;  // the top 16 bits
     if (p.xuid >> 48 != kLiveAccount || Ours(p.xuid)) return;
+    auto known = std::find_if(g_others.begin(), g_others.end(), [&](const Player& o) { return o.xuid == p.xuid; });
+    bool taken = known != g_others.end() && known->address != p.address && link::Present(known->address);
+    if (taken) return;  // the player it belongs to is here
     LOGR("stats: %zu leaderboards from %s", p.stats.size(), p.name.c_str());
     std::erase_if(g_others, [&](const Player& other) { return other.xuid == p.xuid; });
     g_others.insert(g_others.begin(), std::move(p));

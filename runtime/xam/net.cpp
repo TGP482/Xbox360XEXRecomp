@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <random>
+#include <span>
 #include <thread>
 
 #include "app/app.h"
@@ -64,6 +65,7 @@ constexpr uint64_t kSessionHoldMs = 10000;
 struct Socket {
     SOCKET s = INVALID_SOCKET;
     bool nonblocking = false;  // the title's FIONBIO; the host socket is always nonblocking
+    bool udp = false;
     uint16_t port = 0;         // bound, network order
     sockaddr_in player{};      // connected to this one of the link's
 };
@@ -112,8 +114,6 @@ std::string Ip(uint32_t a) {
     std::snprintf(s, sizeof(s), "%u.%u.%u.%u", a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF, a >> 24);
     return s;
 }
-
-std::string Addr(const sockaddr_in& a) { return Ip(a.sin_addr.s_addr) + ":" + std::to_string(ntohs(a.sin_port)); }
 
 }  // namespace
 
@@ -197,7 +197,9 @@ void Init() {
         g_local = g_instance ? htonl(0x7F000000u | uint32_t(g_instance)) : PrimaryAddress();
         g_enet = MachineBytes();
         OpenRelay();
-        LOGR("net: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
+        // players post their logs
+        std::string shown = Private(g_local) ? Ip(g_local) : "hidden";
+        LOGR("net: %s address %s", g_instance ? "loopback instance" : "LAN", shown.c_str());
         std::thread(Pump).detach();
     });
 }
@@ -289,10 +291,21 @@ bool SameAddr(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
 
-// one datagram, or a stream's next bytes, which have no sender. While the link is on the title only hears its players
-// and itself
+// who the title hears. With the link on only its players, who come another way. With it off our own networks and the
+// friend's IP, or everyone in a game without the page that links players
+bool Hears(uint32_t address) {
+    if (address == g_local || address == htonl(INADDR_LOOPBACK)) return true;
+    if (link::On()) return false;
+    if (!app::kGame.live || Private(address)) return true;
+    for (const Card& card : Cards())
+        if ((address & card.mask) == (card.address & card.mask)) return true;
+    return address == JoinAddress();
+}
+
+// one datagram, or a stream's next bytes, which have no sender
 int Read(SOCKET s, std::vector<uint8_t>& buf, sockaddr_in& src) {
-    for (;;) {
+    constexpr int kAtOnce = 16;  // a flood from strangers must not hold the title
+    for (int i = 0; i < kAtOnce; i++) {
         int size = sizeof(src);
         int n = ::recvfrom(s, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0,
                            reinterpret_cast<sockaddr*>(&src), &size);
@@ -304,8 +317,10 @@ int Read(SOCKET s, std::vector<uint8_t>& buf, sockaddr_in& src) {
             std::memmove(&buf[0], &buf[kSenderSize], size_t(n - kSenderSize));
             return n - kSenderSize;
         }
-        if (!link::On() || !address || address == g_local || address == htonl(INADDR_LOOPBACK)) return n;
+        if (!address || Hears(address)) return n;
     }
+    WSASetLastError(WSAEWOULDBLOCK);
+    return -1;
 }
 
 // one datagram into guest buffers, with g_lock held: bytes, or -1 with err
@@ -469,6 +484,21 @@ void OwnXnAddr(uint8_t* x) {
     std::memcpy(x + kXnAddrEnet, mac, 6);
 }
 
+std::vector<Card> Cards() {
+    Init();
+    INTERFACE_INFO cards[32];
+    DWORD size = 0;
+    std::vector<Card> out;
+    int failed = WSAIoctl(g_relay, SIO_GET_INTERFACE_LIST, nullptr, 0, cards, sizeof(cards), &size, nullptr, nullptr);
+    if (failed) return out;
+    for (const INTERFACE_INFO& card : std::span(cards, size / sizeof(cards[0]))) {
+        bool up = (card.iiFlags & IFF_UP) && !(card.iiFlags & IFF_LOOPBACK);
+        uint32_t mask = card.iiNetmask.AddressIn.sin_addr.s_addr;
+        if (up && mask) out.push_back({card.iiAddress.AddressIn.sin_addr.s_addr, mask});
+    }
+    return out;
+}
+
 // never to a port of another program on this PC
 void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len) {
     sockaddr_in sender{};
@@ -513,7 +543,7 @@ uint32_t AddSocket(SOCKET s, bool udp, bool nonblocking) {
     std::lock_guard lock(g_lock);
     uint32_t id = g_next_socket;
     g_next_socket += 4;
-    g_sockets[id] = {s, nonblocking};
+    g_sockets[id] = {s, nonblocking, udp};
     return id;
 }
 
@@ -773,10 +803,10 @@ XAM_EXPORT(0xB, NetDll_bind) {
     if (g_instance && at.sin_addr.s_addr == INADDR_ANY) at.sin_addr.s_addr = g_local;
     if (::bind(k.s, reinterpret_cast<sockaddr*>(&at), sizeof(at)) != 0) {
         int e = HostError();
-        LOGR("net: bind %X to %s failed (%d)", a[1], Addr(at).c_str(), e);
+        LOGR("net: bind %X to port %u failed (%d)", a[1], ntohs(at.sin_port), e);
         return Fail(e);
     }
-    LOGR("net: bind %X to %s", a[1], Addr(at).c_str());
+    LOGR("net: bind %X to port %u", a[1], ntohs(at.sin_port));
     sockaddr_in me{};
     int len = sizeof(me);
     ::getsockname(k.s, reinterpret_cast<sockaddr*>(&me), &len);
@@ -827,10 +857,14 @@ XAM_EXPORT(0xE, NetDll_accept) {
         sockaddr_in from{};
         int len = sizeof(from);
         SOCKET s = ::accept(k.s, reinterpret_cast<sockaddr*>(&from), &len);
+        if (s != INVALID_SOCKET && !Hears(from.sin_addr.s_addr)) {
+            ::closesocket(s);
+            continue;
+        }
         if (s != INVALID_SOCKET) {
             if (a[2]) PutAddr(a[2], from);
             if (a[3]) W32(a[3], sizeof(from));
-            LOGR("net: accept %X from %s", a[1], Addr(from).c_str());
+            LOGR("net: accept %X", a[1]);
             return AddSocket(s, false, k.nonblocking);
         }
         int e = WSAGetLastError();
@@ -884,12 +918,12 @@ uint32_t RecvFrom(uint32_t sock, uint32_t buffer, uint32_t len, uint32_t from, u
     }
 }
 
-// (caller, socket, buffer, length, flags): stream sockets, where a reset is an error
+// (caller, socket, buffer, length, flags): on a stream a reset is an error
 XAM_EXPORT(0x12, NetDll_recv) {
     for (;;) {
         Socket k = Find(a[1]);
         if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
-        if (k.player.sin_port) return RecvFrom(a[1], a[2], a[3], 0, 0);
+        if (k.udp) return RecvFrom(a[1], a[2], a[3], 0, 0);
         mem::Unwatch(a[2], a[3]);
         int n = ::recv(k.s, static_cast<char*>(HostPtr(a[2])), int(a[3]), int(a[4]));
         if (n >= 0) return uint32_t(n);

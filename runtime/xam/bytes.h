@@ -1,9 +1,13 @@
 // What the linked players send each other, as bytes.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
 #include <vector>
+
+#include "xam/system_ui.h"
 
 namespace xam {
 
@@ -13,6 +17,14 @@ template <class T>
 void Put(Bytes& out, const T& value) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
     out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+
+// a player's name as they sent it, without what a title could take for a line end or a format
+inline std::string SentName(std::span<const uint8_t> sent) {
+    std::string name(sent.begin(), sent.end());
+    std::erase_if(name, [](char c) { return uint8_t(c) < ' ' || c == '%'; });
+    name.resize(std::min(name.size(), kMaxGamertag));
+    return name;
 }
 
 // what another player sent, so it can be anything

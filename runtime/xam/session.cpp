@@ -52,7 +52,7 @@ constexpr uint32_t kResultSlots = 0x3C;
 constexpr uint32_t kResultCounts = 0x4C;
 constexpr uint32_t kResultLists = 0x54;
 constexpr uint32_t kContextSize = 8;
-constexpr uint32_t kHostName = 0x40008109;  // X_PROPERTY_GAMER_HOSTNAME, which Live fills in
+constexpr uint32_t kHostName = 0x40008109;  // X_PROPERTY_GAMER_HOSTNAME, which Live fills in, never the host
 
 struct Member {
     uint64_t xuid;
@@ -168,13 +168,6 @@ void SetProperty(uint32_t args) {
     g_properties[R32(args + 0x10)].assign(value, value + R32(args + 0x14));
 }
 
-Bytes HostName() {
-    Bytes name;
-    for (char c : Gamertag()) name.insert(name.end(), {0, uint8_t(c)});
-    name.insert(name.end(), {0, 0});
-    return name;
-}
-
 // private slots fill up first with who they are kept for
 std::array<uint32_t, 4> Slots(const Session& s) {
     auto reserved = std::count_if(s.players.begin(), s.players.end(), [](const Member& m) { return m.reserved; });
@@ -185,11 +178,9 @@ std::array<uint32_t, 4> Slots(const Session& s) {
 
 // shows the linked players every match of ours they can join
 void Share() {
-    std::map<uint32_t, Bytes> properties = g_properties;
-    properties[kHostName] = HostName();
     Bytes out;
     for (const auto& [object, s] : g_sessions) {
-        Open open{s.id, s.key, Slots(s), uint32_t(g_contexts.size()), uint32_t(properties.size())};
+        Open open{s.id, s.key, Slots(s), uint32_t(g_contexts.size()), uint32_t(g_properties.size())};
         bool listed = (s.flags & kHost) && (s.flags & kMatchmaking);
         bool closed = !open.slots[0] || (s.started && (s.flags & kNoLateJoin));
         if (!listed || closed) continue;
@@ -198,7 +189,7 @@ void Share() {
             Put(out, context.first);
             Put(out, context.second);
         }
-        for (const auto& [id, value] : properties) {
+        for (const auto& [id, value] : g_properties) {
             Put(out, id);
             Put(out, uint32_t(value.size()));
             out.insert(out.end(), value.begin(), value.end());
@@ -209,9 +200,16 @@ void Share() {
 
 // Searching
 
+Bytes HostName(const std::string& gamertag) {
+    Bytes name;
+    for (char c : gamertag) name.insert(name.end(), {0, uint8_t(c)});
+    name.insert(name.end(), {0, 0});
+    return name;
+}
+
 std::vector<Match> Matches() {
     std::vector<Match> out;
-    for (const auto& [address, shown] : link::Matches()) {
+    for (const auto& [address, name, shown] : link::Matches()) {
         Reader reader(shown);
         while (reader.More()) {
             Match m;
@@ -224,6 +222,7 @@ std::vector<Match> Matches() {
                 uint32_t id = reader.Get<uint32_t>();
                 m.properties[id] = reader.Take(reader.Get<uint32_t>());
             }
+            m.properties[kHostName] = HostName(name);
             if (reader.Ok() && link::XnAddrOf(address, m.address.data())) out.push_back(std::move(m));
         }
     }

@@ -128,8 +128,9 @@ constexpr uint32_t kSettingValue = 0x20;
 constexpr uint32_t kSourceNoValue = 0;
 constexpr uint32_t kSourceDefault = 1;
 constexpr uint32_t kSourceTitle = 2;
-// the dashboard's controller vibration setting, on until a profile turns it off as on the console
+// the dashboard's settings that are not 0 until a profile changes them: controller vibration is on, voices are at 100%
 constexpr uint32_t kControllerVibration = 0x10040003;
+constexpr uint32_t kVoiceVolume = 0x1004000E;
 constexpr uint32_t kResultHeader = 8;  // XUSER_READ_PROFILE_SETTING_RESULT: count, settings
 
 uint32_t TypeOf(uint32_t id) { return id >> 28; }
@@ -177,9 +178,9 @@ void PutSetting(uint32_t at, uint32_t user, uint32_t id, uint32_t& extra) {
     W8(at + kSettingType, uint8_t(TypeOf(id)));
     auto it = g_settings.find(id);
     if (it == g_settings.end()) {
-        bool vibration = id == kControllerVibration;
-        W32(at + kSettingSource, vibration ? kSourceDefault : kSourceNoValue);
-        if (vibration) W32(at + kSettingValue, 1);
+        uint32_t value = id == kControllerVibration ? 1 : id == kVoiceVolume ? 100 : 0;
+        W32(at + kSettingSource, value ? kSourceDefault : kSourceNoValue);
+        W32(at + kSettingValue, value);
         return;
     }
     const std::vector<uint8_t>& value = it->second;

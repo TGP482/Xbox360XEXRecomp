@@ -198,12 +198,19 @@ void ReportMessage(uint32_t app, uint32_t message) {
 constexpr uint32_t kMsgInviteAccepted = 0x58023;
 constexpr uint32_t kHresultFail = 0x80004005;
 
+// XUserMuteListQuery ({user, XUID}, muted out)
+constexpr uint32_t kMsgMuteListQuery = 0x5800E;
+
 // XContentQueryVolumeDeviceType (type out): where the title runs from
 constexpr uint32_t kMsgVolumeDeviceType = 0x22005;
 constexpr uint32_t kHardDisk = 1;
 
 XAM_EXPORT(0x1F4, XMsgInProcessCall) {
     if (a[1] == kMsgInviteAccepted) return kHresultFail;
+    if (a[1] == kMsgMuteListQuery) {
+        W32(a[3], 0);
+        return kErrorSuccess;
+    }
     uint32_t result = kErrorSuccess;
     if (MusicMessage(a[1], a[2], result)) return result;
     ReportMessage(a[0], a[1]);

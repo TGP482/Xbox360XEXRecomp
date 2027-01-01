@@ -1,6 +1,6 @@
 // XamVoice: the console headset of the signed in player, played and recorded on the PC through SDL. The title's own
 // voice engine encodes, sends and mixes the voices; the headset only moves packets in its own formats, 4 bit G.726
-// codes out to the earpiece and 8 kHz u-law in from the microphone, at the pace a headset would.
+// codes out to the earpiece, and G.726 or u-law in from the microphone, at the pace a headset would.
 #include "xam/voice.h"
 
 #include <algorithm>
@@ -32,25 +32,27 @@ constexpr uint32_t kPacketDone = 0x04;
 constexpr uint32_t kPacketBuffer = 0x08;
 constexpr uint32_t kPacketSize = 0x0C;
 constexpr uint32_t kPacketFormat = 0x14;
-constexpr uint32_t kFormatG726 = 1;  // out: two 16 kHz samples a byte, low nibble first
-constexpr uint32_t kFormatMuLaw = 2;  // in: one 8 kHz sample a byte
+constexpr uint32_t kFormatG726 = 1;   // two samples a byte, low nibble first
+constexpr uint32_t kFormatMuLaw = 2;  // in only, a sample a byte
 
 constexpr uint32_t kStatusPending = 0x103;
 constexpr uint32_t kStatusCancelled = 0xC0000120;
 constexpr uint32_t kNotConnected = 0x8007048F;  // ERROR_DEVICE_NOT_CONNECTED as an HRESULT
 
 constexpr uint32_t kHeadsetUser = 0;  // the one signed in profile
-constexpr int kEarRate = 16000;
-constexpr int kMicRate = 8000;
+constexpr int kEarRate = 8000;
+constexpr int kG726MicRate = 16000;
+constexpr int kMuLawMicRate = 8000;
 // sound played ahead of the device, recorded sound kept for the title, the mic held open after push to talk
 constexpr int kAheadMs = 60;
 constexpr int kMaxLagMs = 200;
 constexpr int64_t kTalkHoldMs = 300;
 
-// G.726 at 32 kbit/s, decoding: each 4 bit code to a 14 bit sample (ITU-T G.726)
+// G.726 at 32 kbit/s: 14 bit samples to 4 bit codes and back (ITU-T G.726)
 class G726 {
 public:
-    int Decode(int code);
+    int Encode(int sample);
+    int Decode(int code) { return Follow(code, Predict()); }
 
 private:
     // the predictor's history in the standard's floating format
@@ -63,11 +65,19 @@ private:
         bool negative;
         int magnitude;
     };
+    // the next sample as the past ones suggest it, and as the zero part alone does
+    struct Guess {
+        int sample;
+        int zeros;
+        int step;
+    };
 
     static int Bits(int magnitude) { return magnitude ? 32 - __builtin_clz(uint32_t(magnitude)) : 0; }
     static Float ToFloat(bool negative, int magnitude);
     static int Multiply(int coefficient, const Float& f);
     int StepSize() const;
+    Guess Predict() const;
+    int Follow(int code, const Guess& guess);
     Difference Reconstruct(int code, int y) const;
     void UpdatePredictor(const Difference& dq, int dqsez, bool transition);
     void Update(int magnitude_code, int y, const Difference& dq, int sr, int dqsez);
@@ -89,6 +99,8 @@ private:
 constexpr int kDqln[8] = {-2048, 4, 135, 213, 273, 323, 373, 425};
 constexpr int kWi[8] = {-12, 18, 41, 64, 112, 198, 355, 1122};
 constexpr int kFi[8] = {0, 0, 0, 1, 1, 1, 3, 7};
+// where the encoder goes up to the next |I|, in the units of kDqln
+constexpr int kLevels[7] = {-124, 80, 178, 246, 300, 349, 400};
 
 G726::Float G726::ToFloat(bool negative, int magnitude) {
     Float f;
@@ -178,18 +190,32 @@ void G726::Update(int magnitude_code, int y, const Difference& dq, int sr, int d
     else ap_ += ((busy ? 512 : 0) - ap_) >> 4;
 }
 
-int G726::Decode(int code) {
+G726::Guess G726::Predict() const {
     int sezi = 0;
     for (int i = 0; i < 6; i++) sezi += Multiply(b_[i], dq_[i]);
     int sei = sezi + Multiply(a_[1], sr_[1]) + Multiply(a_[0], sr_[0]);
-    int sez = sezi >> 1;
-    int se = sei >> 1;
-    int y = StepSize();
-    Difference dq = Reconstruct(code, y);
+    return {sei >> 1, sezi >> 1, StepSize()};
+}
+
+// the sample a code stands for; both ends do this, so they keep the same history
+int G726::Follow(int code, const Guess& guess) {
+    Difference dq = Reconstruct(code, guess.step);
     int signed_dq = dq.negative ? -dq.magnitude : dq.magnitude;
-    int sr = se + signed_dq;
-    Update(code & 8 ? 15 - code : code, y, dq, sr, signed_dq + sez);
+    int sr = guess.sample + signed_dq;
+    Update(code & 8 ? 15 - code : code, guess.step, dq, sr, signed_dq + guess.zeros);
     return sr;
+}
+
+int G726::Encode(int sample) {
+    Guess guess = Predict();
+    int difference = sample - guess.sample;
+    int magnitude = std::abs(difference);
+    int exponent = std::max(Bits(magnitude) - 1, 0);
+    int log = (exponent << 7) + (((magnitude << 7) >> exponent) & 127) - (guess.step >> 2);
+    int level = int(std::upper_bound(std::begin(kLevels), std::end(kLevels), log) - std::begin(kLevels));
+    int code = difference < 0 || !level ? 15 - level : level;  // 0 is never sent, its sign bits flip to 15
+    Follow(code, guess);
+    return code;
 }
 
 // G.711 u-law: 16 bit linear to its 8 bit code
@@ -207,6 +233,9 @@ uint8_t MuLaw(int sample) {
 struct Voice {
     SDL_AudioStream* mic = nullptr;
     SDL_AudioStream* ear = nullptr;
+    std::string microphone;  // the one chosen as mic opened
+    int mic_rate = kMuLawMicRate;
+    G726 encoder;
     G726 decoder;
     std::deque<uint32_t> recording;  // packets the microphone fills
     std::deque<uint32_t> playing;    // packets the earpiece plays
@@ -248,17 +277,23 @@ SDL_AudioDeviceID FindMicrophone(const std::string& name) {
     return found;
 }
 
-void OpenHeadset(Voice& v) {
-    if (!StartAudio()) return;
-    std::string name;
-    {
-        std::lock_guard lock(app::UiLock());
-        name = app::Get().microphone;
-    }
-    v.mic = OpenStream(FindMicrophone(name), kMicRate);
-    v.ear = OpenStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, kEarRate);
+std::string ChosenMicrophone() {
+    std::lock_guard lock(app::UiLock());
+    return app::Get().microphone;
+}
+
+void OpenMicrophone(Voice& v, const std::string& name) {
+    if (v.mic) SDL_DestroyAudioStream(v.mic);
+    v.mic = OpenStream(FindMicrophone(name), v.mic_rate);
+    v.microphone = name;
     LOGR("voice: headset %s, microphone %s", v.mic && v.ear ? "plugged in" : "missing",
          name.empty() ? "system default" : name.c_str());
+}
+
+void OpenHeadset(Voice& v) {
+    if (!StartAudio()) return;
+    v.ear = OpenStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, kEarRate);
+    OpenMicrophone(v, ChosenMicrophone());
 }
 
 void Finish(uint32_t packet, uint32_t status) {
@@ -281,9 +316,15 @@ bool MicOpen() {
     return now < open_until;
 }
 
+// a title may change the format it records in at any packet
+void SetMicRate(Voice& v, int rate) {
+    if (v.mic_rate == rate) return;
+    SDL_AudioSpec spec{SDL_AUDIO_S16, 1, rate};
+    if (SDL_SetAudioStreamFormat(v.mic, nullptr, &spec)) v.mic_rate = rate;
+}
+
 void Record(Voice& v, bool open) {
-    constexpr int kBytesPerMs = kMicRate * 2 / 1000;
-    int lag = (SDL_GetAudioStreamAvailable(v.mic) - kMaxLagMs * kBytesPerMs) & ~1;
+    int lag = (SDL_GetAudioStreamAvailable(v.mic) - kMaxLagMs * v.mic_rate * 2 / 1000) & ~1;
     static std::vector<int16_t> pcm;
     if (lag > 0) {
         pcm.resize(size_t(lag) / 2 + 1);
@@ -292,11 +333,22 @@ void Record(Voice& v, bool open) {
     while (!v.recording.empty()) {
         uint32_t packet = v.recording.front();
         uint32_t size = R32(packet + kPacketSize);
-        if (SDL_GetAudioStreamAvailable(v.mic) < int(size) * 2) return;
-        pcm.resize(size);
-        SDL_GetAudioStreamData(v.mic, pcm.data(), int(size) * 2);
+        bool g726 = R32(packet + kPacketFormat) == kFormatG726;
+        SetMicRate(v, g726 ? kG726MicRate : kMuLawMicRate);
+        uint32_t samples = g726 ? size * 2 : size;
+        if (SDL_GetAudioStreamAvailable(v.mic) < int(samples) * 2) return;
+        pcm.resize(samples);
+        SDL_GetAudioStreamData(v.mic, pcm.data(), int(samples) * 2);
+        if (!open) std::fill(pcm.begin(), pcm.end(), int16_t(0));
         auto* out = static_cast<uint8_t*>(HostPtr(R32(packet + kPacketBuffer)));
-        for (uint32_t i = 0; i < size; i++) out[i] = MuLaw(open ? pcm[i] : 0);
+        for (uint32_t i = 0; i < size; i++) {
+            if (!g726) {
+                out[i] = MuLaw(pcm[i]);
+                continue;
+            }
+            int low = v.encoder.Encode(pcm[i * 2] >> 2);
+            out[i] = uint8_t(low | v.encoder.Encode(pcm[i * 2 + 1] >> 2) << 4);
+        }
         v.recording.pop_front();
         Finish(packet, 0);
     }
@@ -324,9 +376,11 @@ void Play(Voice& v) {
 void Pump() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::string microphone = ChosenMicrophone();
         std::lock_guard lock(g_lock);
         bool open = MicOpen();
         for (auto& [id, v] : g_voices) {
+            if (v.ear && v.microphone != microphone) OpenMicrophone(v, microphone);
             if (!v.mic || !v.ear) continue;
             Record(v, open);
             Play(v);
@@ -389,7 +443,7 @@ XAM_EXPORT(0x30E, XamVoiceSubmitPacket) {
     Voice* v = Find(a[0]);
     if (!v || !v->mic || !v->ear) return kNotConnected;
     uint32_t format = R32(a[2] + kPacketFormat);
-    if (format != (a[1] ? kFormatMuLaw : kFormatG726)) {
+    if (format != kFormatG726 && !(a[1] && format == kFormatMuLaw)) {
         static std::atomic<bool> told{false};
         if (!told.exchange(true)) LOGE("voice: packet format %u for %s", format, a[1] ? "recording" : "playing");
         return kNotConnected;

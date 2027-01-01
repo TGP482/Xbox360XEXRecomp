@@ -1873,7 +1873,16 @@ constexpr sound::Engine kCapture = {kCalls, StartCapture, LoadVoice, MixFrame};
 
 // The title's wrappers
 
+#ifdef SUB_XAudioInitializeInner
+// (its entry, the end, init, flags): the last step XAudioInitialize runs. The ones before it add to init, XHV's adds
+// the effect that takes voice chat to the headset
+HLE_FUNC(XAudioInitializeInner) {
+    ctx.r[3] = a[2];
+    return Run<Initialize>(ctx);
+}
+#else
 HLE_FUNC(XAudioInitialize) { return Run<Initialize>(ctx); }
+#endif
 #ifdef SUB_XAudioShutDown
 HLE_FUNC(XAudioShutDown) { return Run<ShutDown>(ctx); }
 #endif

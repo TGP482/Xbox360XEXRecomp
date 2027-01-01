@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -98,6 +99,8 @@ constexpr uint32_t kAppMusicPlayer = 0xFA;
 bool MusicMessage(uint32_t message, uint32_t block, uint32_t& result);
 // the player's playlists for the music player's enumerator, as many a call as count
 void ListUserPlaylists(Enumerator& e, uint32_t count);
+
+std::span<const uint8_t> SpaPart(uint32_t letters);  // of the title's SPA, by its four letters. Empty when it has none
 
 // the stats messages of XMsgStartIORequest, false for any other message
 bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result);

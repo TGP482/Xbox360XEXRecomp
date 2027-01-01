@@ -53,6 +53,12 @@ constexpr uint32_t kResultCounts = 0x4C;
 constexpr uint32_t kResultLists = 0x54;
 constexpr uint32_t kContextSize = 8;
 constexpr uint32_t kHostName = 0x40008109;  // X_PROPERTY_GAMER_HOSTNAME, which Live fills in, never the host
+// the SPA's lists: a count, then each context's id, string, highest and default value, each property's id, string, size
+constexpr uint32_t kSpaContexts = 0x58435854;    // XCXT
+constexpr uint32_t kSpaProperties = 0x58505250;  // XPRP
+constexpr uint32_t kSpaCount = 12;
+constexpr uint32_t kSpaContextSize = 16;
+constexpr uint32_t kSpaPropertySize = 8;
 
 struct Member {
     uint64_t xuid;
@@ -207,6 +213,35 @@ Bytes HostName(const std::string& gamertag) {
     return name;
 }
 
+// by id: the highest value of each context the title has, and the size of each property
+struct Declared {
+    std::map<uint32_t, uint32_t> contexts;
+    std::map<uint32_t, uint32_t> properties;
+};
+
+Declared ReadDeclared() {
+    Declared out;
+    std::span<const uint8_t> part = SpaPart(kSpaContexts);
+    for (size_t at = kSpaCount + 4; at + kSpaContextSize <= part.size(); at += kSpaContextSize)
+        out.contexts[Be32(&part[at])] = Be32(&part[at + 8]);
+    part = SpaPart(kSpaProperties);
+    for (size_t at = kSpaCount + 2; at + kSpaPropertySize <= part.size(); at += kSpaPropertySize)
+        out.properties[Be32(&part[at])] = Be16(&part[at + 6]);
+    return out;
+}
+
+// a host can send any map number or a text of any length, and titles look them up and copy them unchecked
+void Check(Match& m) {
+    static const Declared declared = ReadDeclared();
+    auto fits = [](const std::map<uint32_t, uint32_t>& most, uint32_t id, uint32_t value) {
+        auto it = most.find(id);
+        return it != most.end() && value <= it->second;
+    };
+    std::erase_if(m.contexts, [&](const auto& c) { return !fits(declared.contexts, c.first, c.second); });
+    std::erase_if(m.properties,
+                  [&](const auto& p) { return !fits(declared.properties, p.first, uint32_t(p.second.size())); });
+}
+
 std::vector<Match> Matches() {
     std::vector<Match> out;
     for (const auto& [address, name, shown] : link::Matches()) {
@@ -222,6 +257,7 @@ std::vector<Match> Matches() {
                 uint32_t id = reader.Get<uint32_t>();
                 m.properties[id] = reader.Take(reader.Get<uint32_t>());
             }
+            Check(m);
             m.properties[kHostName] = HostName(name);
             if (reader.Ok() && link::XnAddrOf(address, m.address.data())) out.push_back(std::move(m));
         }

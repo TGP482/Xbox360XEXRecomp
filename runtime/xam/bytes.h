@@ -13,6 +13,10 @@ namespace xam {
 
 using Bytes = std::vector<uint8_t>;
 
+inline uint16_t Be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+inline uint32_t Be32(const uint8_t* p) { return uint32_t(Be16(p)) << 16 | Be16(p + 2); }
+inline uint64_t Be64(const uint8_t* p) { return uint64_t(Be32(p)) << 32 | Be32(p + 4); }
+
 template <class T>
 void Put(Bytes& out, const T& value) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(&value);

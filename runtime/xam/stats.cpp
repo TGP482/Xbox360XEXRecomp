@@ -33,7 +33,7 @@ constexpr uint32_t kXdbfHeader = 24;
 constexpr uint32_t kXdbfEntry = 18;
 constexpr uint32_t kXdbfFree = 8;
 constexpr uint16_t kNamespaceMetadata = 1;
-constexpr uint64_t kStatsViews = 0x58564332;  // XVC2
+constexpr uint32_t kStatsViews = 0x58564332;  // XVC2
 // XVC2: magic, version, size, shared view count, the shared views, view count, the views
 constexpr uint32_t kViewsHeader = 12;
 constexpr uint32_t kSharedHeader = 12;   // column count, row count
@@ -113,10 +113,6 @@ std::vector<Player> g_others;                     // everyone met online, the la
 std::string g_file;
 bool g_loaded = false;
 
-uint16_t Be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
-uint32_t Be32(const uint8_t* p) { return uint32_t(Be16(p)) << 16 | Be16(p + 2); }
-uint64_t Be64(const uint8_t* p) { return uint64_t(Be32(p)) << 32 | Be32(p + 4); }
-
 // the shared views' columns, then the views naming them
 void ReadViews(const uint8_t* p, const uint8_t* end) {
     std::vector<std::vector<Column>> shared(Be16(p + kViewsHeader));
@@ -137,22 +133,9 @@ void ReadViews(const uint8_t* p, const uint8_t* end) {
     }
 }
 
-// the SPA is the XEX resource named after the title id
 void LoadViews() {
-    const xex::Image& image = LoadedImage();
-    char name[9];
-    std::snprintf(name, sizeof(name), "%08X", image.title_id);
-    for (const xex::Resource& r : image.resources) {
-        if (r.name != name || !image.Contains(r.va, r.size) || r.size < kXdbfHeader) continue;
-        const uint8_t* xdbf = image.Ptr(r.va);
-        uint32_t entries = Be32(xdbf + 8);
-        const uint8_t* data = xdbf + kXdbfHeader + entries * kXdbfEntry + Be32(xdbf + 16) * kXdbfFree;
-        for (uint32_t i = 0; i < Be32(xdbf + 12); i++) {
-            const uint8_t* e = xdbf + kXdbfHeader + i * kXdbfEntry;
-            if (Be16(e) == kNamespaceMetadata && Be64(e + 2) == kStatsViews)
-                ReadViews(data + Be32(e + 10), data + Be32(e + 10) + Be32(e + 14));
-        }
-    }
+    std::span<const uint8_t> views = SpaPart(kStatsViews);
+    if (!views.empty()) ReadViews(views.data(), views.data() + views.size());
     LOGR("stats: %zu leaderboards in the title's SPA", g_views.size());
 }
 
@@ -476,6 +459,24 @@ struct StatsEnumerator : Enumerator {
 };
 
 }  // namespace
+
+// the SPA is the XEX resource named after the title id
+std::span<const uint8_t> SpaPart(uint32_t letters) {
+    const xex::Image& image = LoadedImage();
+    char name[9];
+    std::snprintf(name, sizeof(name), "%08X", image.title_id);
+    for (const xex::Resource& r : image.resources) {
+        if (r.name != name || !image.Contains(r.va, r.size) || r.size < kXdbfHeader) continue;
+        const uint8_t* xdbf = image.Ptr(r.va);
+        uint32_t entries = Be32(xdbf + 8);
+        const uint8_t* data = xdbf + kXdbfHeader + entries * kXdbfEntry + Be32(xdbf + 16) * kXdbfFree;
+        for (uint32_t i = 0; i < Be32(xdbf + 12); i++) {
+            const uint8_t* e = xdbf + kXdbfHeader + i * kXdbfEntry;
+            if (Be16(e) == kNamespaceMetadata && Be64(e + 2) == letters) return {data + Be32(e + 10), Be32(e + 14)};
+        }
+    }
+    return {};
+}
 
 bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result) {
     if (message != kMsgWriteStats && message != kMsgReadStats) return false;

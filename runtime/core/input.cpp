@@ -10,6 +10,7 @@
 #include <SDL3/SDL.h>
 
 #include "app/app.h"
+#include "core/keys.h"
 #include "core/log.h"
 
 namespace input {
@@ -198,6 +199,7 @@ bool PadConnected(int slot) {
 
 // the motors run until set again
 void Rumble(int port, uint16_t left, uint16_t right) {
+    if (port == KeyboardPort() && KeysInUse()) left = right = 0;
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
     std::lock_guard lock(g_lock);
     if (SDL_Gamepad* pad = PadOn(port)) SDL_RumbleGamepad(pad, left, right, 0);

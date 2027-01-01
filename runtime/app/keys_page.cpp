@@ -34,15 +34,19 @@ void SensitivityRow(const char* label, float& value) {
     Save();
 }
 
+void DeadZoneRow(int& dead_zone) {
+    int step = OptionRow("STICK DEAD ZONE", (std::to_string(dead_zone) + "%").c_str());
+    if (!step) return;
+    dead_zone = StepRange(dead_zone, 0, input::kMaxDeadZone, 1, step);
+    Save();
+}
+
 void DrawMouse() {
     input::MouseSettings& m = input::Mouse();
     Section("MOUSE");
     SensitivityRow("HORIZONTAL SENSITIVITY", m.horizontal);
     SensitivityRow("VERTICAL SENSITIVITY", m.vertical);
-    if (int step = OptionRow("STICK DEAD ZONE", (std::to_string(m.dead_zone) + "%").c_str())) {
-        m.dead_zone = StepRange(m.dead_zone, 0, input::kMaxDeadZone, 1, step);
-        Save();
-    }
+    if (!kGame.keys) DeadZoneRow(m.dead_zone);  // a game with its own keys turns by the mouse itself
     if (OptionRow("INVERT Y-AXIS", m.invert_y ? "ON" : "OFF")) {
         m.invert_y = !m.invert_y;
         Save();
@@ -120,8 +124,8 @@ void BindRow(size_t action) {
     float w = ImGui::GetFontSize() * kKeyBoxEms;
     RowBox box = MeasureRow();
     float end = box.row_x + box.row_w - box.row_h - gap;
-    ImGui::PushID(input::kActions[action].id);
-    RowLabel(box, input::kActions[action].label);
+    ImGui::PushID(input::Actions()[action].id);
+    RowLabel(box, input::Actions()[action].label);
     KeyBox(action, 0, box, end - w * 2 - gap);
     KeyBox(action, 1, box, end - w);
     ImGui::PopID();
@@ -149,8 +153,11 @@ void DrawKeysPage() {
     PollCapture();
     DrawMouse();
     g_key_boxed = false;
-    Section("KEYBOARD");
-    for (size_t i = 0; i < input::kActionCount; i++) BindRow(i);
+    for (size_t i = 0; i < input::Actions().size(); i++) {
+        const char* section = input::Actions()[i].section;
+        if (section) Section(section);
+        BindRow(i);
+    }
     SetHint(Hint());
 }
 

@@ -1,13 +1,15 @@
 #include "core/keys.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
+#include <span>
 #include <string>
+#include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +28,29 @@ namespace input {
 
 namespace {
 
+constexpr Action kPadActions[] = {
+    {"left_stick_up", "LEFT STICK UP", "W", Part::StickY, 1, "KEYBOARD"},
+    {"left_stick_down", "LEFT STICK DOWN", "S", Part::StickY, -1},
+    {"left_stick_left", "LEFT STICK LEFT", "A", Part::StickX, -1},
+    {"left_stick_right", "LEFT STICK RIGHT", "D", Part::StickX, 1},
+    {"a", "A", "Space", Part::Button, kA},
+    {"b", "B", "C", Part::Button, kB},
+    {"x", "X", "F", Part::Button, kX},
+    {"y", "Y", "E", Part::Button, kY},
+    {"left_trigger", "LEFT TRIGGER", "RMB", Part::LeftTrigger, 0},
+    {"right_trigger", "RIGHT TRIGGER", "LMB", Part::RightTrigger, 0},
+    {"left_bumper", "LEFT BUMPER", "Q", Part::Button, kLeftShoulder},
+    {"right_bumper", "RIGHT BUMPER", "R", Part::Button, kRightShoulder},
+    {"left_stick_click", "LEFT STICK CLICK", "Shift", Part::Button, kLeftThumb},
+    {"right_stick_click", "RIGHT STICK CLICK", "V", Part::Button, kRightThumb},
+    {"start", "START", "Escape", Part::Button, kStart},
+    {"back", "BACK", "Tab", Part::Button, kBack},
+    {"dpad_up", "D-PAD UP", "1", Part::Button, kDpadUp},
+    {"dpad_down", "D-PAD DOWN", "2", Part::Button, kDpadDown},
+    {"dpad_left", "D-PAD LEFT", "3", Part::Button, kDpadLeft},
+    {"dpad_right", "D-PAD RIGHT", "4", Part::Button, kDpadRight},
+};
+
 // Key names
 
 struct Name {
@@ -35,6 +60,7 @@ struct Name {
 // F3, F4 and F10 are the runtime's
 constexpr Name kNames[] = {
     {VK_LBUTTON, "LMB"}, {VK_RBUTTON, "RMB"}, {VK_MBUTTON, "MMB"}, {VK_XBUTTON1, "Mouse4"}, {VK_XBUTTON2, "Mouse5"},
+    {kWheelUp, "Wheel Up"}, {kWheelDown, "Wheel Down"},
     {VK_SPACE, "Space"}, {VK_RETURN, "Enter"}, {VK_ESCAPE, "Escape"}, {VK_BACK, "Backspace"}, {VK_TAB, "Tab"},
     {VK_SHIFT, "Shift"}, {VK_CONTROL, "Ctrl"}, {VK_MENU, "Alt"}, {VK_CAPITAL, "CapsLock"},
     {VK_UP, "Up"}, {VK_DOWN, "Down"}, {VK_LEFT, "Left"}, {VK_RIGHT, "Right"},
@@ -89,7 +115,7 @@ const char* NameOf(int vk) {
 struct Keys {
     int slot[2] = {};
 };
-using Binds = std::array<Keys, kActionCount>;
+using Binds = std::vector<Keys>;
 
 Keys Parse(const std::string& list) {
     size_t comma = list.find(',');
@@ -106,13 +132,18 @@ std::string Join(const Keys& keys) {
 
 Binds Defaults() {
     Binds binds;
-    for (size_t i = 0; i < kActionCount; i++) binds[i] = Parse(kActions[i].defaults);
+    for (const Action& a : Actions()) binds.push_back(Parse(a.defaults));
+    return binds;
+}
+
+// made on first use, GameInfo is filled in as the program starts
+Binds& Bound() {
+    static Binds binds = Defaults();
     return binds;
 }
 
 HWND g_hwnd = nullptr;
 std::mutex g_lock;  // the binds, g_ignored and the look
-Binds g_binds = Defaults();
 
 // the layout the player types with, which Windows keeps per window thread
 HKL Layout() { return GetKeyboardLayout(GetWindowThreadProcessId(g_hwnd, nullptr)); }
@@ -134,21 +165,57 @@ std::string Label(int vk) {
     return c > ' ' && c < 0x7F ? std::string(1, char(c)) : NameOf(vk);
 }
 
-bool Down(int vk) { return vk && GetAsyncKeyState(LiveVk(vk)) < 0; }
+// wheel notches up and down: those a game with its own actions has yet to see, and when the last one came
+std::atomic<int> g_notches[2] = {};
+std::atomic<uint64_t> g_notch_ms[2] = {};
+constexpr uint64_t kNotchMs = 80;  // a notch is down this long for everyone else
+
+bool Wheel(int vk) { return vk == kWheelUp || vk == kWheelDown; }
+
+bool Down(int vk) {
+    if (Wheel(vk)) return GetTickCount64() - g_notch_ms[vk == kWheelDown] < kNotchMs;
+    return vk && GetAsyncKeyState(LiveVk(vk)) < 0;
+}
 
 // Held keys
 
 std::bitset<256> g_ignored;  // down since before the game had the keys, until released
+std::bitset<256> g_held;     // in the last sample
 std::atomic<bool> g_hold{false};
+std::atomic<bool> g_in_use{false};
+std::atomic<bool> g_as_pad{false};
 
 bool Playing() {
     return KeysOn() && !g_hold && KeyboardPort() >= 0 && g_hwnd && GetForegroundWindow() == g_hwnd;
 }
 
-bool Held(int vk) {
+bool DownForGame(int vk) {
     bool down = Down(vk);
     if (!down) g_ignored[size_t(vk)] = false;
     return down && !g_ignored[size_t(vk)];
+}
+
+bool TakeNotch(int vk) {
+    std::atomic<int>& notches = g_notches[vk == kWheelDown];
+    if (g_held[size_t(vk)] || notches == 0) return false;  // up for a frame between two notches
+    notches--;
+    return true;
+}
+
+bool SampleKey(int vk) {
+    if (Wheel(vk)) return TakeNotch(vk);
+    SHORT state = GetAsyncKeyState(LiveVk(vk));
+    bool down = state < 0;
+    if (!down) g_ignored[size_t(vk)] = false;
+    // bit 0: pressed since the last call, a tap shorter than the game's frame
+    bool tapped = (state & 1) && !g_held[size_t(vk)];
+    return (down || tapped) && !g_ignored[size_t(vk)];
+}
+
+bool PadUsed(const Pad& pad) {
+    auto pushed = [](int16_t v) { return v > 16000 || v < -16000; };
+    return pad.buttons || pad.left_trigger > 0x20 || pad.right_trigger > 0x20 || pushed(pad.lx) || pushed(pad.ly) ||
+           pushed(pad.rx) || pushed(pad.ry);
 }
 
 // Mouse
@@ -180,12 +247,18 @@ void OnRawInput(HRAWINPUT handle) {
     UINT size = sizeof(ri);
     if (GetRawInputData(handle, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
     if (ri.header.dwType != RIM_TYPEMOUSE) return;
+    const RAWMOUSE& m = ri.data.mouse;
+    bool wheel = m.usButtonFlags & RI_MOUSE_WHEEL;
+    int way = SHORT(m.usButtonData) < 0;
+    if (wheel) g_notch_ms[way] = GetTickCount64();
     if (!Playing()) {
         ClipCursor(nullptr);
         return;
     }
     Clip();
-    const RAWMOUSE& m = ri.data.mouse;
+    if (wheel) g_notches[way]++;
+    // a rumbling pad on the desk nudges the mouse
+    if (std::abs(m.lLastX) + std::abs(m.lLastY) > 2) g_in_use = true;
     if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;  // tablets and remote desktop send positions
     g_dx += m.lLastX;
     g_dy += m.lLastY;
@@ -220,6 +293,8 @@ double Tenths(float value) { return std::round(value * 10.0) / 10.0; }
 void StartOver() {
     std::lock_guard lock(g_lock);
     for (const Name& n : kNames) g_ignored[size_t(n.vk)] = Down(n.vk);
+    g_notches[0] = 0;
+    g_notches[1] = 0;
     g_dx = 0;
     g_dy = 0;
     g_look_x = 0;
@@ -229,6 +304,11 @@ void StartOver() {
 
 }  // namespace
 
+std::span<const Action> Actions() {
+    if (app::kGame.keys) return app::kGame.keys();
+    return kPadActions;
+}
+
 MouseSettings& Mouse() {
     static MouseSettings settings;
     return settings;
@@ -236,14 +316,14 @@ MouseSettings& Mouse() {
 
 std::string Binding(size_t action, int slot) {
     std::lock_guard lock(g_lock);
-    int vk = g_binds[action].slot[slot];
+    int vk = Bound()[action].slot[slot];
     return vk ? Label(vk) : "";
 }
 
 void Bind(size_t action, int vk, int slot) {
     {
         std::lock_guard lock(g_lock);
-        Keys& keys = g_binds[action];
+        Keys& keys = Bound()[action];
         if (vk && keys.slot[1 - slot] == vk) keys.slot[1 - slot] = 0;
         keys.slot[slot] = vk;
     }
@@ -259,7 +339,7 @@ int PressedKey() {
 void ResetKeys() {
     Mouse() = MouseSettings{};
     std::lock_guard lock(g_lock);
-    g_binds = Defaults();
+    Bound() = Defaults();
 }
 
 bool KeysOn() { return g_panel_keys && !app::kGame.keyboard; }
@@ -275,8 +355,8 @@ void LoadKeys(const void* table) {
     const toml::table* keys = t["keys"].as_table();
     if (!keys) return;
     std::lock_guard lock(g_lock);
-    for (size_t i = 0; i < kActionCount; i++)
-        if (auto v = (*keys)[kActions[i].id].value<std::string>()) g_binds[i] = Parse(*v);
+    for (size_t i = 0; i < Actions().size(); i++)
+        if (auto v = (*keys)[Actions()[i].id].value<std::string>()) Bound()[i] = Parse(*v);
 }
 
 void SaveKeys(void* table) {
@@ -289,7 +369,7 @@ void SaveKeys(void* table) {
     t.insert("invert_mouse", m.invert_y);
     toml::table keys;
     std::lock_guard lock(g_lock);
-    for (size_t i = 0; i < kActionCount; i++) keys.insert(kActions[i].id, Join(g_binds[i]));
+    for (size_t i = 0; i < Actions().size(); i++) keys.insert(Actions()[i].id, Join(Bound()[i]));
     t.insert("keys", keys);
 }
 
@@ -330,15 +410,19 @@ void HoldKeys(bool hold) {
 }
 
 void ApplyKeys(int port, Pad& pad) {
-    if (port != KeyboardPort() || !Playing()) return;
+    if (port != KeyboardPort()) return;
+    if (PadUsed(pad)) g_in_use = false;
+    bool read_by_game = app::kGame.keys && !g_as_pad;
+    if (read_by_game || !Playing()) return;
     std::lock_guard lock(g_lock);
     int x = 0;
     int y = 0;
-    for (size_t i = 0; i < kActionCount; i++) {
-        bool key = Held(g_binds[i].slot[0]);
-        bool alternate = Held(g_binds[i].slot[1]);
+    for (size_t i = 0; i < Actions().size(); i++) {
+        bool key = DownForGame(Bound()[i].slot[0]);
+        bool alternate = DownForGame(Bound()[i].slot[1]);
         if (!key && !alternate) continue;
-        const Action& a = kActions[i];
+        g_in_use = true;
+        const Action& a = Actions()[i];
         switch (a.part) {
             case Part::Button: pad.buttons |= uint16_t(a.value); break;
             case Part::LeftTrigger: pad.left_trigger = 255; break;
@@ -358,5 +442,40 @@ void ApplyKeys(int port, Pad& pad) {
         pad.ry = int16_t(g_look_y * kStickMax);
     }
 }
+
+bool KeysInUse() { return g_in_use; }
+
+void SampleKeys(bool start_over) {
+    static bool had_keys = false;
+    bool has_keys = Playing();
+    if (start_over || !has_keys || !had_keys) {
+        StartOver();
+        g_held.reset();
+    }
+    had_keys = has_keys;
+    if (!has_keys) return;
+    std::bitset<256> held;
+    std::lock_guard lock(g_lock);
+    for (const Name& n : kNames) held[size_t(n.vk)] = SampleKey(n.vk);
+    g_held = held;
+    if (held.any()) g_in_use = true;
+}
+
+bool Held(size_t action) {
+    std::lock_guard lock(g_lock);
+    const Keys& keys = Bound()[action];
+    return g_held[size_t(keys.slot[0])] || g_held[size_t(keys.slot[1])];
+}
+
+bool HeldKey(int vk) { return g_held[size_t(vk)]; }
+
+Look TakeLook() {
+    const MouseSettings& m = Mouse();
+    float right = float(g_dx.exchange(0)) * m.horizontal * kDegreesPerCount;
+    float down = float(g_dy.exchange(0)) * m.vertical * kDegreesPerCount;
+    return {right, m.invert_y ? -down : down};
+}
+
+void KeysAsPad(bool on) { g_as_pad = on; }
 
 }  // namespace input

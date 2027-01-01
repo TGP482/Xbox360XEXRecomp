@@ -1,9 +1,10 @@
-// The keyboard and mouse as a controller, for a game that reads none itself: keys on its buttons, triggers and left
-// stick, the mouse on its right stick. On with the F10 panel, until GameInfo::keyboard says the game's repo has its own
+// The keyboard and mouse. A game that reads none itself gets them as a controller: keys on its buttons, triggers and
+// left stick, the mouse on its right stick. One whose repo lists its own actions (GameInfo::keys) reads them from here.
+// On with the F10 panel, until GameInfo::keyboard says the repo does it all
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
+#include <span>
 #include <string>
 
 #include "core/input.h"
@@ -19,31 +20,14 @@ struct Action {
     const char* defaults;  // key names, the key and an alternate. Letters and symbols bind by position as the US key
     Part part;
     int value;             // the button's mask, or the way the stick goes
+    const char* section = nullptr;  // heading above it on the F10 panel
 };
 
-inline constexpr Action kActions[] = {
-    {"left_stick_up", "LEFT STICK UP", "W", Part::StickY, 1},
-    {"left_stick_down", "LEFT STICK DOWN", "S", Part::StickY, -1},
-    {"left_stick_left", "LEFT STICK LEFT", "A", Part::StickX, -1},
-    {"left_stick_right", "LEFT STICK RIGHT", "D", Part::StickX, 1},
-    {"a", "A", "Space", Part::Button, kA},
-    {"b", "B", "C", Part::Button, kB},
-    {"x", "X", "F", Part::Button, kX},
-    {"y", "Y", "E", Part::Button, kY},
-    {"left_trigger", "LEFT TRIGGER", "RMB", Part::LeftTrigger, 0},
-    {"right_trigger", "RIGHT TRIGGER", "LMB", Part::RightTrigger, 0},
-    {"left_bumper", "LEFT BUMPER", "Q", Part::Button, kLeftShoulder},
-    {"right_bumper", "RIGHT BUMPER", "R", Part::Button, kRightShoulder},
-    {"left_stick_click", "LEFT STICK CLICK", "Shift", Part::Button, kLeftThumb},
-    {"right_stick_click", "RIGHT STICK CLICK", "V", Part::Button, kRightThumb},
-    {"start", "START", "Escape", Part::Button, kStart},
-    {"back", "BACK", "Tab", Part::Button, kBack},
-    {"dpad_up", "D-PAD UP", "1", Part::Button, kDpadUp},
-    {"dpad_down", "D-PAD DOWN", "2", Part::Button, kDpadDown},
-    {"dpad_left", "D-PAD LEFT", "3", Part::Button, kDpadLeft},
-    {"dpad_right", "D-PAD RIGHT", "4", Part::Button, kDpadRight},
-};
-inline constexpr size_t kActionCount = std::size(kActions);
+std::span<const Action> Actions();  // the game's own, else the controller's buttons
+
+// a wheel notch is a key too, on codes Windows leaves unassigned
+constexpr int kWheelUp = 0x0E;
+constexpr int kWheelDown = 0x0F;
 
 constexpr float kMinSensitivity = 0.1f;
 constexpr float kMaxSensitivity = 20.0f;
@@ -71,5 +55,17 @@ void StartKeys(void* hwnd);        // window thread, once the game window is up
 bool KeysMessage(uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);  // window thread, true takes it
 void HoldKeys(bool hold);          // the game gets none while an overlay is open, nor those still held after it
 void ApplyKeys(int port, Pad& pad);  // any thread: over what a controller on the port holds
+bool KeysInUse();                  // the keyboard or mouse was used last, not a controller
+
+// for a game with its own actions, on its thread
+void SampleKeys(bool start_over);  // once a frame. Starting over leaves out what is down until it is let go
+bool Held(size_t action);          // in the last sample
+bool HeldKey(int vk);              // the US key at that position
+struct Look {
+    float right = 0;
+    float down = 0;
+};
+Look TakeLook();                   // degrees the mouse has turned since the last call
+void KeysAsPad(bool on);           // they are a controller's after all, for a network game that only sends that
 
 }  // namespace input

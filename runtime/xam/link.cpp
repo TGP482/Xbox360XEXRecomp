@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -48,9 +47,14 @@ constexpr size_t kMaxOthers = 64;
 constexpr auto kBeat = std::chrono::seconds(1);
 constexpr auto kGone = std::chrono::seconds(10);
 constexpr auto kQuiet = std::chrono::seconds(3);  // with nothing straight from a player, go through another one
+// players who look for a match at the same time and find none: long enough for a packet there and back, when one that
+// stopped looking is forgotten, and when the others stop waiting for the one whose turn it is
+constexpr auto kSettle = std::chrono::milliseconds(500);
+constexpr auto kLookedLately = std::chrono::seconds(1);
+constexpr auto kWaitedLong = std::chrono::seconds(5);
 constexpr char kResume[] = "XEX_LINK";  // in the environment while the link is on, which a restarted title inherits
 
-// a greeting: kHello, id, public key, and an HMAC only someone with the name and password can make
+// a greeting: kHello, id, public key, and an HMAC only someone with the password can make
 constexpr uint8_t kHello = 0xE1;
 constexpr size_t kHelloBody = 1 + sizeof(Id) + sizeof(Point);
 constexpr size_t kHelloSize = kHelloBody + sizeof(Key);
@@ -60,7 +64,7 @@ constexpr size_t kMark = 4;
 constexpr size_t kHeader = 1 + kMark + 8;
 constexpr size_t kTag = 16;
 // its text starts with one of these
-enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed, kMatches };
+enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed, kMatches, kLooking };
 constexpr size_t kPingBody = 8 + kernel::kXnAddrSize;  // the sender's clock and XNADDR, then its name
 constexpr size_t kDataBody = 4;                        // from and to, then the title's packet
 constexpr size_t kOther = sizeof(Id) + 6;              // kOthers: id, address and port of each player we hear
@@ -163,18 +167,11 @@ private:
     bool ok_ = false;
 };
 
-// capitals and spaces around the name do not matter, in the password everything does
-std::string Typed(std::string name, const std::string& password) {
-    name.erase(0, name.find_first_not_of(' '));
-    name.erase(name.find_last_not_of(' ') + 1);
-    for (char& c : name) c = char(std::toupper(uint8_t(c)));
-    return name + '\n' + password;
-}
-
 // slow on purpose, so a captured greeting is no quick way to try passwords. Another game or version gets another one
-bool MakeSecret(const std::string& typed, Key& out) {
+bool MakeSecret(const std::string& password, Key& out) {
     constexpr ULONGLONG kRounds = 600000;
     const xex::Image& game = kernel::LoadedImage();
+    std::string typed = "link " + password;  // never empty, in case Windows minds
     std::string salt = "xex recomp link 1 " + std::to_string(game.title_id) + " " + std::to_string(game.version);
     return BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA256_ALG_HANDLE, PUCHAR(typed.data()), ULONG(typed.size()),
                                  PUCHAR(salt.data()), ULONG(salt.size()), kRounds, out.data(), ULONG(out.size()),
@@ -203,6 +200,7 @@ struct Peer {
     std::string name;
     int ping = 0;
     Bytes matches;  // the open ones it hosts
+    Clock::time_point looked{};  // for a match, and found none
 };
 
 // where a player's counters stood when it went. One that returns has the same key, and a counter must never repeat
@@ -234,6 +232,10 @@ struct Group {
     std::vector<sockaddr_in> met;  // to be remembered
     uint32_t given = 0;  // made up addresses
     Clock::time_point beat{};
+    // for a match, and found none
+    Clock::time_point looked{};
+    Clock::time_point looking_since{};
+    Clock::time_point told{};
 };
 
 std::mutex g_lock;
@@ -489,6 +491,7 @@ void OnSealed(View packet, const From& from, std::vector<Delivery>& out) {
             if (p.linked) OnOthers(p, body);
             break;
         case kMatches: p.matches.assign(body.begin(), body.end()); break;
+        case kLooking: p.looked = Clock::now(); break;
         // one player in between at most
         case kPassOn:
             if (p.linked && !from.between) PassOn(body);
@@ -633,10 +636,10 @@ void Receive(std::vector<Delivery>& out) {
     }
 }
 
-void Run(int run, std::string typed) {
+void Run(int run, std::string password) {
     auto group = std::make_unique<Group>();
     constexpr ULONG kWindows = BCRYPT_USE_SYSTEM_PREFERRED_RNG;
-    bool made = MakeSecret(typed, group->secret) && group->pair.Ok() && OpenSocket(*group) &&
+    bool made = MakeSecret(password, group->secret) && group->pair.Ok() && OpenSocket(*group) &&
                 BCryptGenRandom(nullptr, group->id.data(), ULONG(group->id.size()), kWindows) == 0;
     AddTries(*group);
     SOCKET s = group->socket;
@@ -681,7 +684,7 @@ Peer* Find(uint32_t address) {
 
 }  // namespace
 
-void Connect(const std::string& name, const std::string& password) {
+void Connect(const std::string& password) {
     {
         std::lock_guard lock(g_lock);
         if (g_on) return;
@@ -689,12 +692,12 @@ void Connect(const std::string& name, const std::string& password) {
         WSAStartup(MAKEWORD(2, 2), &wsa);
         g_on = true;
         SetEnvironmentVariableA(kResume, "1");
-        std::thread(Run, ++g_run, Typed(name, password)).detach();
+        std::thread(Run, ++g_run, password).detach();
     }
     LiveChanged();
 }
 
-// on a thread of its own, a name can take seconds to look up
+// on a thread of its own, a host name can take seconds to look up
 void AddFriend() {
     std::lock_guard lock(g_lock);
     std::thread([run = g_run] {
@@ -706,8 +709,7 @@ void AddFriend() {
 
 void Resume() {
     std::lock_guard ui(app::UiLock());
-    const app::Settings& s = app::Get();
-    if (GetEnvironmentVariableA(kResume, nullptr, 0)) Connect(s.server_name, s.server_password);
+    if (GetEnvironmentVariableA(kResume, nullptr, 0)) Connect(app::Get().server_password);
 }
 
 void Disconnect() {
@@ -757,6 +759,27 @@ std::vector<std::pair<uint32_t, Bytes>> Matches() {
     for (auto& p : g_group->peers)
         if (p->linked && !p->matches.empty()) out.push_back({p->address, p->matches});
     return out;
+}
+
+// of the players looking at the same time it is the one with the lowest id
+bool OursToHost() {
+    constexpr auto kTell = std::chrono::milliseconds(100);
+    std::lock_guard lock(g_lock);
+    if (!g_group) return false;
+    Group& g = *g_group;
+    Clock::time_point now = Clock::now();
+    if (now - g.looked > kLookedLately) g.looking_since = now;
+    g.looked = now;
+    bool tell = now - g.told >= kTell;
+    if (tell) g.told = now;
+    bool first = true;
+    for (auto& p : g.peers) {
+        if (!p->linked) continue;
+        if (tell) Seal(*p, kLooking, {});
+        if (now - p->looked < kLookedLately && p->id < g.id) first = false;
+    }
+    Clock::duration waited = now - g.looking_since;
+    return waited > (first ? Clock::duration(kSettle) : Clock::duration(kWaitedLong));
 }
 
 bool MadeUp(uint32_t address) { return ntohl(address) >> 16 == 0x7F4D; }

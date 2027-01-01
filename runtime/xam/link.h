@@ -1,4 +1,4 @@
-// The link between the players who typed the same server name and password. Each one gets a made up address, which is
+// The link between the players who typed the same password. Each one gets a made up address, which is
 // all the title ever sees of them; what it sends there goes to that player's PC encrypted.
 #pragma once
 #include <cstdint>
@@ -9,7 +9,7 @@
 namespace xam::link {
 
 // for a page to draw and press
-void Connect(const std::string& name, const std::string& password);
+void Connect(const std::string& password);
 void Disconnect();
 void AddFriend();  // the friend's IP was typed while connected
 void Resume();  // connects again when the title restarted itself while the link was on
@@ -24,6 +24,8 @@ std::vector<Player> Players();  // the others, none when the link is off
 // the matches we host, in session.cpp's own bytes, kept up to date on every linked PC
 void Share(const std::vector<uint8_t>& matches);
 std::vector<std::pair<uint32_t, std::vector<uint8_t>>> Matches();  // the others' by address
+// asked over and over while the title finds no match to join: true once it is this player's turn to host one
+bool OursToHost();
 
 // for the title's sockets; addresses and ports in network order
 bool MadeUp(uint32_t address);   // a player's, one that left too

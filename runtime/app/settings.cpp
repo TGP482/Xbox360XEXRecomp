@@ -137,7 +137,6 @@ void Load() {
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.gamertag = t["gamertag"].value_or(s.gamertag);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
-    s.server_name = t["server_name"].value_or(s.server_name);
     s.server_password = t["server_password"].value_or(s.server_password);
     s.microphone = t["microphone"].value_or(s.microphone);
     s.push_to_talk = t["push_to_talk"].value_or(s.push_to_talk);
@@ -179,7 +178,6 @@ toml::table Table() {
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
                   {"gamertag", s.gamertag},
                   {"join_ip", s.join_ip},
-                  {"server_name", s.server_name},
                   {"server_password", s.server_password},
                   {"microphone", s.microphone},
                   {"push_to_talk", s.push_to_talk},

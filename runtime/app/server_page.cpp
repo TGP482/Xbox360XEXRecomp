@@ -38,25 +38,22 @@ void PlayerRow(const link::Player& player) {
 void DrawServer() {
     Settings& s = Get();
     bool on = link::On();
-    Section("SERVER");
+    Section("ONLINE");
     ImGui::BeginDisabled(on);
-    TextRow("SERVER NAME", s.server_name);
     TextRow("PASSWORD", s.server_password, ImGuiInputTextFlags_Password);
     ImGui::EndDisabled();
     if (TextRow("FRIEND'S IP", s.join_ip) && on) link::AddFriend();
-    ImGui::BeginDisabled(s.server_name.empty());
     if (ButtonRow(on ? "DISCONNECT" : "CONNECT", "connect")) {
         if (on)
             link::Disconnect();
         else
-            link::Connect(s.server_name, s.server_password);
+            link::Connect(s.server_password);
     }
-    ImGui::EndDisabled();
     Section("PLAYERS");
     std::vector<link::Player> players = link::Players();
     for (const link::Player& player : players) PlayerRow(player);
     if (players.empty()) GreyRow(on ? "LOOKING FOR PLAYERS" : "NOT CONNECTED");
-    SetHint("Type the same name and password, and each other's IP over the internet");
+    SetHint("Type the same password, and each other's IP over the internet");
 }
 
 }  // namespace app::panel

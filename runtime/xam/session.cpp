@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "core/log.h"
@@ -322,7 +323,9 @@ void Search(uint32_t args) {
     size_t open = found.size();
     std::erase_if(found, [&](const Match& m) { return !Wanted(args, m); });
     if (found.size() > R32(args + 8)) found.resize(R32(args + 8));
-    LOGR("session: search found %zu of %zu open matches", found.size(), open);
+    static size_t told = ~size_t(0);  // quick match asks again and again until there is one
+    if (std::exchange(told, found.size()) != found.size())
+        LOGR("session: search found %zu of %zu open matches", found.size(), open);
     uint32_t results = R32(args + 0x1C);
     Space space{results, results + R32(args + 0x18)};
     uint32_t header = space.Take(kListHeader);

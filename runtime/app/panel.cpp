@@ -500,7 +500,6 @@ void RestoreDefaults() {
     // no row on the panel
     fresh.gamertag = Get().gamertag;
     fresh.join_ip = Get().join_ip;
-    fresh.server_name = Get().server_name;
     fresh.server_password = Get().server_password;
     fresh.async_shaders = Get().async_shaders;
     Get() = fresh;

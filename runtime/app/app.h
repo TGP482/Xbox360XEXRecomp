@@ -66,8 +66,7 @@ struct Settings {
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
     std::string gamertag;                  // the profile's name, empty until the player gives one
     std::string join_ip;                   // system link: a host past the LAN the session search also asks
-    std::string server_name = "PUBLIC";    // online: players who type the same name and password meet
-    std::string server_password;
+    std::string server_password;           // online: players who type the same one meet
     std::string microphone;                // the headset's recording device by name, empty the system default
     bool push_to_talk = false;             // the headset records only while GameInfo::talk_key is held
     Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};  // guest ports 0 to 3

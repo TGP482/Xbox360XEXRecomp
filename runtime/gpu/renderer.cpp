@@ -160,6 +160,14 @@ const Check& Checked(app::Renderer r) {
 
 bool Supported(app::Renderer r) { return Checked(r).ok; }
 
+ShaderTarget TargetOf(app::Renderer r) {
+    switch (r) {
+        case app::Renderer::Vulkan: return ShaderTarget::Spirv;
+        case app::Renderer::D3D11: return ShaderTarget::Dxbc;
+        default: return ShaderTarget::Dxil;
+    }
+}
+
 bool Barycentrics(app::Renderer r) { return Checked(r).barycentrics; }
 
 void LogSupport() {

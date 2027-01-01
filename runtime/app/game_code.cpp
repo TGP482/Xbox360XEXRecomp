@@ -1072,9 +1072,7 @@ gpu::GameShaders ReadGameShaders(const GameFiles& game) {
 
 void PrepareShaders(const GameFiles& game) {
     Renderer r = Get().renderer;
-    gpu::ShaderTarget target = r == Renderer::Vulkan  ? gpu::ShaderTarget::Spirv
-                               : r == Renderer::D3D11 ? gpu::ShaderTarget::Dxbc
-                                                      : gpu::ShaderTarget::Dxil;
+    gpu::ShaderTarget target = gpu::TargetOf(r);
     bool own_list = gpu::g_list_shaders != nullptr;
     if ((!*gpu::kPipelines && !own_list) || gpu::RecipesDone(target)) return;
     int64_t start = NowMs();

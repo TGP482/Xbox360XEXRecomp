@@ -6,15 +6,19 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "app/app.h"
 #include "core/log.h"
+#include "gpu/backend.h"
 #include "gpu/compiler.h"
 #include "gpu/recipe_text.h"
 
@@ -96,38 +100,73 @@ struct Recorder {
     }
 };
 
-}  // namespace
-
-bool RecipeSet::Build(size_t i) {
-    Built& b = built[i];
-    return CompileHlsl(b.hlsl, b.profile, b.code, target);
-}
-
-bool RecipesDone(ShaderTarget target) {
-    std::vector<char> bytes = ReadWhole(DonePath());
-    uint64_t want = DoneKey(target);
-    for (size_t at = 0; at + sizeof(want) <= bytes.size(); at += sizeof(want)) {
-        if (std::memcmp(&bytes[at], &want, sizeof(want)) == 0) return true;
+// cache\recipes_done.bin: what this start and earlier ones went through, each a DoneKey or a hash over one
+class DoneList {
+public:
+    DoneList() {
+        std::error_code ec;
+        std::filesystem::create_directories(DonePath().parent_path(), ec);
+        std::vector<char> bytes = ReadWhole(DonePath());
+        for (size_t at = 0; at + sizeof(uint64_t) <= bytes.size(); at += sizeof(uint64_t)) {
+            uint64_t key = 0;
+            std::memcpy(&key, &bytes[at], sizeof(key));
+            keys_.insert(key);
+        }
+        file_.open(DonePath(), std::ios::binary | std::ios::app);
     }
-    return false;
+    bool Has(uint64_t key) {
+        std::lock_guard lock(lock_);
+        return keys_.contains(key);
+    }
+    void Add(uint64_t key) {
+        std::lock_guard lock(lock_);
+        if (keys_.insert(key).second) file_.write(reinterpret_cast<const char*>(&key), sizeof(key)).flush();
+    }
+
+private:
+    std::mutex lock_;
+    std::unordered_set<uint64_t> keys_;
+    std::ofstream file_;
+};
+
+// never freed: build threads may still run at exit
+DoneList& Done() {
+    static DoneList* done = new DoneList;
+    return *done;
 }
 
-void SetRecipesDone(ShaderTarget target) {
-    uint64_t key = DoneKey(target);
-    std::error_code ec;
-    std::filesystem::create_directories(DonePath().parent_path(), ec);
-    std::ofstream(DonePath(), std::ios::binary | std::ios::app).write(reinterpret_cast<const char*>(&key), sizeof(key));
+// pipelines.txt, and its recipes by each of their shaders
+struct List {
+    std::vector<Recipe> recipes = ReadRecipeText(kPipelines).recipes;
+    std::unordered_multimap<uint64_t, const Recipe*> by_shader;
+
+    List() {
+        for (const Recipe& r : recipes) {
+            by_shader.emplace(r.vs, &r);
+            if (r.ps) by_shader.emplace(r.ps, &r);
+        }
+    }
+};
+
+const List& Listed() {
+    static const List* list = new List;  // never freed either
+    return *list;
 }
 
-RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders) {
+// fills a set, each version of a shader translated once
+struct Translator {
     RecipeSet set;
-    set.target = target;
+    bool barycentrics = false;
     std::unordered_map<uint64_t, size_t> places;
-    auto place = [&](const Recipe& r, ShaderStage stage) {
+
+    Translator(ShaderTarget target, bool barycentrics) : barycentrics(barycentrics) { set.target = target; }
+
+    // the recipe's version of the shader, as a place in set.built
+    size_t Place(const Recipe& r, ShaderStage stage, const std::vector<uint32_t>& file_code) {
         bool vertex = stage == ShaderStage::Vertex;
         uint64_t hash = vertex ? r.vs : r.ps;
         ShaderOptions opt = vertex ? r.vs_opt : r.ps_opt;
-        opt.sampler_heap = target == ShaderTarget::Dxil;
+        opt.sampler_heap = set.target == ShaderTarget::Dxil;
         opt.barycentrics = barycentrics && !vertex;
         FetchLayouts layouts = vertex ? r.layouts : FetchLayouts{};
         BoundFetches bound = vertex ? r.bound : BoundFetches{};
@@ -135,25 +174,77 @@ RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameSha
         key = Hash64(bound.data(), bound.size() * sizeof(BoundFetch), key);
         auto [it, added] = places.emplace(key, set.built.size());
         if (added) {
-            std::vector<uint32_t> code = shaders.at(hash);
+            std::vector<uint32_t> code = file_code;
             Bind(code, bound);
             const wchar_t* profile = vertex ? L"vs_6_0" : opt.barycentrics ? L"ps_6_1" : L"ps_6_0";
-            if (target == ShaderTarget::Dxbc) profile = vertex ? L"vs_5_0" : L"ps_5_0";
+            if (set.target == ShaderTarget::Dxbc) profile = vertex ? L"vs_5_0" : L"ps_5_0";
             ShaderInfo info;
-            set.built.push_back({profile, TranslateShader(stage, code.data(), code.size(), opt, info, target, layouts)});
+            std::string hlsl = TranslateShader(stage, code.data(), code.size(), opt, info, set.target, layouts);
+            set.built.push_back({profile, std::move(hlsl)});
         }
         return it->second;
-    };
-    std::vector<Recipe> all = ReadRecipeText(kPipelines).recipes;
-    for (Recipe& r : all) {
-        if (!shaders.contains(r.vs) || (r.ps && !shaders.contains(r.ps))) continue;
-        RecipeSet::Use u{place(r, ShaderStage::Vertex)};
-        if (r.ps) u.ps = place(r, ShaderStage::Pixel);
-        set.uses.push_back(u);
-        set.recipes.push_back(std::move(r));
     }
-    LOGR("Pipelines: %zu listed, the game's files have the shaders of %zu", all.size(), set.recipes.size());
-    return set;
+};
+
+std::atomic<size_t> g_late_left = 0;   // listed shaders on their way to the build threads
+std::atomic<size_t> g_late_built = 0;  // since the last time none were
+
+void LateBuilt() {
+    g_late_built++;
+    if (--g_late_left) return;
+    if (size_t n = g_late_built.exchange(0)) LOGR("Shaders: %zu listed ones built as the game made them", n);
+}
+
+}  // namespace
+
+bool RecipeSet::Build(size_t i) {
+    Built& b = built[i];
+    return CompileHlsl(b.hlsl, b.profile, b.code, target);
+}
+
+bool RecipesDone(ShaderTarget target) { return Done().Has(DoneKey(target)); }
+void SetRecipesDone(ShaderTarget target) { Done().Add(DoneKey(target)); }
+
+RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders) {
+    Translator to(target, barycentrics);
+    const std::vector<Recipe>& all = Listed().recipes;
+    for (const Recipe& r : all) {
+        if (!shaders.contains(r.vs) || (r.ps && !shaders.contains(r.ps))) continue;
+        RecipeSet::Use u{to.Place(r, ShaderStage::Vertex, shaders.at(r.vs))};
+        if (r.ps) u.ps = to.Place(r, ShaderStage::Pixel, shaders.at(r.ps));
+        to.set.uses.push_back(u);
+        to.set.recipes.push_back(r);
+    }
+    LOGR("Pipelines: %zu listed, the game's files have the shaders of %zu", all.size(), to.set.recipes.size());
+    return std::move(to.set);
+}
+
+void BuildListed(std::vector<uint32_t> code) {
+    Post([code = std::move(code)] {
+        uint64_t hash = Hash64(code.data(), code.size() * 4);
+        auto [first, last] = Listed().by_shader.equal_range(hash);
+        if (first == last) return;
+        app::Renderer renderer = app::Get().renderer;
+        ShaderTarget target = TargetOf(renderer);
+        uint64_t done = Hash64(&hash, sizeof(hash), DoneKey(target));
+        if (Done().Has(done)) return;
+        Translator to(target, Barycentrics(renderer));
+        for (auto it = first; it != last; ++it) {
+            const Recipe& r = *it->second;
+            to.Place(r, r.vs == hash ? ShaderStage::Vertex : ShaderStage::Pixel, code);
+        }
+        auto set = std::make_shared<RecipeSet>(std::move(to.set));
+        auto left = std::make_shared<std::atomic<size_t>>(set->built.size());
+        g_late_left += set->built.size();
+        // one job each, so a draw's own shader never waits for all of them
+        for (size_t i = 0; i < set->built.size(); i++) {
+            Post([set, left, done, i] {
+                set->Build(i);
+                if (--*left == 0) Done().Add(done);
+                LateBuilt();
+            });
+        }
+    });
 }
 
 void HandOver(RecipeSet set) {

@@ -12,7 +12,8 @@
 #include "gpu/state.h"
 
 // The pipelines the title's draws used, by their microcode's hash (config\pipelines.txt). The first start builds those
-// whose shaders are in the game's files into the renderer's own caches, which every later start reads instead
+// whose shaders are in the game's files into the renderer's own caches, which every later start reads instead. The
+// other shaders are built once the title makes them
 namespace gpu {
 
 // written by CMake
@@ -80,6 +81,10 @@ inline void (*g_list_shaders)(const GameShaders& shaders, RecipeSet& set) = null
 // from the start to the renderer, which makes the pipelines; an empty set for another target
 void HandOver(RecipeSet set);
 RecipeSet TakeRecipes(ShaderTarget target);
+
+// a shader the title just made, as its container holds it: the listed versions no start has built yet go to the build
+// threads, behind those a draw waits for. Any thread
+void BuildListed(std::vector<uint32_t> code);
 
 // sets a bound vertex shader's file_hash and bound; compiled: its fetches before that, three words for each of elements,
 // which name their instructions in the low 12 bits

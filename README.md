@@ -167,6 +167,7 @@ It lists the names that moved, went missing or are new in any of your games, and
 - **Kernel and XAM** - Implements the threads, fibers, files, memory, crypto, saves and profiles that games use.
 - **Direct3D 9** - Implements the Xbox 360's version of Direct3D 9. The game's shaders are translated to HLSL, and drawing runs on its own thread.
 - **Shader Compilation** - Compiles the shaders and pipelines listed in `config/pipelines.txt` before the game starts, from the player's own copy of the game. New ones are recorded as you play, and `build.bat` adds them to the list.
+  - Shaders that can't be found in the game files, such as ones the game compiles itself, are compiled as soon as the game creates them.
   - `build.bat` also finds the game files that hold the shaders and lists them in `shader_files` in `config/game.toml`.
 - **Custom Rendering** - Your port can add its own passes, render targets and shader changes on every renderer through `gpu::RenderHooks`.
 - **XAudio and XAudio2** - Implements both of the Xbox 360's audio engines, with XMA decoded through FFmpeg.

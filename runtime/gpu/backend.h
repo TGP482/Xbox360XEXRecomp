@@ -114,6 +114,8 @@ std::unique_ptr<Backend> CreateD3D11Backend();
 std::unique_ptr<Backend> CreateVulkanBackend();
 // the GPU has what the renderer needs; checked once, any thread
 bool Supported(app::Renderer r);
+// what its compiler makes of a shader
+ShaderTarget TargetOf(app::Renderer r);
 // its pixel shaders are translated with ShaderOptions::barycentrics
 bool Barycentrics(app::Renderer r);
 // each renderer's checks and result, at a run's start

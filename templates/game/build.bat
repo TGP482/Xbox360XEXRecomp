@@ -68,7 +68,11 @@ echo.
 if defined CI exit /b 0
 choice /c YN /n /m "  Play now? [Y/N] "
 if errorlevel 2 (pause & exit /b 0)
-start "" /wait /d "%OUT%" "%OUT%\%GAME_EXE%.exe"
+start "" /d "%OUT%" "%OUT%\%GAME_EXE%.exe"
+rem a game can start its exe again to load a level, this waits for the last one
+:playing
+timeout /t 2 /nobreak >nul
+tasklist /nh /fo csv /fi "imagename eq %GAME_EXE%.exe" | findstr /i /c:"%GAME_EXE%.exe" >nul && goto :playing
 call :record
 rem left by the game when it reaches code the recompiler missed, the configure step takes it
 if not exist "%OUT%\missed.txt" exit /b 0

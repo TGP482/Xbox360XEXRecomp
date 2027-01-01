@@ -60,7 +60,7 @@ constexpr size_t kMark = 4;
 constexpr size_t kHeader = 1 + kMark + 8;
 constexpr size_t kTag = 16;
 // its text starts with one of these
-enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed };
+enum Kind : uint8_t { kPing, kPong, kData, kBye, kOthers, kPassOn, kPassed, kMatches };
 constexpr size_t kPingBody = 8 + kernel::kXnAddrSize;  // the sender's clock and XNADDR, then its name
 constexpr size_t kDataBody = 4;                        // from and to, then the title's packet
 constexpr size_t kOther = sizeof(Id) + 6;              // kOthers: id, address and port of each player we hear
@@ -202,6 +202,7 @@ struct Peer {
     std::array<uint8_t, kernel::kXnAddrSize> xnaddr{};
     std::string name;
     int ping = 0;
+    Bytes matches;  // the open ones it hosts
 };
 
 // where a player's counters stood when it went. One that returns has the same key, and a counter must never repeat
@@ -237,6 +238,7 @@ struct Group {
 
 std::mutex g_lock;
 std::unique_ptr<Group> g_group;
+Bytes g_matches;  // ours
 int g_run = 0;  // counts Connect and Disconnect, so the thread of an old one ends
 std::atomic<bool> g_on{false};
 
@@ -486,6 +488,7 @@ void OnSealed(View packet, const From& from, std::vector<Delivery>& out) {
         case kOthers:
             if (p.linked) OnOthers(p, body);
             break;
+        case kMatches: p.matches.assign(body.begin(), body.end()); break;
         // one player in between at most
         case kPassOn:
             if (p.linked && !from.between) PassOn(body);
@@ -513,6 +516,7 @@ void Beat() {
             SendTo(p, Ping(p));
             if (!Direct(p) && p.at.sin_port) SendRaw(Ping(p), p.at);
             if (p.linked) TellOthers(p);
+            if (p.linked) Seal(p, kMatches, {g_matches});
             bool remember = p.linked && Direct(p) && !p.met && !kernel::Private(p.at.sin_addr.s_addr);
             if (remember) g.met.push_back(p.at);
             p.met |= remember;
@@ -736,6 +740,25 @@ std::vector<Player> Players() {
     return out;
 }
 
+// at once, and again with every beat in case it got lost
+void Share(const Bytes& matches) {
+    std::lock_guard lock(g_lock);
+    if (matches == g_matches) return;
+    g_matches = matches;
+    if (!g_group) return;
+    for (auto& p : g_group->peers)
+        if (p->linked) Seal(*p, kMatches, {g_matches});
+}
+
+std::vector<std::pair<uint32_t, Bytes>> Matches() {
+    std::lock_guard lock(g_lock);
+    std::vector<std::pair<uint32_t, Bytes>> out;
+    if (!g_group) return out;
+    for (auto& p : g_group->peers)
+        if (p->linked && !p->matches.empty()) out.push_back({p->address, p->matches});
+    return out;
+}
+
 bool MadeUp(uint32_t address) { return ntohl(address) >> 16 == 0x7F4D; }
 
 bool Present(uint32_t address) {
@@ -759,6 +782,12 @@ bool XnAddrOf(uint32_t address, uint8_t* out) {
     Peer* p = Find(address);
     if (p) std::memcpy(out, p->xnaddr.data(), p->xnaddr.size());
     return p != nullptr;
+}
+
+int PingOf(uint32_t address) {
+    std::lock_guard lock(g_lock);
+    Peer* p = Find(address);
+    return p ? p->ping : -1;
 }
 
 void Send(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len) {

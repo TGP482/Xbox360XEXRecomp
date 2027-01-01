@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace xam::link {
@@ -20,11 +21,16 @@ struct Player {
 };
 std::vector<Player> Players();  // the others, none when the link is off
 
+// the matches we host, in session.cpp's own bytes, kept up to date on every linked PC
+void Share(const std::vector<uint8_t>& matches);
+std::vector<std::pair<uint32_t, std::vector<uint8_t>>> Matches();  // the others' by address
+
 // for the title's sockets; addresses and ports in network order
 bool MadeUp(uint32_t address);   // a player's, one that left too
 bool Present(uint32_t address);  // linked now
 uint32_t AddressOf(const uint8_t* xnaddr);  // the player's who has this XNADDR, 0 for none
 bool XnAddrOf(uint32_t address, uint8_t* out);
+int PingOf(uint32_t address);  // in ms, below 0 when not linked
 // from and to are the title's ports, INADDR_BROADCAST goes to everyone
 void Send(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len);
 

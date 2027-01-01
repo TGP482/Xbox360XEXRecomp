@@ -11,6 +11,7 @@
 
 #include "core/log.h"
 #include "kernel/memory.h"
+#include "xam/user_data.h"
 #include "xam/xam.h"
 
 namespace xam {
@@ -37,13 +38,6 @@ constexpr uint8_t kAggregateSum = 3;      // the low byte of a column's aggregat
 constexpr uint16_t kColumnRank = 0xFFFF;
 constexpr uint16_t kColumnRating = 0xFFFE;
 constexpr uint16_t kColumnGamertag = 0xFFFD;
-
-// XUSER_DATA: type, then the value 8 bytes on; XUSER_PROPERTY: id, then XUSER_DATA 8 bytes on
-constexpr uint32_t kDataType = 0x0;
-constexpr uint32_t kDataValue = 0x8;
-constexpr uint32_t kPropertySize = 24;
-constexpr uint32_t kPropertyData = 0x8;
-enum : uint8_t { kInt32 = 1, kInt64 = 2, kDouble = 3, kUnicode = 4, kFloat = 5, kDateTime = 7 };
 
 // XSESSION_VIEW_PROPERTIES: view id, property count, properties
 constexpr uint32_t kWrittenView = 12;
@@ -220,22 +214,6 @@ uint32_t WriteStats(uint32_t args) {
     LOGR("stats: %u views written", count);
     return kErrorSuccess;
 }
-
-// guest memory handed out from a block, 0 once it runs out
-struct Space {
-    uint32_t next;
-    uint32_t end;
-    uint32_t Take(uint32_t bytes) {
-        bytes = (bytes + 7) & ~7u;
-        if (end - next < bytes) return 0;
-        uint32_t at = next;
-        next += bytes;
-        std::memset(HostPtr(at), 0, bytes);
-        return at;
-    }
-};
-
-uint8_t TypeOfProperty(uint32_t property) { return uint8_t(property >> 28); }
 
 // a column's value for our player, or its type at zero for another
 Value Stat(uint32_t view, uint16_t attribute, bool ours) {

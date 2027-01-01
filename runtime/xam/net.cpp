@@ -36,6 +36,13 @@ constexpr uint32_t kOvlPending = 0x103;
 constexpr uint32_t kXnDnsSize = 0x28;
 constexpr uint32_t kXnDnsAddresses = 0x08;
 constexpr uint32_t kXnDnsMax = 8;
+// XNQOS: count, still pending, an XNQOSINFO each: flags, probes sent and answered as 16 bits at 2, 16 bit ms at their
+// least and median at 0xC, bits a second up and down at 0x10
+constexpr uint32_t kQosHeader = 8;
+constexpr uint32_t kQosInfo = 24;
+constexpr uint8_t kQosComplete = 1;
+constexpr uint8_t kQosContacted = 2;
+constexpr uint32_t kQosSpeed = 10000000;  // more than any title asks for
 constexpr uint32_t kFdSetMax = 64;  // fd_set: count, then the sockets
 constexpr uint32_t kWsaDataSize = 0x190;
 constexpr uint32_t kStartupParamsSize = 13;  // XNetStartupParams, its own size in the first byte
@@ -1130,10 +1137,41 @@ XAM_EXPORT(0x44, NetDll_XNetDnsRelease) {
 }
 
 XAM_EXPORT(0x45, NetDll_XNetQosListen) { return 0; }
-XAM_EXPORT(0x46, NetDll_XNetQosLookup) { return kNetDown; }
+
+// (caller, count, XNADDRs, key ids, keys, server count, servers, services, probes, speed, flags, event, qos out): the
+// link knows every player's ping already
+XAM_EXPORT(0x46, NetDll_XNetQosLookup) {
+    if (!link::On()) return kNetDown;
+    uint32_t count = a[1] + a[5];
+    uint32_t qos = mem::AllocSystem(kQosHeader + count * kQosInfo);
+    std::memset(HostPtr(qos), 0, kQosHeader + count * kQosInfo);
+    W32(qos, count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t info = qos + kQosHeader + i * kQosInfo;
+        bool player = i < a[1];
+        int ping = player ? link::PingOf(link::AddressOf(static_cast<const uint8_t*>(HostPtr(R32(a[2] + i * 4))))) : -1;
+        W8(info, kQosComplete);
+        if (ping < 0) continue;
+        W8(info, kQosComplete | kQosContacted);
+        W16(info + 2, uint16_t(a[8]));
+        W16(info + 4, uint16_t(a[8]));
+        W16(info + 0xC, uint16_t(ping));
+        W16(info + 0xE, uint16_t(ping));
+        W32(info + 0x10, kQosSpeed);
+        W32(info + 0x14, kQosSpeed);
+    }
+    W32(a[12], qos);
+    Signal(a[11]);
+    return 0;
+}
+
 // (caller, flags, event, qos out): the Live service probe, no service here
 XAM_EXPORT(0x47, NetDll_XNetQosServiceLookup) { return kNetDown; }
-XAM_EXPORT(0x48, NetDll_XNetQosRelease) { return 0; }
+
+XAM_EXPORT(0x48, NetDll_XNetQosRelease) {
+    if (a[1]) mem::FreeSystem(a[1]);
+    return 0;
+}
 
 // (caller, XNADDR out)
 XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {

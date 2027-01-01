@@ -1947,6 +1947,8 @@ void OpenDashboard() {
     OpenPage(PageCount() - 1);
 }
 
+const bool g_links = (g_dashboard = OpenDashboard, true);
+
 bool ShowAchievements() { return Open(Screen::Achievements); }
 
 bool ShowSignIn() {

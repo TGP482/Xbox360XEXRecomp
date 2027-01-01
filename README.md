@@ -133,7 +133,8 @@ It lists the names that moved, went missing or are new in any of your games, and
 - **Language** - Choose between Automatic, which follows the Windows display language, and the languages the game ships with.
 - **Audio Output** - Choose between Automatic, which follows the speakers set up in Windows, Mono, 2.0 Stereo and 5.1 Surround.
 - **Voice Chat** - Uses your PC's microphone and speakers as the Xbox 360 headset, with a choice of microphone and push to talk if your port sets a key for it.
-- **System Link** - System Link can be played over LAN, or by directly connecting to a friend's IP address.
+- **System Link** - System Link can be played over LAN, or online with the players you connect to on the Dashboard.
+- **Xbox LIVE** - The game's Xbox LIVE menus find and join the matches of the players you connect to on the Dashboard. Enter the same password and each other's IP address, and everything sent between you is encrypted.
 - **Achievements** - Saves the achievements you unlock on your PC.
 - **Dashboard** - A page in the Settings Overlay to create and switch between profiles, connect to other players and view your achievements.
 - **Profiles** - Asks for a profile name when the game wants you signed in. You can create more and switch between them on the Dashboard, each with its own saves, achievements and stats.

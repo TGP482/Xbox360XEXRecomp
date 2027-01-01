@@ -44,6 +44,7 @@ constexpr uint32_t kUserIndexNone = 0xFF;
 constexpr uint32_t kUserZero = 1;  // its bit in a notification
 // user 0 is; nobody until the player names a profile, in a game that asks for one, and while another takes over
 bool SignedIn(uint32_t user);
+bool PlaysOnline();    // the title has multiplayer
 bool OnLive();         // on Live too: the title plays there and the link is on
 void LiveChanged();    // the link went on or off
 uint64_t Xuid();       // the one the title sees now, a Live account's or the offline profile's

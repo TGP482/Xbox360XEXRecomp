@@ -26,7 +26,6 @@ const app::GameInfo app::kGame = {
     .rumble = nullptr,                    // changes a rumble before it is set
     .achievements = app::panel::ShowAchievements,  // the list the game asks the console for
     .sign_in = app::panel::ShowSignIn,    // asks for a profile name when the game wants one signed in
-    .live = nullptr,                      // app::panel::OpenDashboard for a game with Xbox LIVE menus
     .message_box = app::panel::ShowMessageBox,  // the questions it asks through the console
     .type_text = app::panel::ShowKeyboard,      // the text it asks for
     .font = nullptr,                      // reads a .ttf from the game's files for the F10 panel

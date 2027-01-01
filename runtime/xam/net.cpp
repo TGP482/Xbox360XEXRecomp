@@ -296,7 +296,7 @@ bool SameAddr(const sockaddr_in& a, const sockaddr_in& b) {
 bool Hears(uint32_t address) {
     if (address == g_local || address == htonl(INADDR_LOOPBACK)) return true;
     if (link::On()) return false;
-    if (!app::kGame.live || Private(address)) return true;
+    if (!app::g_dashboard || Private(address)) return true;
     for (const Card& card : Cards())
         if ((address & card.mask) == (card.address & card.mask)) return true;
     return address == JoinAddress();

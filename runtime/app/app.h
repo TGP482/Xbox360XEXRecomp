@@ -176,6 +176,7 @@ float PopupTextPixels(float screen_height);  // the achievement popup's name, th
 
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
+inline void (*g_dashboard)() = nullptr;  // set by the panel, any thread: opens the page that links players
 
 // what the game repo defines once
 // the first start compiler window's colours as 0xFFRRGGBB, the game's F10 menu ones; 0 keeps the default
@@ -230,8 +231,6 @@ struct GameInfo {
     bool (*achievements)();        // guest thread: opens the list the title asks the console for, false when it can't
     // guest thread: asks for the profile's name, false when it can't. With it nobody is signed in until there is one
     bool (*sign_in)();
-    // guest thread: opens the page that links players. With it the title plays on Live, signed in while the link is on
-    void (*live)();
     bool (*message_box)(const xam::Prompt& box);  // guest thread: false when another screen is up
     bool (*type_text)(const xam::TextPrompt& ask);  // the same for text it wants typed
     std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none

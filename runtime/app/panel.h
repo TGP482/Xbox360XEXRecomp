@@ -27,7 +27,7 @@ void Pad(int port, input::Pad& pad);  // the game gets no buttons while the pane
 bool IsOpen();
 void Toggle();
 void OpenPage(int page);  // 0 the settings, then the game's tabs in the order they were added
-void OpenDashboard();     // the last tab, where players are linked: live = OpenDashboard
+void OpenDashboard();     // the last tab, where players are linked
 // the console's screens, in place of the settings
 bool ShowAchievements();  // the title's list: achievements = ShowAchievements
 bool ShowSignIn();        // a keyboard for a new profile's name: sign_in = ShowSignIn

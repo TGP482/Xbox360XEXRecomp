@@ -430,8 +430,8 @@ XAM_EXPORT(0x1A9, XamLoaderTerminateTitle) { Shutdown(0); }
 
 // (panes, flags): with a profile signed in already the title wants Live or another one, both on the same page
 XAM_EXPORT(0x2BC, XamShowSigninUI) {
-    bool signed_in = app::kGame.live && SignedIn(0);
-    if (signed_in) app::kGame.live();
+    bool signed_in = PlaysOnline() && app::g_dashboard && SignedIn(0);
+    if (signed_in) app::g_dashboard();
     if (signed_in || !app::kGame.sign_in || !app::kGame.sign_in()) ShowUi();
     return kErrorSuccess;
 }

@@ -126,10 +126,24 @@ bool SignedIn(uint32_t user) {
     return user == 0 && !g_switching && (!app::kGame.sign_in || !g_names.empty());
 }
 
-bool OnLive() { return app::kGame.live && link::On() && SignedIn(0); }
+// a title played with others turns their consoles' addresses into ones to send to
+bool PlaysOnline() {
+    constexpr uint16_t kXNetXnAddrToInAddr = 0x39;
+    static const bool plays = [] {
+        for (const xex::ImportLibrary& lib : kernel::LoadedImage().import_libraries) {
+            if (kernel::LibraryFromName(lib.name.c_str()) != kernel::Library::Xam) continue;
+            for (const xex::Import& im : lib.imports)
+                if (im.ordinal == kXNetXnAddrToInAddr) return true;
+        }
+        return false;
+    }();
+    return plays;
+}
+
+bool OnLive() { return PlaysOnline() && link::On() && SignedIn(0); }
 
 void LiveChanged() {
-    if (!app::kGame.live) return;
+    if (!PlaysOnline()) return;
     Notify(kNotifySigninChanged, kUserZero);
     Notify(kNotifyLiveConnectionChanged, OnLive() ? kLiveConnected : kLiveDisconnected);
     ShareStats();
@@ -143,7 +157,7 @@ uint64_t OfflineXuid() {
 
 uint64_t Xuid() { return OnLive() ? LiveXuid() : OfflineXuid(); }
 
-bool Ours(uint64_t xuid) { return xuid == OfflineXuid() || (app::kGame.live && xuid == LiveXuid()); }
+bool Ours(uint64_t xuid) { return xuid == OfflineXuid() || (PlaysOnline() && xuid == LiveXuid()); }
 
 std::string ProfileDir() {
     std::lock_guard lock(g_lock);

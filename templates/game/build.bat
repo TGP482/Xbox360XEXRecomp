@@ -47,10 +47,7 @@ rem symbols
 :symbols
 echo [2/3] XDK symbols
 if not exist config mkdir config
-rem the pipelines recorded while playing go to config\pipelines.txt, read by the tool of the build that recorded them
-if exist "%OUT%\xex_symbols.exe" if exist "%OUT%\cache\recipes_all.bin" (
-    "%OUT%\xex_symbols.exe" --record "%OUT%\cache\recipes_all.bin" --out config\pipelines.txt || echo       the recorded pipelines were not added
-)
+call :record
 cmake --preset release "-DGAME_XEX=%GAME_XEX%" >nul || goto :fail
 cmake --build out\build\release --target xex_symbols >nul || goto :fail
 rem writes config\game.toml, later builds add what a newer SDK finds
@@ -72,6 +69,7 @@ if defined CI exit /b 0
 choice /c YN /n /m "  Play now? [Y/N] "
 if errorlevel 2 (pause & exit /b 0)
 start "" /wait /d "%OUT%" "%OUT%\%GAME_EXE%.exe"
+call :record
 rem left by the game when it reaches code the recompiler missed, the configure step takes it
 if not exist "%OUT%\missed.txt" exit /b 0
 echo.
@@ -80,6 +78,13 @@ echo.
 goto :symbols
 
 rem helpers
+rem the pipelines recorded while playing go to config\pipelines.txt, read by the tool of the build that recorded them
+:record
+if not exist "%OUT%\xex_symbols.exe" exit /b 0
+if not exist "%OUT%\cache\recipes_all.bin" exit /b 0
+"%OUT%\xex_symbols.exe" --record "%OUT%\cache\recipes_all.bin" --out config\pipelines.txt || echo       the recorded pipelines were not added
+exit /b 0
+
 rem an arcade game's package holds the xex, in assets or in the <title id>\000D0000 folder it was copied with
 :package
 for /d %%d in (assets\*) do if exist "%%d\000D0000\*" exit /b 0

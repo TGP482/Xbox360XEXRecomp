@@ -50,10 +50,12 @@ enum class Screen { Settings, Achievements, Profile, Text, Message };
 std::atomic<bool> g_open{false};
 std::atomic<Screen> g_screen{Screen::Settings};
 bool OnKeyboard() { return g_screen == Screen::Profile || g_screen == Screen::Text; }
+bool g_over_settings = false;           // that screen closes back to them
 std::atomic<bool> g_confirming{false};  // Defaults is asking first
 Colors g_colors;
 std::vector<Tab> g_tabs;
 std::vector<Rows> g_game_rows;
+AchievementHooks g_achievement_hooks;
 const char* g_hint = "";
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
@@ -974,7 +976,10 @@ void BeginRows(bool rows_only) {
     g_on_option = false;
     g_hidden_focus = false;
     bool off_rows = rows_only && !g_confirming && !ImGui::IsWindowFocused();
-    if (g_focus_first || off_rows) ImGui::SetKeyboardFocusHere();
+    if (g_focus_first || off_rows) {
+        ImGui::SetKeyboardFocusHere();
+        ImGui::GetCurrentContext()->NavMoveFlags &= ~ImGuiNavMoveFlags_Activate;  // no typing in a text row yet
+    }
     g_focus_first = false;
 }
 
@@ -1008,7 +1013,9 @@ void DrawSettings() {
 bool Open(Screen screen) {
     std::lock_guard lock(UiLock());
     if (IsOpen() && g_screen != Screen::Settings) return false;
-    if (IsOpen()) Toggle();
+    bool over_settings = IsOpen();
+    if (over_settings) Toggle();
+    g_over_settings = over_settings;
     g_confirming = false;
     g_screen = screen;
     xam::UiOpened();
@@ -1099,6 +1106,7 @@ void DrawGroup(const char* title, const std::vector<xam::Achievement>& list, boo
 
 void LockAll() {
     xam::ResetAchievements();
+    if (g_achievement_hooks.reset) g_achievement_hooks.reset();
     g_focus_first = true;  // reads the list again
 }
 
@@ -1140,7 +1148,9 @@ void DrawListButtons(bool any_unlocked) {
 
 void DrawAchievements() {
     static std::vector<xam::Achievement> list;
-    if (g_focus_first) list = xam::Achievements(BootLanguage());  // just opened or reset
+    if (g_focus_first) {  // just opened or reset
+        list = g_achievement_hooks.list ? g_achievement_hooks.list() : xam::Achievements(BootLanguage());
+    }
     bool rows_only = g_controller;
     DrawTitle(Translate("ACHIEVEMENTS").c_str());
     size_t unlocked = DrawTotals(list);
@@ -1548,7 +1558,7 @@ void DrawKeyboard() {
     ImGui::Dummy(size);
     ImGui::PopItemFlag();
     ImGui::GetCurrentContext()->NavId = 0;  // or a typed space presses the button clicked last
-    if (!IsOpen()) return;  // Done was pressed
+    if (!OnKeyboard()) return;  // Done was pressed
     if (enter) FinishTyping();
     else if (Pressed(input::kB)) Toggle();
 }
@@ -1740,6 +1750,8 @@ void AddTab(const Tab& tab) { g_tabs.push_back(tab); }
 
 void AddRows(const Rows& rows) { g_game_rows.push_back(rows); }
 
+void SetAchievementHooks(const AchievementHooks& hooks) { g_achievement_hooks = hooks; }
+
 void SetHint(const char* text) { g_hint = text; }
 
 int Wrap(int index, int step, int count) {
@@ -1818,9 +1830,9 @@ int OptionRow(const char* label, const char* value) {
     return step;
 }
 
-bool ButtonRow(const char* label) {
+bool ButtonRow(const char* label, const char* id) {
     RowBox box = MeasureRow();
-    ImGui::PushID(label);
+    ImGui::PushID(id ? id : label);
     bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(box.row_w, box.row_h));
     const ImVec4& text = TextOn(Lit());
     FillFocused();
@@ -1830,6 +1842,23 @@ bool ButtonRow(const char* label) {
     ImGui::PopID();
     EndRow(box);
     return picked;
+}
+
+void TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags) {
+    char typed[64];
+    std::snprintf(typed, sizeof(typed), "%s", setting.c_str());
+    RowBox box = MeasureRow();
+    RowLabel(box, label);
+    ImGui::SetCursorPos(ImVec2(box.row_x + box.row_w - box.block_w, box.row_y));
+    ImGui::SetNextItemWidth(box.block_w);
+    ImGui::PushID(label);
+    if (ImGui::InputText("##text", typed, sizeof(typed), flags)) {
+        setting = typed;
+        Save();
+    }
+    ItemFocused();
+    ImGui::PopID();
+    EndRow(box);
 }
 
 bool IsOpen() { return g_open.load(std::memory_order_relaxed); }
@@ -1849,6 +1878,7 @@ void Toggle() {
     if (closed != Screen::Settings) xam::UiClosed();
     if (closed == Screen::Message) xam::AnswerPrompt(g_message, g_answer);
     if (closed == Screen::Text) xam::AnswerText(g_ask, g_done ? &g_typed : nullptr);
+    if (std::exchange(g_over_settings, false)) Toggle();
 }
 
 void OpenPage(int page) {

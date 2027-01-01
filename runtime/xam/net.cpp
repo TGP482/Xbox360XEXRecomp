@@ -16,14 +16,16 @@
 #include <thread>
 
 #include "app/app.h"
+#include "xam/link.h"
 #include "xam/xam.h"
+
+namespace link = xam::link;
 
 namespace kernel {
 
 namespace {
 
 // XNADDR: ina, inaOnline, wPortOnline, abEnet[6], abOnline[20]
-constexpr uint32_t kXnAddrSize = 0x24;
 constexpr uint32_t kXnAddrEnet = 0x0A;
 // WSAOVERLAPPED: Internal, InternalHigh, Offset, OffsetHigh, hEvent
 constexpr uint32_t kOvlStatus = 0x00;
@@ -43,6 +45,7 @@ constexpr uint32_t kSocketError = 0xFFFFFFFF;
 constexpr uint32_t kLinkUp = 0x01 | 0x02 | 0x08;   // active, 100 Mbps, full duplex
 constexpr uint32_t kXnAddrEthernet = 0x02 | 0x04;  // ethernet, static address
 constexpr uint32_t kConnected = 2;                 // XNET_CONNECT_STATUS_CONNECTED
+constexpr uint32_t kLost = 3;                      // and _LOST
 constexpr uint32_t kNetDown = WSAENETDOWN;
 constexpr int kOptLinger = 0x80;
 constexpr DWORD kUdpConnReset = 0x9800000C;  // SIO_UDP_CONNRESET: off, or a send to a closed port fails the next recv
@@ -54,6 +57,7 @@ struct Socket {
     SOCKET s = INVALID_SOCKET;
     bool nonblocking = false;  // the title's FIONBIO; the host socket is always nonblocking
     uint16_t port = 0;         // bound, network order
+    sockaddr_in player{};      // connected to this one of the link's
 };
 
 struct Span {
@@ -82,6 +86,11 @@ std::array<uint8_t, 3> g_enet{};  // our ethernet address's last three bytes
 std::array<uint8_t, 8> g_kid{};
 std::unordered_map<uint32_t, std::array<uint8_t, kXnAddrSize>> g_peers;
 
+// The link's packets reach the title's sockets from this one, behind their sender's address and port
+SOCKET g_relay = INVALID_SOCKET;
+sockaddr_in g_relay_at{};
+constexpr int kSenderSize = 6;
+
 thread_local uint32_t t_error = 0;
 
 std::atomic<uint32_t> g_remote{0};  // the last public address a packet came from
@@ -107,7 +116,9 @@ bool Private(uint32_t a) {
 
 uint64_t NatKey(uint32_t address, uint16_t port) { return uint64_t(address) << 16 | port; }
 
-// the F10 join address, resolved when it changes; 0 for none
+}  // namespace
+
+// the F10 join address, resolved when it changes
 uint32_t JoinAddress() {
     static std::mutex m;
     static std::string last;
@@ -134,6 +145,8 @@ uint32_t JoinAddress() {
     return address;
 }
 
+namespace {
+
 // the address of the route out, no packet is sent
 uint32_t PrimaryAddress() {
     uint32_t addr = htonl(INADDR_LOOPBACK);
@@ -151,15 +164,19 @@ uint32_t PrimaryAddress() {
     return addr;
 }
 
-// from the computer's name and instance: machines behind one VPN can share an address, never an ethernet address
+// new each run: machines behind one VPN can share an address, and Steam Decks a name, never an ethernet address
 std::array<uint8_t, 3> MachineBytes() {
-    char name[MAX_COMPUTERNAME_LENGTH + 1] = {};
-    DWORD size = sizeof(name);
-    GetComputerNameA(name, &size);
-    uint32_t h = 2166136261u;  // FNV-1a
-    for (DWORD i = 0; i < size; i++) h = (h ^ uint8_t(name[i])) * 16777619u;
-    h = (h ^ uint32_t(g_instance)) * 16777619u;
-    return {uint8_t(h), uint8_t(h >> 8), uint8_t(h >> 16)};
+    std::random_device windows;
+    return {uint8_t(windows()), uint8_t(windows()), uint8_t(windows())};
+}
+
+void OpenRelay() {
+    g_relay = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    g_relay_at.sin_family = AF_INET;
+    g_relay_at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(g_relay, reinterpret_cast<sockaddr*>(&g_relay_at), sizeof(g_relay_at));
+    int len = sizeof(g_relay_at);
+    ::getsockname(g_relay, reinterpret_cast<sockaddr*>(&g_relay_at), &len);
 }
 
 void Pump();
@@ -171,6 +188,7 @@ void Init() {
         g_instance = app::Instance();
         g_local = g_instance ? htonl(0x7F000000u | uint32_t(g_instance)) : PrimaryAddress();
         g_enet = MachineBytes();
+        OpenRelay();
         LOGR("net: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
         std::thread(Pump).detach();
     });
@@ -259,13 +277,34 @@ void NotePeer(uint32_t sock, const sockaddr_in& src) {
     if (g_public.size() > kMaxPublic) g_public.erase(g_public.begin());
 }
 
+bool SameAddr(const sockaddr_in& a, const sockaddr_in& b) {
+    return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
+}
+
+// one datagram, or a stream's next bytes, which have no sender. While the link is on the title only hears its players
+// and itself
+int Read(SOCKET s, std::vector<uint8_t>& buf, sockaddr_in& src) {
+    for (;;) {
+        int size = sizeof(src);
+        int n = ::recvfrom(s, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0,
+                           reinterpret_cast<sockaddr*>(&src), &size);
+        uint32_t address = src.sin_addr.s_addr;
+        if (n < 0) return n;
+        if (n >= kSenderSize && SameAddr(src, g_relay_at)) {
+            std::memcpy(&src.sin_addr, &buf[0], 4);
+            std::memcpy(&src.sin_port, &buf[4], 2);
+            std::memmove(&buf[0], &buf[kSenderSize], size_t(n - kSenderSize));
+            return n - kSenderSize;
+        }
+        if (!link::On() || !address || address == g_local || address == htonl(INADDR_LOOPBACK)) return n;
+    }
+}
+
 // one datagram into guest buffers, with g_lock held: bytes, or -1 with err
 int Recv(uint32_t sock, SOCKET s, const std::vector<Span>& spans, uint32_t from, uint32_t fromlen, int& err) {
     thread_local std::vector<uint8_t> buf(65536);
     sockaddr_in src{};
-    int sl = sizeof(src);
-    int n = ::recvfrom(s, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0, reinterpret_cast<sockaddr*>(&src),
-                       &sl);
+    int n = Read(s, buf, src);
     if (n < 0) {
         err = HostError();
         return -1;
@@ -323,9 +362,36 @@ int SendTo(SOCKET s, const uint8_t* data, int len, sockaddr_in to) {
     return len;
 }
 
-int Send(SOCKET s, const uint8_t* data, int len, const sockaddr_in* to) {
-    if (!to || to->sin_addr.s_addr != INADDR_BROADCAST) g_peer_sent = GetTickCount64();
-    return to ? SendTo(s, data, len, *to) : ::send(s, reinterpret_cast<const char*>(data), len, 0);
+uint16_t BoundPort(SOCKET s) {
+    sockaddr_in me{};
+    int len = sizeof(me);
+    ::getsockname(s, reinterpret_cast<sockaddr*>(&me), &len);
+    return me.sin_port;
+}
+
+// Winsock gives a socket its port with the first send, which the link's players never see
+uint16_t PortOf(SOCKET s) {
+    if (uint16_t port = BoundPort(s)) return port;
+    sockaddr_in any{};
+    any.sin_family = AF_INET;
+    if (g_instance) any.sin_addr.s_addr = g_local;
+    ::bind(s, reinterpret_cast<sockaddr*>(&any), sizeof(any));
+    std::lock_guard lock(g_lock);
+    for (auto& [id, socket] : g_sockets)
+        if (socket.s == s) socket.port = BoundPort(s);
+    return BoundPort(s);
+}
+
+int Send(const Socket& k, const uint8_t* data, int len, const sockaddr_in* to) {
+    if (!to && k.player.sin_port) to = &k.player;
+    uint32_t address = to ? to->sin_addr.s_addr : 0;
+    bool everyone = address == INADDR_BROADCAST;
+    if (!everyone) g_peer_sent = GetTickCount64();
+    if (link::MadeUp(address) || (everyone && link::On())) {
+        link::Send(address, PortOf(k.s), to->sin_port, data, len);
+        return len;
+    }
+    return to ? SendTo(k.s, data, len, *to) : ::send(k.s, reinterpret_cast<const char*>(data), len, 0);
 }
 
 std::vector<uint8_t> Gather(uint32_t bufs, uint32_t count) {
@@ -383,7 +449,10 @@ void Pump() {
     }
 }
 
+}  // namespace
+
 void OwnXnAddr(uint8_t* x) {
+    Init();
     std::memset(x, 0, kXnAddrSize);
     std::memcpy(x, &g_local, 4);
     // Microsoft's OUI, then this machine's bytes
@@ -391,12 +460,37 @@ void OwnXnAddr(uint8_t* x) {
     std::memcpy(x + kXnAddrEnet, mac, 6);
 }
 
+// never to a port of another program on this PC
+void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len) {
+    sockaddr_in sender{};
+    sender.sin_addr.s_addr = address;
+    sender.sin_port = from;
+    {
+        std::lock_guard lock(g_lock);
+        auto hears = [&](const auto& socket) {
+            const Socket& k = socket.second;
+            return k.port == to && (!k.player.sin_port || SameAddr(k.player, sender));
+        };
+        if (std::none_of(g_sockets.begin(), g_sockets.end(), hears)) return;
+    }
+    std::vector<uint8_t> packet(size_t(kSenderSize + len));
+    std::memcpy(&packet[0], &address, 4);
+    std::memcpy(&packet[4], &from, 2);
+    std::memcpy(packet.data() + kSenderSize, data, size_t(len));
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_port = to;
+    at.sin_addr.s_addr = g_instance ? g_local : htonl(INADDR_LOOPBACK);
+    SendRaw(g_relay, packet.data(), int(packet.size()), at);
+}
+
+namespace {
+
+// titles make their keys with it, so every byte is Windows' own
 void Random(uint32_t va, uint32_t n) {
-    static std::mutex m;
-    static std::mt19937 rng{std::random_device{}()};
-    std::lock_guard lock(m);
+    std::random_device windows;
     auto p = static_cast<uint8_t*>(HostPtr(va));
-    for (uint32_t i = 0; i < n; i++) p[i] = uint8_t(rng());
+    for (uint32_t i = 0; i < n; i++) p[i] = uint8_t(windows());
 }
 
 uint32_t AddSocket(SOCKET s, bool udp, bool nonblocking) {
@@ -410,7 +504,7 @@ uint32_t AddSocket(SOCKET s, bool udp, bool nonblocking) {
     std::lock_guard lock(g_lock);
     uint32_t id = g_next_socket;
     g_next_socket += 4;
-    g_sockets[id] = {s, nonblocking, 0};
+    g_sockets[id] = {s, nonblocking};
     return id;
 }
 
@@ -420,7 +514,7 @@ uint32_t SendOverlapped(uint32_t sock, uint32_t bufs, uint32_t count, uint32_t s
     std::vector<uint8_t> data = Gather(bufs, count);
     sockaddr_in to{};
     if (to_va) to = GuestAddr(to_va);
-    int n = Send(k.s, data.data(), int(data.size()), to_va ? &to : nullptr);
+    int n = Send(k, data.data(), int(data.size()), to_va ? &to : nullptr);
     if (n < 0) return Fail(HostError());
     if (sent) W32(sent, uint32_t(n));
     if (ovl) Complete(ovl, 0, uint32_t(n));
@@ -654,9 +748,9 @@ XAM_EXPORT(0x9, NetDll_getsockname) {
 XAM_EXPORT(0xA, NetDll_getpeername) {
     Socket k = Find(a[1]);
     if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
-    sockaddr_in peer{};
+    sockaddr_in peer = k.player;
     int len = sizeof(peer);
-    if (::getpeername(k.s, reinterpret_cast<sockaddr*>(&peer), &len) != 0) return Fail(HostError());
+    if (!peer.sin_port && ::getpeername(k.s, reinterpret_cast<sockaddr*>(&peer), &len) != 0) return Fail(HostError());
     PutAddr(a[2], peer);
     W32(a[3], sizeof(peer));
     return 0;
@@ -682,10 +776,23 @@ XAM_EXPORT(0xB, NetDll_bind) {
     return 0;
 }
 
+// the link carries datagrams, no streams
+uint32_t ConnectPlayer(uint32_t sock, SOCKET s, const sockaddr_in& to) {
+    int type = 0;
+    int len = sizeof(type);
+    ::getsockopt(s, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &len);
+    if (type != SOCK_DGRAM) return Fail(WSAECONNREFUSED);
+    PortOf(s);
+    std::lock_guard lock(g_lock);
+    if (auto it = g_sockets.find(sock); it != g_sockets.end()) it->second.player = to;
+    return 0;
+}
+
 XAM_EXPORT(0xC, NetDll_connect) {
     Socket k = Find(a[1]);
     if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
     sockaddr_in to = GuestAddr(a[2]);
+    if (link::MadeUp(to.sin_addr.s_addr)) return ConnectPlayer(a[1], k.s, to);
     if (::connect(k.s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) return 0;
     int e = HostError();
     if (e != WSAEWOULDBLOCK || k.nonblocking) return Fail(e);
@@ -751,11 +858,29 @@ XAM_EXPORT(0xF, NetDll_select) {
     return uint32_t(r);
 }
 
+uint32_t RecvFrom(uint32_t sock, uint32_t buffer, uint32_t len, uint32_t from, uint32_t fromlen) {
+    std::vector<Span> spans{{buffer, len}};
+    for (;;) {
+        Socket k = Find(sock);
+        if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
+        int err = 0;
+        int n;
+        {
+            std::lock_guard lock(g_lock);
+            n = Recv(sock, k.s, spans, from, fromlen, err);
+        }
+        if (n >= 0) return uint32_t(n);
+        if (err != WSAEWOULDBLOCK || k.nonblocking) return Fail(err);
+        Wait(k.s, false, 50);
+    }
+}
+
 // (caller, socket, buffer, length, flags): stream sockets, where a reset is an error
 XAM_EXPORT(0x12, NetDll_recv) {
     for (;;) {
         Socket k = Find(a[1]);
         if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
+        if (k.player.sin_port) return RecvFrom(a[1], a[2], a[3], 0, 0);
         mem::Unwatch(a[2], a[3]);
         int n = ::recv(k.s, static_cast<char*>(HostPtr(a[2])), int(a[3]), int(a[4]));
         if (n >= 0) return uint32_t(n);
@@ -766,28 +891,14 @@ XAM_EXPORT(0x12, NetDll_recv) {
 }
 
 // (caller, socket, buffer, length, flags, from, from length)
-XAM_EXPORT(0x14, NetDll_recvfrom) {
-    std::vector<Span> spans{{a[2], a[3]}};
-    for (;;) {
-        Socket k = Find(a[1]);
-        if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
-        int err = 0;
-        int n;
-        {
-            std::lock_guard lock(g_lock);
-            n = Recv(a[1], k.s, spans, a[5], a[6], err);
-        }
-        if (n >= 0) return uint32_t(n);
-        if (err != WSAEWOULDBLOCK || k.nonblocking) return Fail(err);
-        Wait(k.s, false, 50);
-    }
-}
+XAM_EXPORT(0x14, NetDll_recvfrom) { return RecvFrom(a[1], a[2], a[3], a[5], a[6]); }
 
 XAM_EXPORT(0x16, NetDll_send) {
     for (;;) {
         Socket k = Find(a[1]);
         if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
         g_peer_sent = GetTickCount64();
+        if (k.player.sin_port) return uint32_t(Send(k, static_cast<const uint8_t*>(HostPtr(a[2])), int(a[3]), nullptr));
         int n = ::send(k.s, static_cast<const char*>(HostPtr(a[2])), int(a[3]), int(a[4]));
         if (n >= 0) return uint32_t(n);
         int e = WSAGetLastError();
@@ -802,7 +913,7 @@ XAM_EXPORT(0x18, NetDll_sendto) {
     if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
     sockaddr_in to{};
     if (a[5]) to = GuestAddr(a[5]);
-    int n = Send(k.s, static_cast<const uint8_t*>(HostPtr(a[2])), int(a[3]), a[5] ? &to : nullptr);
+    int n = Send(k, static_cast<const uint8_t*>(HostPtr(a[2])), int(a[3]), a[5] ? &to : nullptr);
     return n < 0 ? Fail(HostError()) : uint32_t(n);
 }
 
@@ -915,7 +1026,10 @@ XAM_EXPORT(0x39, NetDll_XNetXnAddrToInAddr) {
     if (!ina) return WSAEINVAL;
     // our address with another ethernet address is a peer behind the same VPN address
     bool own = ina == g_local && std::memcmp(HostPtr(a[1] + kXnAddrEnet + 3), g_enet.data(), 3) == 0;
-    if (!own && (ina == g_local || Private(ina)) && !g_instance) {
+    if (!own && link::On()) {
+        ina = link::AddressOf(static_cast<const uint8_t*>(HostPtr(a[1])));
+        if (!ina) return WSAEHOSTUNREACH;
+    } else if (!own && (ina == g_local || Private(ina)) && !g_instance) {
         uint32_t join = JoinAddress();
         uint32_t remote = g_remote;
         if (join && !Private(join))
@@ -945,6 +1059,7 @@ XAM_EXPORT(0x3C, NetDll_XNetInAddrToXnAddr) {
     auto it = g_peers.find(ina);
     if (!ina || ina == g_local) {
         OwnXnAddr(x);
+    } else if (link::XnAddrOf(ina, x)) {
     } else if (it != g_peers.end()) {
         std::memcpy(x, it->second.data(), kXnAddrSize);
     } else {
@@ -977,7 +1092,12 @@ XAM_EXPORT(0x40, NetDll_XNetXnAddrToMachineId) {
 }
 
 XAM_EXPORT(0x41, NetDll_XNetConnect) { return 0; }
-XAM_EXPORT(0x42, NetDll_XNetGetConnectStatus) { return kConnected; }
+
+// (caller, IN_ADDR)
+XAM_EXPORT(0x42, NetDll_XNetGetConnectStatus) {
+    uint32_t ina = HostIn(a[1]);
+    return !link::MadeUp(ina) || link::Present(ina) ? kConnected : kLost;
+}
 
 // (caller, name, event, XNDNS out)
 XAM_EXPORT(0x43, NetDll_XNetDnsLookup) {
@@ -1015,14 +1135,12 @@ XAM_EXPORT(0x48, NetDll_XNetQosRelease) { return 0; }
 
 // (caller, XNADDR out)
 XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {
-    Init();
     OwnXnAddr(static_cast<uint8_t*>(HostPtr(a[1])));
     return kXnAddrEthernet;
 }
 
 // (caller, address out): the title's own address
 XAM_EXPORT(0x4A, NetDll_XNetGetDebugXnAddr) {
-    Init();
     OwnXnAddr(static_cast<uint8_t*>(HostPtr(a[1])));
     return kXnAddrEthernet;
 }
@@ -1053,6 +1171,7 @@ bool xam::InNetSession() {
 // the next executable binds the same ports while this process hands over
 void xam::CloseSockets() {
     using namespace kernel;
+    link::Close();
     std::lock_guard lock(g_lock);
     for (auto& [id, socket] : g_sockets) ::closesocket(socket.s);
     g_sockets.clear();

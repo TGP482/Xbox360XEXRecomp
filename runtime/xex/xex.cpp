@@ -387,7 +387,10 @@ void ReadFields(const Reader& r, Image& img) {
     r.Header(kEntryPoint, img.entry);
     r.Header(kStackSize, img.stack_size);
     r.Header(kHeapSize, img.heap_size);
-    if (r.Header(kExecutionInfo, at) && r.Has(at, 16)) img.title_id = r.U32(at + 12);
+    if (r.Header(kExecutionInfo, at) && r.Has(at, 16)) {
+        img.version = r.U32(at + 4);
+        img.title_id = r.U32(at + 12);
+    }
     if (r.Header(kTlsInfo, at) && r.Has(at, 16)) {
         img.tls.slots = r.U32(at);
         img.tls.raw_data = r.U32(at + 4);

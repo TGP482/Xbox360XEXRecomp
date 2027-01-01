@@ -86,12 +86,18 @@ Package ReadPackage(const fs::path& folder) {
     return p;
 }
 
-// a display name as a folder name: what Windows refuses becomes '_', a name taken gets a number
+// what Windows refuses in a folder's name becomes '_'
+std::string FolderName(std::string name) {
+    for (char& c : name)
+        if (uint8_t(c) < 32 || std::strchr("<>:\"/\\|?*", c)) c = '_';
+    while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
+    return name;
+}
+
+// named after its display name, a name taken gets a number
 fs::path FreeFolder(const fs::path& type, const std::string& display, const std::string& file) {
-    std::string base;
-    for (char c : display) base += uint8_t(c) < 32 || std::strchr("<>:\"/\\|?*", c) ? '_' : c;
-    while (!base.empty() && (base.back() == '.' || base.back() == ' ')) base.pop_back();
-    if (base.empty()) base = file;
+    std::string base = FolderName(display);
+    if (base.empty()) base = FolderName(file);
     std::error_code ec;
     fs::path folder = type / base;
     for (int n = 2; fs::exists(folder, ec) || fs::exists(LegacyName(folder), ec); n++)

@@ -1,0 +1,41 @@
+// The link between the players who typed the same server name and password. Each one gets a made up address, which is
+// all the title ever sees of them; what it sends there goes to that player's PC encrypted.
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace xam::link {
+
+// for a page to draw and press
+void Connect(const std::string& name, const std::string& password);
+void Disconnect();
+void Resume();  // connects again when the title restarted itself while the link was on
+void Close();   // for that restart
+bool On();  // from Connect until Disconnect
+struct Player {
+    std::string name;
+    int ping = 0;  // in ms
+};
+std::vector<Player> Players();  // the others, none when the link is off
+
+// for the title's sockets; addresses and ports in network order
+bool MadeUp(uint32_t address);   // a player's, one that left too
+bool Present(uint32_t address);  // linked now
+uint32_t AddressOf(const uint8_t* xnaddr);  // the player's who has this XNADDR, 0 for none
+bool XnAddrOf(uint32_t address, uint8_t* out);
+// from and to are the title's ports, INADDR_BROADCAST goes to everyone
+void Send(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len);
+
+}  // namespace xam::link
+
+// what the link asks of net.cpp
+namespace kernel {
+
+constexpr uint32_t kXnAddrSize = 0x24;
+void OwnXnAddr(uint8_t* out);
+uint32_t JoinAddress();  // the join IP setting's, 0 for none
+// a player's packet, from its made up address and port to the title's socket on port to
+void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len);
+
+}  // namespace kernel

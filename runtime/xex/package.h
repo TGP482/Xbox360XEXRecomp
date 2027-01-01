@@ -67,6 +67,8 @@ struct PackageInfo {
     uint32_t license = 0;      // the bits its licences give, 1 the full version; none on a trial
 };
 
+// a name that stays in its folder on the host: no path, no drive, and not only the dots and spaces Windows drops
+bool PlainName(const std::string& name);
 bool IsPackage(const uint8_t* p, size_t size);  // by its magic
 bool ReadPackageInfo(const std::filesystem::path& path, PackageInfo& info);
 bool ReadPackageInfo(const std::vector<uint8_t>& package, PackageInfo& info);

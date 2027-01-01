@@ -67,6 +67,7 @@ struct Image {
     uint32_t module_flags = 0;
     uint32_t image_flags = 0;
     uint32_t title_id = 0;
+    uint32_t version = 0;  // the title's own, a title update raises it
     uint32_t stack_size = 0;
     uint32_t heap_size = 0;
     uint32_t exports = 0;  // a DLL's export table

@@ -108,7 +108,8 @@ void LoadUiFont(PictureFont font) {
         for (const PictureFont::Letter& l : g_picture.letters) {
             float advance = std::round(float(l.advance) * scale);  // whole pixels keep the letters sharp
             int width = PlacedWidth(l, scale);
-            int rect = atlas.AddCustomRectFontGlyph(to, l.code, width, int(pixels), advance);
+            ImVec2 back(std::round(float(std::min<int>(l.before, 0)) * scale), 0);  // some start left of the pen
+            int rect = atlas.AddCustomRectFontGlyph(to, l.code, width, int(pixels), advance, back);
             g_placed.push_back({l, scale, rect});
         }
     }

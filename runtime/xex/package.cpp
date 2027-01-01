@@ -56,6 +56,10 @@ std::string Lower(std::string s) {
 
 }  // namespace
 
+bool PlainName(const std::string& name) {
+    return name.find_first_of("\\/:") == std::string::npos && name.find_first_not_of(". ") != std::string::npos;
+}
+
 bool IsPackage(const uint8_t* p, size_t size) {
     if (size < 4) return false;
     return !std::memcmp(p, "CON ", 4) || !std::memcmp(p, "LIVE", 4) || !std::memcmp(p, "PIRS", 4);
@@ -191,6 +195,10 @@ bool PackageReader::Open(Source source, std::string& error) {
         entry.size = Be32(e + kEntryBytes);
         entry.parent = Be16(e + kEntryParent);
         entry.folder = (flags & kFolder) != 0;
+        if (!PlainName(entry.name)) {
+            error = entry.name + " is no file name";
+            return false;
+        }
         if (!entry.folder && !(flags & kConsecutive)) {
             error = entry.name + " is not in consecutive blocks";
             return false;

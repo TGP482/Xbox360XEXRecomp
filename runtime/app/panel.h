@@ -3,6 +3,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <imgui.h>
 
@@ -10,6 +11,7 @@ namespace input {
 struct Pad;
 }
 namespace xam {
+struct Achievement;
 struct Prompt;
 struct TextPrompt;
 }
@@ -66,6 +68,13 @@ struct Rows {
 };
 void AddRows(const Rows& rows);
 
+// for a game that lists its achievements differently or keeps its own record of them; either may be null
+struct AchievementHooks {
+    std::vector<xam::Achievement> (*list)() = nullptr;  // in place of the title's
+    void (*reset)() = nullptr;                          // after they are locked again
+};
+void SetAchievementHooks(const AchievementHooks& hooks);
+
 // The panel's text in the language the game booted with, where GameInfo::languages has French, German, Italian or
 // Spanish. Rows, headings, tabs and hints go through it by themselves
 struct Phrase {
@@ -81,7 +90,8 @@ const ImVec4& TextOn(bool selected);  // the text colour, on the selected colour
 bool ItemFocused();  // ImGui::IsItemFocused, false while the mouse is used
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
-bool ButtonRow(const char* label);                    // true when picked
+bool ButtonRow(const char* label, const char* id = nullptr);  // true when picked, with an id when its label changes
+void TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags = 0);  // typed in, saved with each key
 void SetHint(const char* text);                       // beside the buttons, for this frame
 
 // for a row drawn by hand: the label on the left, the value and its arrows on the right

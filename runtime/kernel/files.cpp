@@ -75,15 +75,17 @@ std::string Normalize(std::string p) {
     return out;
 }
 
-// a console path's folders and file, its separators dropped
+// a console path's folders and file. ".." stops at the start, so no path leaves the folder it is looked up in
 std::vector<std::string> Parts(const std::string& path) {
     std::vector<std::string> parts;
     size_t s = 0;
     while (s < path.size()) {
-        size_t e = path.find('\\', s);
-        if (e == std::string::npos) e = path.size();
-        if (e > s) parts.push_back(path.substr(s, e - s));
+        size_t e = std::min(path.find('\\', s), path.size());
+        std::string part = path.substr(s, e - s);
         s = e + 1;
+        if (part.empty() || part == ".") continue;
+        if (part != "..") parts.push_back(part);
+        else if (!parts.empty()) parts.pop_back();
     }
     return parts;
 }
@@ -92,11 +94,6 @@ std::vector<std::string> Parts(const std::string& path) {
 fs::path MatchCase(const fs::path& dir, const std::vector<std::string>& parts) {
     fs::path cur = dir;
     for (auto& part : parts) {
-        if (part.empty() || part == ".") continue;
-        if (part == "..") {
-            cur = cur.parent_path();
-            continue;
-        }
         fs::path direct = cur / part;
         std::error_code ec;
         if (fs::exists(direct, ec)) {
@@ -401,9 +398,7 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
             if (!best || e.first.size() > best->first.size()) best = &e;
     if (!best) return {};
     std::vector<std::string> parts = Parts(p.substr(best->first.size()));
-    // no console name holds ':', and fs::path would take "D:" as a host drive
-    for (auto& part : parts)
-        if (part.find(':') != std::string::npos) return {};
+    if (!std::all_of(parts.begin(), parts.end(), xex::PlainName)) return {};
     if (best->first == kCdRom) {
         if (std::optional<fs::path> host = OverlayPath(parts, best->second)) return {host->string()};
         if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};

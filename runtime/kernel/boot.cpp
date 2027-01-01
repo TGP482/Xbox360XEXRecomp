@@ -15,6 +15,7 @@
 #include "app/app.h"
 #include "cpu/dispatch.h"
 #include "kernel/kernel.h"
+#include "xam/link.h"
 #include "xam/xam.h"
 #include "xex/package.h"
 
@@ -116,6 +117,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     g_updated = !update.empty();
     xam::InstallContent(game_dir);
     xam::ReadLicense(game_dir);
+    xam::link::Resume();
     SetTlsTemplate(img.tls.raw_data, img.tls.raw_size, img.tls.data_size);
 
     ThreadStart start;

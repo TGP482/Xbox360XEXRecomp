@@ -1,0 +1,569 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+
+#include "app/app.h"
+#include "core/log.h"
+#include "kernel/kernel.h"
+#include "xam/link.h"
+#include "xam/xam.h"
+
+namespace xam::link {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Bytes = std::vector<uint8_t>;
+using View = std::span<const uint8_t>;
+using Id = std::array<uint8_t, 16>;
+using Key = std::array<uint8_t, 32>;
+using Point = std::array<uint8_t, 64>;  // a P-256 public key, x and y
+
+constexpr uint16_t kPort = 30740;  // the first free one of kPorts, as two copies can run on a PC
+constexpr int kPorts = 8;
+constexpr size_t kMaxPlayers = 31;
+constexpr size_t kMaxName = 16;
+constexpr auto kBeat = std::chrono::seconds(1);
+constexpr auto kGone = std::chrono::seconds(10);
+constexpr char kResume[] = "XEX_LINK";  // in the environment while the link is on, which a restarted title inherits
+
+// a greeting: kHello, id, public key, and an HMAC only someone with the name and password can make
+constexpr uint8_t kHello = 0xE1;
+constexpr size_t kHelloBody = 1 + sizeof(Id) + sizeof(Point);
+constexpr size_t kHelloSize = kHelloBody + sizeof(Key);
+// anything else: kSealed, the first bytes of the sender's id, a counter, then AES-256-GCM's text and tag
+constexpr uint8_t kSealed = 0xE2;
+constexpr size_t kMark = 4;
+constexpr size_t kHeader = 1 + kMark + 8;
+constexpr size_t kTag = 16;
+// its text starts with one of these
+enum Kind : uint8_t { kPing, kPong, kData, kBye };
+constexpr size_t kPingBody = 8 + kernel::kXnAddrSize;  // the sender's clock and XNADDR, then its name
+constexpr size_t kDataBody = 4;                        // from and to, then the title's packet
+
+// Windows' crypto
+
+Key Hmac(const Key& key, std::initializer_list<View> parts) {
+    Key out{};
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    BCryptCreateHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, &hash, nullptr, 0, PUCHAR(key.data()), ULONG(key.size()), 0);
+    for (View part : parts) BCryptHashData(hash, PUCHAR(part.data()), ULONG(part.size()), 0);
+    BCryptFinishHash(hash, out.data(), ULONG(out.size()), 0);
+    BCryptDestroyHash(hash);
+    return out;
+}
+
+// takes as long wherever they differ
+bool Same(View a, View b) {
+    uint8_t differ = a.size() != b.size();
+    for (size_t i = 0; i < std::min(a.size(), b.size()); i++) differ |= a[i] ^ b[i];
+    return !differ;
+}
+
+// one way between two players
+class Cipher {
+public:
+    explicit Cipher(const Key& key) {
+        BCryptGenerateSymmetricKey(BCRYPT_AES_GCM_ALG_HANDLE, &key_, nullptr, 0, PUCHAR(key.data()), ULONG(key.size()),
+                                   0);
+    }
+    ~Cipher() { BCryptDestroyKey(key_); }
+    Cipher(const Cipher&) = delete;
+
+    // the counter in the header is the nonce, so it never comes twice
+    bool Run(bool seal, const uint8_t* header, View in, uint8_t* out, uint8_t* tag) {
+        uint8_t nonce[12] = {};
+        std::memcpy(nonce, header + 1 + kMark, 8);
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO mode;
+        BCRYPT_INIT_AUTH_MODE_INFO(mode);
+        mode.pbNonce = nonce;
+        mode.cbNonce = sizeof(nonce);
+        mode.pbAuthData = PUCHAR(header);
+        mode.cbAuthData = kHeader;
+        mode.pbTag = tag;
+        mode.cbTag = kTag;
+        ULONG size = ULONG(in.size());
+        ULONG done = 0;
+        auto run = seal ? BCryptEncrypt : BCryptDecrypt;
+        return run(key_, PUCHAR(in.data()), size, &mode, nullptr, 0, out, size, &done, 0) == 0 && done == size;
+    }
+
+private:
+    BCRYPT_KEY_HANDLE key_ = nullptr;
+};
+
+// our half of every pair's key, new each time we connect
+class KeyPair {
+public:
+    Point point{};
+
+    KeyPair() {
+        uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + sizeof(Point)];
+        ULONG size = 0;
+        ok_ = BCryptOpenAlgorithmProvider(&curve_, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0) == 0 &&
+              BCryptGenerateKeyPair(curve_, &key_, 256, 0) == 0 && BCryptFinalizeKeyPair(key_, 0) == 0 &&
+              BCryptExportKey(key_, nullptr, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof(blob), &size, 0) == 0;
+        if (ok_) std::memcpy(point.data(), blob + sizeof(BCRYPT_ECCKEY_BLOB), sizeof(Point));
+    }
+    ~KeyPair() {
+        if (key_) BCryptDestroyKey(key_);
+        if (curve_) BCryptCloseAlgorithmProvider(curve_, 0);
+    }
+    KeyPair(const KeyPair&) = delete;
+    bool Ok() const { return ok_; }
+
+    // what only we and the owner of theirs can work out; false when theirs is no point on the curve
+    bool Agree(View theirs, Key& out) const {
+        uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + sizeof(Point)];
+        BCRYPT_ECCKEY_BLOB head{BCRYPT_ECDH_PUBLIC_P256_MAGIC, 32};
+        std::memcpy(blob, &head, sizeof(head));
+        std::memcpy(blob + sizeof(head), theirs.data(), sizeof(Point));
+        BCRYPT_KEY_HANDLE key = nullptr;
+        if (BCryptImportKeyPair(curve_, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, blob, sizeof(blob), 0)) return false;
+        wchar_t sha[] = BCRYPT_SHA256_ALGORITHM;
+        BCryptBuffer hash{sizeof(sha), KDF_HASH_ALGORITHM, sha};
+        BCryptBufferDesc with{BCRYPTBUFFER_VERSION, 1, &hash};
+        BCRYPT_SECRET_HANDLE secret = nullptr;
+        ULONG size = 0;
+        bool ok = BCryptSecretAgreement(key_, key, &secret, 0) == 0 &&
+                  BCryptDeriveKey(secret, BCRYPT_KDF_HASH, &with, out.data(), ULONG(out.size()), &size, 0) == 0;
+        if (secret) BCryptDestroySecret(secret);
+        BCryptDestroyKey(key);
+        return ok && size == out.size();
+    }
+
+private:
+    BCRYPT_ALG_HANDLE curve_ = nullptr;
+    BCRYPT_KEY_HANDLE key_ = nullptr;
+    bool ok_ = false;
+};
+
+// capitals and spaces around the name do not matter, in the password everything does
+std::string Typed(std::string name, const std::string& password) {
+    name.erase(0, name.find_first_not_of(' '));
+    name.erase(name.find_last_not_of(' ') + 1);
+    for (char& c : name) c = char(std::toupper(uint8_t(c)));
+    return name + '\n' + password;
+}
+
+// slow on purpose, so a captured greeting is no quick way to try passwords. Another game or version gets another one
+bool MakeSecret(const std::string& typed, Key& out) {
+    constexpr ULONGLONG kRounds = 600000;
+    const xex::Image& game = kernel::LoadedImage();
+    std::string salt = "xex recomp link 1 " + std::to_string(game.title_id) + " " + std::to_string(game.version);
+    return BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA256_ALG_HANDLE, PUCHAR(typed.data()), ULONG(typed.size()),
+                                 PUCHAR(salt.data()), ULONG(salt.size()), kRounds, out.data(), ULONG(out.size()),
+                                 0) == 0;
+}
+
+// Players
+
+struct Peer {
+    Peer(const Key& out, const Key& in) : out(out), in(in) {}
+
+    Id id{};
+    uint32_t address = 0;
+    sockaddr_in at{};  // where its packets come from
+    Cipher out;
+    Cipher in;
+    uint64_t sent = 0;
+    uint64_t newest = 0;
+    uint64_t seen = ~0ull;  // the newest and the 63 before it, a bit each
+    Clock::time_point heard = Clock::now();
+    bool linked = false;  // it proved it has the key
+    std::array<uint8_t, kernel::kXnAddrSize> xnaddr{};
+    std::string name;
+    int ping = 0;
+};
+
+// where a player's counters stood when it went. One that returns has the same key, and a counter must never repeat
+struct Past {
+    uint64_t sent = 0;
+    uint64_t newest = 0;
+};
+
+struct Group {
+    ~Group() {
+        if (socket != INVALID_SOCKET) ::closesocket(socket);
+    }
+
+    Key secret{};
+    KeyPair pair;
+    Id id{};
+    SOCKET socket = INVALID_SOCKET;
+    std::vector<sockaddr_in> tries;  // where others may be, greeted every beat
+    std::vector<std::unique_ptr<Peer>> peers;
+    std::map<Id, Past> past;
+    uint32_t given = 0;  // made up addresses
+    Clock::time_point beat{};
+};
+
+std::mutex g_lock;
+std::unique_ptr<Group> g_group;
+int g_run = 0;  // counts Connect and Disconnect, so the thread of an old one ends
+std::atomic<bool> g_on{false};
+
+int64_t Now() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
+
+void SendRaw(View packet, const sockaddr_in& to) {
+    ::sendto(g_group->socket, reinterpret_cast<const char*>(packet.data()), int(packet.size()), 0,
+             reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+}
+
+void Seal(Peer& p, Kind kind, std::initializer_list<View> parts) {
+    Bytes text{kind};
+    for (View part : parts) text.insert(text.end(), part.begin(), part.end());
+    Bytes packet(kHeader + text.size() + kTag);
+    uint64_t counter = ++p.sent;
+    packet[0] = kSealed;
+    std::memcpy(&packet[1], g_group->id.data(), kMark);
+    std::memcpy(&packet[1 + kMark], &counter, sizeof(counter));
+    if (p.out.Run(true, packet.data(), text, &packet[kHeader], &packet[kHeader + text.size()])) SendRaw(packet, p.at);
+}
+
+Bytes Hello() {
+    Bytes packet{kHello};
+    packet.insert(packet.end(), g_group->id.begin(), g_group->id.end());
+    packet.insert(packet.end(), g_group->pair.point.begin(), g_group->pair.point.end());
+    Key proof = Hmac(g_group->secret, {packet});
+    packet.insert(packet.end(), proof.begin(), proof.end());
+    return packet;
+}
+
+void Ping(Peer& p) {
+    int64_t now = Now();
+    uint8_t own[kernel::kXnAddrSize];
+    kernel::OwnXnAddr(own);
+    std::string name = Gamertag();
+    Seal(p, kPing, {View(reinterpret_cast<uint8_t*>(&now), sizeof(now)), own,
+                    View(reinterpret_cast<const uint8_t*>(name.data()), std::min(name.size(), kMaxName))});
+}
+
+void Drop(const Peer& p) {
+    Group& g = *g_group;
+    g.past[p.id] = {p.sent, p.newest};
+    std::erase_if(g.peers, [&](const std::unique_ptr<Peer>& other) { return other.get() == &p; });
+}
+
+// 127.77.x.x, never .0 or .255
+uint32_t NewAddress() {
+    uint32_t n = g_group->given++ % 50000;
+    return htonl(0x7F4D0000u | (n / 250) << 8 | (n % 250 + 1));
+}
+
+Peer* AddPeer(const uint8_t* id, View point) {
+    Group& g = *g_group;
+    Key shared;
+    if (g.peers.size() >= kMaxPlayers || !g.pair.Agree(point, shared)) return nullptr;
+    View theirs(id, sizeof(Id));
+    Key out = Hmac(g.secret, {shared, g.id, theirs, g.pair.point, point});
+    Key in = Hmac(g.secret, {shared, theirs, g.id, point, g.pair.point});
+    Peer& p = *g.peers.emplace_back(std::make_unique<Peer>(out, in));
+    std::memcpy(p.id.data(), id, sizeof(Id));
+    p.address = NewAddress();
+    p.sent = g.past[p.id].sent;
+    p.newest = g.past[p.id].newest;
+    return &p;
+}
+
+void OnHello(View packet, const sockaddr_in& from) {
+    Group& g = *g_group;
+    if (packet.size() != kHelloSize) return;
+    if (!Same(Hmac(g.secret, {packet.first(kHelloBody)}), packet.subspan(kHelloBody))) return;
+    const uint8_t* id = &packet[1];
+    if (Same(View(id, sizeof(Id)), g.id)) return;
+    auto known = [&](const std::unique_ptr<Peer>& p) { return Same(p->id, View(id, sizeof(Id))); };
+    auto it = std::find_if(g.peers.begin(), g.peers.end(), known);
+    Peer* p = it != g.peers.end() ? it->get() : nullptr;
+    if (p && p->linked) return;
+    bool met = p != nullptr;
+    if (!met) p = AddPeer(id, packet.subspan(1 + sizeof(Id), sizeof(Point)));
+    if (!p) return;
+    p->at = from;
+    if (!met) SendRaw(Hello(), from);
+    Ping(*p);
+}
+
+// false for a packet that came before, or is older than the last 64
+bool Fresh(Peer& p, uint64_t counter) {
+    if (counter > p.newest) {
+        uint64_t step = counter - p.newest;
+        p.seen = step < 64 ? p.seen << step | 1 : 1;
+        p.newest = counter;
+        return true;
+    }
+    uint64_t back = p.newest - counter;
+    if (back >= 64 || p.seen >> back & 1) return false;
+    p.seen |= 1ull << back;
+    return true;
+}
+
+void OnPing(Peer& p, View body) {
+    if (body.size() < kPingBody) return;
+    Seal(p, kPong, {body.first(8)});
+    std::memcpy(p.xnaddr.data(), &body[8], p.xnaddr.size());
+    View name = body.subspan(kPingBody).first(std::min(body.size() - kPingBody, kMaxName));
+    p.name.assign(name.begin(), name.end());
+    std::erase_if(p.name, [](char c) { return uint8_t(c) < ' '; });
+    if (!p.linked) LOGR("link: %s joined", p.name.c_str());
+    p.linked = true;
+}
+
+// a title's packet on its way to it
+struct Delivery {
+    uint32_t address;
+    uint16_t from;
+    uint16_t to;
+    Bytes data;
+};
+
+void OnData(Peer& p, View body, std::vector<Delivery>& out) {
+    if (!p.linked || body.size() < kDataBody) return;
+    uint16_t ports[2];
+    std::memcpy(ports, body.data(), sizeof(ports));
+    out.push_back({p.address, ports[0], ports[1], Bytes(body.begin() + kDataBody, body.end())});
+}
+
+void OnSealed(View packet, const sockaddr_in& from, std::vector<Delivery>& out) {
+    if (packet.size() < kHeader + 1 + kTag) return;
+    auto& peers = g_group->peers;
+    auto sender = [&](const std::unique_ptr<Peer>& p) { return !std::memcmp(p->id.data(), &packet[1], kMark); };
+    auto it = std::find_if(peers.begin(), peers.end(), sender);
+    if (it == peers.end()) return;
+    Peer& p = **it;
+    Bytes text(packet.size() - kHeader - kTag);
+    uint8_t tag[kTag];
+    std::memcpy(tag, &packet[packet.size() - kTag], kTag);
+    if (!p.in.Run(false, packet.data(), packet.subspan(kHeader, text.size()), text.data(), tag)) return;
+    uint64_t counter;
+    std::memcpy(&counter, &packet[1 + kMark], sizeof(counter));
+    bool newest = counter > p.newest;
+    if (!Fresh(p, counter)) return;
+    p.heard = Clock::now();
+    if (newest) p.at = from;  // its router may have moved it to another port
+    View body = View(text).subspan(1);
+    switch (text[0]) {
+        case kPing: OnPing(p, body); break;
+        case kData: OnData(p, body, out); break;
+        case kPong:
+            int64_t then;
+            if (body.size() != sizeof(then)) break;
+            std::memcpy(&then, body.data(), sizeof(then));
+            p.ping = int(std::clamp<int64_t>(Now() - then, 0, 9999));
+            break;
+        case kBye:
+            LOGR("link: %s left", p.name.c_str());
+            Drop(p);
+            break;
+    }
+}
+
+void Beat() {
+    Group& g = *g_group;
+    Clock::time_point now = Clock::now();
+    if (now - g.beat < kBeat) return;
+    g.beat = now;
+    for (size_t i = g.peers.size(); i-- > 0;) {
+        Peer& p = *g.peers[i];
+        if (now - p.heard <= kGone) {
+            Ping(p);
+            continue;
+        }
+        if (p.linked) LOGR("link: %s is gone", p.name.c_str());
+        Drop(p);
+    }
+    Bytes hello = Hello();
+    for (const sockaddr_in& at : g.tries) SendRaw(hello, at);
+    for (auto& p : g.peers)
+        if (!p->linked) SendRaw(hello, p->at);  // the first one may have got lost
+}
+
+// the LAN, other copies on this PC, and the join IP
+void AddTries(Group& g) {
+    for (uint32_t address : {uint32_t(INADDR_BROADCAST), uint32_t(htonl(INADDR_LOOPBACK)), kernel::JoinAddress()}) {
+        for (int i = 0; address && i < kPorts; i++) {
+            sockaddr_in at{};
+            at.sin_family = AF_INET;
+            at.sin_port = htons(uint16_t(kPort + i));
+            at.sin_addr.s_addr = address;
+            g.tries.push_back(at);
+        }
+    }
+}
+
+bool OpenSocket(Group& g) {
+    constexpr DWORD kUdpConnReset = 0x9800000C;  // off, or a greeting nobody hears fails the next receive
+    g.socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    BOOL on = TRUE;
+    BOOL off = FALSE;
+    DWORD got = 0;
+    u_long nonblocking = 1;
+    ::setsockopt(g.socket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char*>(&on), sizeof(on));
+    ::ioctlsocket(g.socket, FIONBIO, &nonblocking);
+    WSAIoctl(g.socket, kUdpConnReset, &off, sizeof(off), nullptr, 0, &got, nullptr, nullptr);
+    for (int i = 0; i < kPorts; i++) {
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_port = htons(uint16_t(kPort + i));
+        if (::bind(g.socket, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0) return true;
+    }
+    return false;
+}
+
+void Receive(std::vector<Delivery>& out) {
+    constexpr int kAtOnce = 256;  // a flood must not hold the lock
+    static uint8_t buffer[65536];
+    for (int i = 0; i < kAtOnce; i++) {
+        sockaddr_in from{};
+        int size = sizeof(from);
+        int n = ::recvfrom(g_group->socket, reinterpret_cast<char*>(buffer), sizeof(buffer), 0,
+                           reinterpret_cast<sockaddr*>(&from), &size);
+        if (n <= 0) return;
+        View packet(buffer, size_t(n));
+        if (packet[0] == kHello) OnHello(packet, from);
+        if (packet[0] == kSealed) OnSealed(packet, from, out);
+    }
+}
+
+void Run(int run, std::string typed) {
+    auto group = std::make_unique<Group>();
+    constexpr ULONG kWindows = BCRYPT_USE_SYSTEM_PREFERRED_RNG;
+    bool made = MakeSecret(typed, group->secret) && group->pair.Ok() && OpenSocket(*group) &&
+                BCryptGenRandom(nullptr, group->id.data(), ULONG(group->id.size()), kWindows) == 0;
+    AddTries(*group);
+    SOCKET s = group->socket;
+    {
+        std::lock_guard lock(g_lock);
+        if (run != g_run) return;
+        LOGR("link: %s", made ? "looking for players" : "could not start");
+        if (!made) {
+            g_on = false;
+            return;
+        }
+        g_group = std::move(group);
+    }
+    for (;;) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        timeval wait{0, 50000};
+        ::select(0, &set, nullptr, nullptr, &wait);
+        std::vector<Delivery> out;
+        {
+            std::lock_guard lock(g_lock);
+            if (run != g_run) return;
+            Receive(out);
+            Beat();
+        }
+        // without the lock, as net.cpp asks the link things while it holds its own
+        for (const Delivery& d : out) kernel::ToTitle(d.address, d.from, d.to, d.data.data(), int(d.data.size()));
+    }
+}
+
+Peer* Find(uint32_t address) {
+    if (!g_group) return nullptr;
+    for (auto& p : g_group->peers)
+        if (p->linked && p->address == address) return p.get();
+    return nullptr;
+}
+
+}  // namespace
+
+void Connect(const std::string& name, const std::string& password) {
+    std::lock_guard lock(g_lock);
+    if (g_on) return;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    g_on = true;
+    SetEnvironmentVariableA(kResume, "1");
+    std::thread(Run, ++g_run, Typed(name, password)).detach();
+}
+
+void Resume() {
+    std::lock_guard ui(app::UiLock());
+    const app::Settings& s = app::Get();
+    if (GetEnvironmentVariableA(kResume, nullptr, 0)) Connect(s.server_name, s.server_password);
+}
+
+void Disconnect() {
+    SetEnvironmentVariableA(kResume, nullptr);
+    Close();
+}
+
+void Close() {
+    std::lock_guard lock(g_lock);
+    if (!g_on) return;
+    if (g_group)
+        for (auto& p : g_group->peers) Seal(*p, kBye, {});
+    g_group.reset();
+    g_run++;
+    g_on = false;
+    LOGR("link: off");
+}
+
+bool On() { return g_on; }
+
+std::vector<Player> Players() {
+    std::lock_guard lock(g_lock);
+    std::vector<Player> out;
+    if (!g_group) return out;
+    for (auto& p : g_group->peers)
+        if (p->linked) out.push_back({p->name, p->ping});
+    return out;
+}
+
+bool MadeUp(uint32_t address) { return ntohl(address) >> 16 == 0x7F4D; }
+
+bool Present(uint32_t address) {
+    std::lock_guard lock(g_lock);
+    return Find(address) != nullptr;
+}
+
+// by the ethernet address, as two homes often give their PCs the same IP
+uint32_t AddressOf(const uint8_t* xnaddr) {
+    constexpr size_t kEnet = 0x0A;
+    constexpr size_t kEnetSize = 6;
+    std::lock_guard lock(g_lock);
+    if (!g_group) return 0;
+    for (auto& p : g_group->peers)
+        if (p->linked && !std::memcmp(p->xnaddr.data() + kEnet, xnaddr + kEnet, kEnetSize)) return p->address;
+    return 0;
+}
+
+bool XnAddrOf(uint32_t address, uint8_t* out) {
+    std::lock_guard lock(g_lock);
+    Peer* p = Find(address);
+    if (p) std::memcpy(out, p->xnaddr.data(), p->xnaddr.size());
+    return p != nullptr;
+}
+
+void Send(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int len) {
+    uint16_t ports[2] = {from, to};
+    View head(reinterpret_cast<uint8_t*>(ports), sizeof(ports));
+    View packet(data, size_t(std::max(len, 0)));
+    std::lock_guard lock(g_lock);
+    if (!g_group) return;
+    for (auto& p : g_group->peers)
+        if (p->linked && (address == INADDR_BROADCAST || p->address == address)) Seal(*p, kData, {head, packet});
+}
+
+}  // namespace xam::link

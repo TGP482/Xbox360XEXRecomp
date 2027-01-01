@@ -798,7 +798,7 @@ void Receive(Arrived& out) {
     }
 }
 
-void Run(int run, std::string password) {
+void Run(int run, const std::string& password) {
     auto group = std::make_unique<Group>();
     bool made = MakeSecret(password, group->secret) && group->pair.Ok() && OpenSocket(*group);
     group->id = IdOf(group->secret, group->pair.point);
@@ -903,6 +903,34 @@ std::vector<Player> Players() {
     if (!g_group) return out;
     for (auto& p : g_group->peers)
         if (p->linked) out.push_back({p->name, p->ping});
+    return out;
+}
+
+std::set<std::string> Secrets() {
+    std::set<std::string> out;
+    auto address = [&](const in_addr& at) {
+        bool anyone = !at.s_addr || at.s_addr == INADDR_BROADCAST || kernel::Private(at.s_addr);
+        if (!anyone) out.emplace(reinterpret_cast<const char*>(&at), sizeof(at));
+    };
+    for (const std::string& text : {app::Get().server_password, app::Get().join_ip}) {
+        if (text.empty()) continue;
+        std::wstring wide(text.size(), 0);  // as F10 keeps what is typed
+        int letters = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), wide.data(), int(wide.size()));
+        wide.resize(size_t(letters));
+        out.insert(text);
+        out.emplace(reinterpret_cast<const char*>(wide.data()), wide.size() * sizeof(wchar_t));
+    }
+    in_addr typed{};
+    if (inet_pton(AF_INET, app::Get().join_ip.c_str(), &typed) == 1) address(typed);
+
+    // the crashed thread may hold the lock. Then nobody changes the group, and it is read without
+    std::unique_lock lock(g_lock, std::defer_lock);
+    for (int i = 0; i < 200 && !lock.try_lock(); i++) Sleep(1);
+    if (!g_group) return out;
+    out.emplace(reinterpret_cast<const char*>(g_group->secret.data()), g_group->secret.size());
+    for (const sockaddr_in& at : g_group->tries) address(at.sin_addr);
+    for (const auto& p : g_group->peers) address(p->at.sin_addr);
+    for (const auto& [id, other] : g_group->others) address(other.at.sin_addr);
     return out;
 }
 

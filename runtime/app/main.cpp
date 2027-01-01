@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstring>
 #include <cwchar>
+#include <string_view>
 
 #include <imgui.h>
 #include <backends/imgui_impl_win32.h>
@@ -25,6 +27,7 @@
 #include "gpu/capture.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "xam/link.h"
 #include "xdk/sound_capture.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -38,6 +41,25 @@ constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
 bool g_mode_changed = false;
 std::string g_monitor;  // the monitor setting the window was last placed by
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
+
+// players post their dumps, so these turn into zeros in the file
+void HideSecrets(HANDLE file, const std::set<std::string>& secrets) {
+    constexpr size_t kShortest = 4;  // anything shorter is all over the file by chance
+    if (secrets.empty()) return;
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    char* bytes = map ? static_cast<char*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0)) : nullptr;
+    if (!bytes) LOGE("the crash dump may hold your password, do not share it");
+    std::string_view dump(bytes, bytes ? size_t(size.QuadPart) : 0);
+    for (const std::string& secret : secrets) {
+        if (secret.size() < kShortest) continue;
+        for (size_t at = 0; (at = dump.find(secret, at)) != dump.npos; at += secret.size())
+            std::memset(bytes + at, 0, secret.size());
+    }
+    if (bytes) UnmapViewOfFile(bytes);
+    if (map) CloseHandle(map);
+}
 
 // crash dump in CrashDumps beside the exe
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
@@ -59,13 +81,16 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     wchar_t name[64];
     swprintf(name, 64, L"%ls.%04u.%02u.%02u_%02u.%02u.%02u.dmp", kGame.name, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
              t.wSecond);
-    HANDLE f = CreateFileW((dir / name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD access = GENERIC_READ | GENERIC_WRITE;
+    HANDLE f = CreateFileW((dir / name).c_str(), access, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
+    std::set<std::string> secrets = xam::link::Secrets();
     MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(), e, FALSE};
     MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
                       MINIDUMP_TYPE(MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
                                     MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory),
                       e ? &info : nullptr, nullptr, nullptr);
+    HideSecrets(f, secrets);
     CloseHandle(f);
     logx::Flush();
     // last, as its locks may be the crashed thread's

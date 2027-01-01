@@ -2,6 +2,7 @@
 // all the title ever sees of them; what it sends there goes to that player's PC encrypted.
 #pragma once
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@ struct Player {
     int ping = 0;  // in ms
 };
 std::vector<Player> Players();  // the others, none when the link is off
+std::set<std::string> Secrets();  // for a crash dump to leave out: the password, its key and the players' addresses
 
 // the matches we host, in session.cpp's own bytes, kept up to date on every linked PC
 void Share(const std::vector<uint8_t>& matches);

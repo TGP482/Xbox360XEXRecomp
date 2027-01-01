@@ -93,8 +93,8 @@ int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, e
 bool ButtonRow(const char* label, const char* id = nullptr);  // true when picked, with an id when its label changes
 // ButtonRow with its texts left as they are, such as a player's name
 bool NameRow(const char* name, const char* value, const char* id);
-// typed in and saved with each key, true once the player is done with a new text
-bool TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags = 0);
+// typed on the panel's keyboard, which opens over the page; true once the player is done with a new text
+bool TextRow(const char* label, std::string& setting, bool hidden = false);
 void SetHint(const char* text);                       // beside the buttons, for this frame
 
 // for a row drawn by hand: the label on the left, the value and its arrows on the right

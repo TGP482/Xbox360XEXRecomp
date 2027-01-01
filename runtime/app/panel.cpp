@@ -46,10 +46,13 @@ namespace app::panel {
 namespace {
 
 // what the panel shows, the console's screens in place of the settings
-enum class Screen { Settings, Achievements, Profile, Text, Message };
+enum class Screen { Settings, Achievements, Profile, Entry, Text, Message };
 std::atomic<bool> g_open{false};
 std::atomic<Screen> g_screen{Screen::Settings};
-bool OnKeyboard() { return g_screen == Screen::Profile || g_screen == Screen::Text; }
+bool OnKeyboard() {
+    Screen screen = g_screen;
+    return screen == Screen::Profile || screen == Screen::Entry || screen == Screen::Text;
+}
 bool g_over_settings = false;           // that screen closes back to them
 std::atomic<bool> g_confirming{false};  // Defaults is asking first
 Colors g_colors;
@@ -1162,7 +1165,7 @@ void DrawAchievements() {
     DrawConfirm({Translate("Lock all achievements again? This can't be undone."), LockAll, true});
 }
 
-// The keyboard, with the Xbox's layout and buttons: for the profile's name and any text the title asks for
+// The keyboard, with the Xbox's layout and buttons: for the profile's name, a TextRow and any text the title asks for
 
 enum class KeyAction { Type, Space, Symbols, Shift, Left, Right, Erase, Done };
 struct Key {
@@ -1193,10 +1196,17 @@ constexpr int kKeyRows = 5;
 
 enum class Shift { Off, Once, Locked };
 xam::TextPrompt g_ask;   // the title's
+struct {
+    const char* label;
+    std::string* setting;
+    bool closed;  // this and changed since its row was last drawn
+    bool changed;
+} g_entry;               // a TextRow's
 bool g_done = false;     // not backed out
 std::wstring g_typed;
 size_t g_most = 0;       // letters
 bool g_ascii = false;    // no others
+bool g_hidden = false;   // a password
 float g_scroll = 0;      // pixels, of a text wider than its bar
 size_t g_caret = 0;
 size_t g_mark = 0;  // where the selection starts, the caret when there is none
@@ -1234,10 +1244,11 @@ void UpdateShift() {
     g_shift = start && g_controller ? Shift::Once : Shift::Off;
 }
 
-void StartTyping(const std::wstring& text, size_t most, bool ascii) {
+void StartTyping(const std::wstring& text, size_t most, bool ascii, bool hidden = false) {
     g_typed = text.substr(0, most);
     g_most = most;
     g_ascii = ascii;
+    g_hidden = hidden;
     g_done = false;
     g_scroll = 0;
     g_caret = g_typed.size();
@@ -1463,15 +1474,19 @@ void ReadTyping() {
     if (ImGui::IsKeyPressed(ImGuiKey_Delete)) EraseAt(1);
     if (!ImGui::GetIO().KeyCtrl) return;
     if (ImGui::IsKeyPressed(ImGuiKey_A, false)) SelectAll();
-    bool cut = ImGui::IsKeyPressed(ImGuiKey_X, false);
-    bool copy = cut || ImGui::IsKeyPressed(ImGuiKey_C, false);
+    bool cut = !g_hidden && ImGui::IsKeyPressed(ImGuiKey_X, false);
+    bool copy = cut || (!g_hidden && ImGui::IsKeyPressed(ImGuiKey_C, false));
     if (copy && g_mark != g_caret) ImGui::SetClipboardText(Selected().c_str());
     if (cut && g_mark != g_caret) EraseAt(0);
     if (ImGui::IsKeyPressed(ImGuiKey_V, false)) Paste();
 }
 
-// the first letters' width
-float WidthTo(size_t letter) { return ImGui::CalcTextSize(Utf8(g_typed.substr(0, letter)).c_str()).x; }
+// the first letters as they are drawn
+std::string Shown(size_t letters) {
+    return g_hidden ? std::string(letters, '*') : Utf8(g_typed.substr(0, letters));
+}
+
+float WidthTo(size_t letter) { return ImGui::CalcTextSize(Shown(letter).c_str()).x; }
 
 // a click puts the caret there, a drag selects and a double click selects it all
 void PointAtText(ImVec2 size, float left) {
@@ -1519,10 +1534,14 @@ void DrawTyped(float width) {
     draw.PushClipRect(ImVec2(left, at.y), ImVec2(left + room, at.y + height), true);
     ImVec2 from(x + WidthTo(std::min(g_mark, g_caret)), y);
     ImVec2 to(x + WidthTo(std::max(g_mark, g_caret)), y + em);
-    ImVec4 marked = g_colors.heading;
-    marked.w = 0.5f;
-    if (g_mark != g_caret) draw.AddRectFilled(from, to, ImGui::GetColorU32(marked));
-    draw.AddText(ImVec2(x, y), text, Utf8(g_typed).c_str());
+    std::string typed = Shown(g_typed.size());
+    draw.AddText(ImVec2(x, y), text, typed.c_str());
+    if (g_mark != g_caret) {  // the bar's two colours swapped, so it stands out in any game's
+        draw.AddRectFilled(from, to, text);
+        draw.PushClipRect(from, to, true);
+        draw.AddText(ImVec2(x, y), ImGui::GetColorU32(g_colors.selected), typed.c_str());
+        draw.PopClipRect();
+    }
     float caret = std::round(x + WidthTo(g_caret));
     bool shown = std::fmod(ImGui::GetTime(), 1.0) < 0.5;
     if (shown) draw.AddRectFilled(ImVec2(caret, y), ImVec2(caret + kCaretWidth, y + em), text);
@@ -1549,6 +1568,7 @@ void DrawKeyboard() {
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // MoveKey does it
     ReadTyping();
     if (g_screen == Screen::Profile) DrawTitle(Translate("PROFILE NAME").c_str());
+    else if (g_screen == Screen::Entry) DrawTitle(Translate(g_entry.label).c_str());
     else DrawAsked(size.x);
     DrawTyped(size.x);
     ImGui::Dummy(ImVec2(0, std::round(ImGui::GetFontSize() * 0.2f)));
@@ -1710,7 +1730,8 @@ void DrawPopup() {
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
-    constexpr const char* kWindows[] = {"##settings", "##achievements", "##profile", "##text", "##message"};
+    constexpr const char* kWindows[] = {"##settings", "##achievements", "##profile",
+                                          "##entry", "##text", "##message"};
     Screen screen = g_screen;
     ImVec2 size(em * 50, em * 32);
     if (OnKeyboard()) size = ImVec2();  // 0 fits what is in it
@@ -1729,6 +1750,7 @@ void DrawPanel() {
             case Screen::Settings: DrawSettings(); break;
             case Screen::Achievements: DrawAchievements(); break;
             case Screen::Profile:
+            case Screen::Entry:
             case Screen::Text: DrawKeyboard(); break;
             case Screen::Message: DrawMessage(); break;
         }
@@ -1851,23 +1873,27 @@ bool NameRow(const char* name, const char* value, const char* id) {
 
 bool ButtonRow(const char* label, const char* id) { return NameRow(Translate(label).c_str(), "", id ? id : label); }
 
-bool TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags) {
-    char typed[64];
-    std::snprintf(typed, sizeof(typed), "%s", setting.c_str());
+bool TextRow(const char* label, std::string& setting, bool hidden) {
+    constexpr size_t kMostLetters = 63;
     RowBox box = MeasureRow();
-    RowLabel(box, label);
-    ImGui::SetCursorPos(ImVec2(box.row_x + box.row_w - box.block_w, box.row_y));
-    ImGui::SetNextItemWidth(box.block_w);
-    ImGui::PushID(label);
-    if (ImGui::InputText("##text", typed, sizeof(typed), flags)) {
-        setting = typed;
-        Save();
+    ImVec2 corner = ImGui::GetCursorScreenPos();
+    ImVec2 from(corner.x + box.row_w - box.block_w, corner.y);
+    ImVec2 to(corner.x + box.row_w, corner.y + box.row_h);
+    bool ours = g_entry.setting == &setting;
+    if (ours && std::exchange(g_entry.closed, false)) ImGui::SetKeyboardFocusHere();
+    bool picked = NameRow(Translate(label).c_str(), "", label);
+    std::string text = hidden ? std::string(setting.size(), '*') : setting;
+    ImDrawList& draw = *ImGui::GetWindowDrawList();
+    draw.AddRectFilled(from, to, ImGui::GetColorU32(ImGuiCol_FrameBg));
+    draw.PushClipRect(from, to, true);
+    ImVec2 inset = ImGui::GetStyle().FramePadding;
+    draw.AddText(ImVec2(from.x + inset.x, from.y + inset.y), ImGui::GetColorU32(g_colors.text), text.c_str());
+    draw.PopClipRect();
+    if (picked && Open(Screen::Entry)) {
+        g_entry = {label, &setting, false, false};
+        StartTyping(FromUtf8(setting.c_str()), kMostLetters, false, hidden);
     }
-    bool done = ImGui::IsItemDeactivatedAfterEdit();
-    ItemFocused();
-    ImGui::PopID();
-    EndRow(box);
-    return done;
+    return ours && std::exchange(g_entry.changed, false);
 }
 
 bool IsOpen() { return g_open.load(std::memory_order_relaxed); }
@@ -1887,6 +1913,13 @@ void Toggle() {
     if (closed != Screen::Settings) xam::UiClosed();
     if (closed == Screen::Message) xam::AnswerPrompt(g_message, g_answer);
     if (closed == Screen::Text) xam::AnswerText(g_ask, g_done ? &g_typed : nullptr);
+    g_entry.closed = closed == Screen::Entry;
+    if (closed == Screen::Entry && g_done) {
+        std::string typed = Utf8(g_typed);
+        g_entry.changed = typed != *g_entry.setting;
+        *g_entry.setting = typed;
+        Save();
+    }
     if (std::exchange(g_over_settings, false)) Toggle();
 }
 

@@ -51,6 +51,24 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 ### Miscellaneous
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
 
+## Playing Online
+
+<!-- Remove this section if the game has no multiplayer -->
+Xbox LIVE and System Link can be played online with the players you connect to on the Dashboard. No third-party programs are needed.
+- Press F10 by default to open the Settings overlay.
+- On the **Dashboard** page, enter the same **Password** as the other players, and another player's IP address in **Friend's IP**.
+- Select **Connect**, then join a match from the Xbox LIVE or System Link menus.
+
+### If You Can't Connect
+Make sure both players entered each other's IP address. If that isn't enough, one of you must port forward the following port on your router:
+
+| Protocol | Port  |
+|----------|-------|
+| UDP      | 30740 |
+
+> [!TIP]
+> If you're unable to port forward, such as when your connection is behind CGNAT, or would like to keep your IP address private, you can use a virtual LAN service such as [Radmin VPN](https://www.radmin-vpn.com), [ZeroTier](https://www.zerotier.com) or [Hamachi](https://vpn.net) to play together instead. Join the same network before you select **Connect**, and the **Password** is all you need to enter.
+
 ## System Requirements
 
 ### Minimum

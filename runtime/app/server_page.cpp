@@ -61,4 +61,12 @@ void DrawServer() {
     SetHint("Type the same password, and each other's IP over the internet");
 }
 
+void DrawDashboard() {
+    DrawProfiles();
+    DrawServer();
+    ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.5f));
+    ImGui::Separator();
+    if (ButtonRow("ACHIEVEMENTS")) ShowAchievements();
+}
+
 }  // namespace app::panel

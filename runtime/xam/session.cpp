@@ -31,9 +31,11 @@ constexpr uint32_t kMsgJoin = 0xB0012;      // count, XUIDs or 0 for users here,
 constexpr uint32_t kMsgLeave = 0xB0013;     // count, XUIDs or 0 for users here, the users
 constexpr uint32_t kMsgStart = 0xB0014;
 constexpr uint32_t kMsgEnd = 0xB0015;
+constexpr uint32_t kMsgModify = 0xB0018;    // flags, public slots, private slots
 constexpr uint32_t kMsgRegister = 0xB001A;  // flags, 64 bit nonce, 300, size, XSESSION_REGISTRATION_RESULTS
 // query, user, most results, 16 bit property and context counts, properties, contexts, size, results
 constexpr uint32_t kMsgSearch = 0xB0016;
+constexpr uint32_t kMsgSearchFor = 0xB001C;  // and how many players join together
 
 // XSESSION_CREATE flags
 constexpr uint32_t kHost = 0x01;
@@ -114,6 +116,17 @@ void Create(uint32_t args) {
     std::memcpy(s.id.data(), HostPtr(info), s.id.size());
     std::memcpy(s.key.data(), HostPtr(info + kInfoKey), s.key.size());
     g_sessions[R32(args)] = s;
+}
+
+// the host stays the host, whatever the new flags say
+void Modify(uint32_t args) {
+    auto it = g_sessions.find(R32(args));
+    if (it == g_sessions.end()) return;
+    Session& s = it->second;
+    s.flags = R32(args + 4) | (s.flags & kHost);
+    s.public_slots = R32(args + 8);
+    s.private_slots = R32(args + 12);
+    LOGR("session: changed, flags %X, %u public and %u private slots", s.flags, s.public_slots, s.private_slots);
 }
 
 void JoinOrLeave(uint32_t args, bool join) {
@@ -318,10 +331,10 @@ void PutMatch(Space& space, uint32_t result, const Match& m) {
     }
 }
 
-void Search(uint32_t args) {
+void Search(uint32_t args, uint32_t players) {
     std::vector<Match> found = Matches();
     size_t open = found.size();
-    std::erase_if(found, [&](const Match& m) { return !Wanted(args, m); });
+    std::erase_if(found, [&](const Match& m) { return m.open.slots[0] < players || !Wanted(args, m); });
     if (found.size() > R32(args + 8)) found.resize(R32(args + 8));
     static size_t told = ~size_t(0);  // quick match asks again and again until there is one
     if (std::exchange(told, found.size()) != found.size())
@@ -348,6 +361,7 @@ bool SessionMessage(uint32_t message, uint32_t args) {
         case kMsgProperty: if (R32(args) == 0) SetProperty(args); break;
         case kMsgCreate: Create(args); break;
         case kMsgDelete: g_sessions.erase(R32(args)); break;
+        case kMsgModify: Modify(args); break;
         case kMsgJoin: JoinOrLeave(args, true); break;
         case kMsgLeave: JoinOrLeave(args, false); break;
         case kMsgStart:
@@ -356,7 +370,8 @@ bool SessionMessage(uint32_t message, uint32_t args) {
             LOGR("session: match %s", message == kMsgStart ? "started" : "over");
             break;
         case kMsgRegister: Register(args); return true;
-        case kMsgSearch: Search(args); return true;
+        case kMsgSearch: Search(args, 1); return true;
+        case kMsgSearchFor: Search(args, R32(args + 0x20)); return true;
         default: return false;
     }
     Share();

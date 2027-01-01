@@ -428,12 +428,11 @@ XAM_EXPORT(0x1A9, XamLoaderTerminateTitle) { Shutdown(0); }
 
 // system UI: what the host doesn't draw closes at once with its default answer
 
-// (panes, flags)
+// (panes, flags): with a profile signed in already the title wants Live or another one, both on the same page
 XAM_EXPORT(0x2BC, XamShowSigninUI) {
-    constexpr uint32_t kLiveOnly = 0x2;
-    bool to_live = app::kGame.live && (a[1] & kLiveOnly) && SignedIn(0) && !OnLive();
-    if (to_live) app::kGame.live();
-    if (to_live || !app::kGame.sign_in || !app::kGame.sign_in()) ShowUi();
+    bool signed_in = app::kGame.live && SignedIn(0);
+    if (signed_in) app::kGame.live();
+    if (signed_in || !app::kGame.sign_in || !app::kGame.sign_in()) ShowUi();
     return kErrorSuccess;
 }
 

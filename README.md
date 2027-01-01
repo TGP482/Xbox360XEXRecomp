@@ -135,7 +135,8 @@ It lists the names that moved, went missing or are new in any of your games, and
 - **Voice Chat** - Uses your PC's microphone and speakers as the Xbox 360 headset, with a choice of microphone and push to talk if your port sets a key for it.
 - **System Link** - System Link can be played over LAN, or by directly connecting to a friend's IP address.
 - **Achievements** - Saves the achievements you unlock on your PC.
-- **Profiles** - Asks for a profile name when the game wants you signed in. Your port can also let you create more and switch between them, each with its own saves, achievements and stats.
+- **Dashboard** - A page in the Settings Overlay to create and switch between profiles, connect to other players and view your achievements.
+- **Profiles** - Asks for a profile name when the game wants you signed in. You can create more and switch between them on the Dashboard, each with its own saves, achievements and stats.
 - **On-Screen Keyboard** - Opens when the game asks for text, and can be used with a controller, the mouse or your own keyboard.
 - **Custom Music** - Put your own songs in a `music` folder beside the exe to play them in games that support the Xbox 360's music player. Each folder inside it is a playlist.
 - **Title Update and DLC Support** - Plays with or without a Title Update, and installs DLC packages from the `assets` folder.

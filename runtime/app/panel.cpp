@@ -31,6 +31,7 @@
 #include "app/achievement_sound.h"
 #include "app/app.h"
 #include "app/keys_page.h"
+#include "app/server_page.h"
 #include "audio/xaudio2.h"
 #include "core/input.h"
 #include "core/keys.h"
@@ -797,6 +798,14 @@ std::atomic<bool> g_focus_first{true};  // the page's first row takes the focus
 int PageCount() { return int(g_tabs.size()) + 1; }
 
 const char* PageTitle(int page) { return page ? g_tabs[size_t(page - 1)].title : "RECOMP SETTINGS"; }
+
+// after the game's, which its GameInfo::init added
+void AddOwnTabs() {
+    static bool added = false;
+    if (std::exchange(added, true)) return;
+    if (input::KeysOn()) AddTab({"MOUSE AND KEYBOARD", DrawKeysPage, RestoreKeysPage});
+    AddTab({"DASHBOARD", DrawDashboard, nullptr});
+}
 
 const Tab* GameTab() { return g_page ? &g_tabs[size_t(g_page - 1)] : nullptr; }
 
@@ -1932,6 +1941,12 @@ void OpenPage(int page) {
     g_focus_first = true;
 }
 
+void OpenDashboard() {
+    std::lock_guard lock(UiLock());
+    AddOwnTabs();
+    OpenPage(PageCount() - 1);
+}
+
 bool ShowAchievements() { return Open(Screen::Achievements); }
 
 bool ShowSignIn() {
@@ -1959,10 +1974,7 @@ bool ShowMessageBox(const xam::Prompt& box) {
 }
 
 void Draw(double fps) {
-    static bool started = false;
-    if (!std::exchange(started, true) && input::KeysOn()) {
-        AddTab({"MOUSE AND KEYBOARD", DrawKeysPage, RestoreKeysPage});
-    }
+    AddOwnTabs();
     ImGuiIO& io = ImGui::GetIO();
     ReadController();
     io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings

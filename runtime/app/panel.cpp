@@ -498,7 +498,6 @@ void ChangeRow(RowId id, int step) {
 void RestoreDefaults() {
     Settings fresh;
     // no row on the panel
-    fresh.gamertag = Get().gamertag;
     fresh.join_ip = Get().join_ip;
     fresh.server_password = Get().server_password;
     fresh.async_shaders = Get().async_shaders;
@@ -1775,11 +1774,18 @@ RowBox MeasureRow() {
     return box;
 }
 
-void RowLabel(const RowBox& box, const char* label) {
-    ImGui::SetCursorPos(ImVec2(box.row_x + ImGui::GetStyle().ItemInnerSpacing.x, box.row_y));
+void RowTexts(const RowBox& box, const char* left, const char* right) {
+    float inset = ImGui::GetStyle().ItemInnerSpacing.x;
+    ImGui::SetCursorPos(ImVec2(box.row_x + inset, box.row_y));
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Translate(label).c_str());
+    ImGui::TextUnformatted(left);
+    if (!*right) return;
+    ImGui::SetCursorPos(ImVec2(box.row_x + box.row_w - inset - ImGui::CalcTextSize(right).x, box.row_y));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(right);
 }
+
+void RowLabel(const RowBox& box, const char* label) { RowTexts(box, Translate(label).c_str(), ""); }
 
 void EndRow(const RowBox& box) {
     ImGui::SetCursorPos(ImVec2(box.row_x, box.row_y));
@@ -1829,19 +1835,21 @@ int OptionRow(const char* label, const char* value) {
     return step;
 }
 
-bool ButtonRow(const char* label, const char* id) {
+bool NameRow(const char* name, const char* value, const char* id) {
     RowBox box = MeasureRow();
-    ImGui::PushID(id ? id : label);
+    ImGui::PushID(id);
     bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(box.row_w, box.row_h));
     const ImVec4& text = TextOn(Lit());
     FillFocused();
     ImGui::PushStyleColor(ImGuiCol_Text, text);
-    RowLabel(box, label);
+    RowTexts(box, name, value);
     ImGui::PopStyleColor();
     ImGui::PopID();
     EndRow(box);
     return picked;
 }
+
+bool ButtonRow(const char* label, const char* id) { return NameRow(Translate(label).c_str(), "", id ? id : label); }
 
 bool TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags) {
     char typed[64];
@@ -1896,7 +1904,7 @@ bool ShowAchievements() { return Open(Screen::Achievements); }
 bool ShowSignIn() {
     std::lock_guard lock(UiLock());
     if (!Open(Screen::Profile)) return false;
-    StartTyping(FromUtf8(Get().gamertag.c_str()), xam::kMaxGamertag, true);
+    StartTyping(L"", xam::kMaxGamertag, true);
     return true;
 }
 

@@ -48,7 +48,7 @@ std::string Hex(uint64_t v, int digits) {
 
 // the console path of a content type's folder for a user
 std::string TypeFolder(uint32_t user, uint32_t type) {
-    uint64_t owner = user == kUserIndexNone ? 0 : kOfflineXuid;
+    uint64_t owner = user == kUserIndexNone ? 0 : OfflineXuid();
     return "\\Device\\Harddisk0\\Partition1\\Content\\" + Hex(owner, 16) + "\\" + Hex(LoadedImage().title_id, 8) +
            "\\" + Hex(type, 8);
 }

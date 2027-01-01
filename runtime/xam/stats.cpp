@@ -122,7 +122,7 @@ void LoadViews() {
     LOGR("stats: %zu leaderboards in the title's SPA", g_views.size());
 }
 
-std::string DefaultFile() { return DataDir() + "/stats.bin"; }
+std::string DefaultFile() { return ProfileDir() + "/stats.bin"; }
 
 void Load() {
     if (g_loaded) return;

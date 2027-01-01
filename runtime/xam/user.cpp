@@ -1,71 +1,9 @@
 #include <algorithm>
 #include <cstdio>
-#include <fstream>
 #include <map>
 #include <mutex>
-#include <random>
 
-#include "app/app.h"
-#include "xam/link.h"
 #include "xam/xam.h"
-
-namespace xam {
-
-namespace {
-
-std::mutex g_name_lock;
-
-// random, so no two players have the same one, and kept for the next time
-uint64_t LiveXuid() {
-    static const uint64_t xuid = [] {
-        constexpr uint64_t kLiveAccount = 0x0009;  // the top 16 bits, a guest has more of them set
-        std::string path = kernel::DataDir() + "/xuid.bin";
-        uint64_t id = 0;
-        std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(&id), sizeof(id));
-        if (id >> 48 == kLiveAccount) return id;
-        std::random_device windows;
-        id = kLiveAccount << 48 | uint64_t(windows() & 0xFFFF) << 32 | windows();
-        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(&id), sizeof(id));
-        return id;
-    }();
-    return xuid;
-}
-
-}  // namespace
-
-std::string Gamertag() {
-    std::lock_guard<std::mutex> lock(g_name_lock);
-    const std::string& name = app::Get().gamertag;
-    return name.empty() ? "Player" : name.substr(0, kMaxGamertag);
-}
-
-bool SignedIn(uint32_t user) {
-    std::lock_guard<std::mutex> lock(g_name_lock);
-    return user == 0 && (!app::kGame.sign_in || !app::Get().gamertag.empty());
-}
-
-bool OnLive() { return app::kGame.live && link::On() && SignedIn(0); }
-
-void LiveChanged() {
-    if (!app::kGame.live) return;
-    Notify(kNotifySigninChanged, kUserZero);
-    Notify(kNotifyLiveConnectionChanged, OnLive() ? kLiveConnected : kLiveDisconnected);
-}
-
-uint64_t Xuid() { return OnLive() ? LiveXuid() : kOfflineXuid; }
-
-bool Ours(uint64_t xuid) { return xuid == kOfflineXuid || (app::kGame.live && xuid == LiveXuid()); }
-
-void SignIn(const std::string& name) {
-    {
-        std::lock_guard<std::mutex> lock(g_name_lock);
-        app::Get().gamertag = name;
-    }
-    app::Save();
-    Notify(kNotifySigninChanged, kUserZero);
-}
-
-}  // namespace xam
 
 namespace kernel {
 
@@ -87,7 +25,7 @@ uint32_t SigninState(uint32_t user) {
 XAM_EXPORT(0x20A, XamUserGetXUID) {
     constexpr uint32_t kOffline = 1;
     if (!SignedIn(a[0])) return kErrorNoSuchUser;
-    W64(a[2], a[1] == kOffline ? kOfflineXuid : Xuid());
+    W64(a[2], a[1] == kOffline ? OfflineXuid() : Xuid());
     return kErrorSuccess;
 }
 
@@ -107,7 +45,7 @@ XAM_EXPORT(0x227, XamUserGetSigninInfo) {
     if (!SignedIn(a[0])) return kNoSuchUser;
     uint32_t info = a[2];
     std::memset(HostPtr(info), 0, kInfoSize);
-    W64(info, a[1] & kOfflineXuidOnly ? kOfflineXuid : Xuid());
+    W64(info, a[1] & kOfflineXuidOnly ? OfflineXuid() : Xuid());
     W32(info + kInfoFlags, OnLive() ? kLiveEnabled : 0);
     W32(info + kInfoState, SigninState(a[0]));
     static_assert(kMaxGamertag < kNameChars);
@@ -116,7 +54,7 @@ XAM_EXPORT(0x227, XamUserGetSigninInfo) {
     return kErrorSuccess;
 }
 
-// (user, buffer, size): the offline profile's gamertag
+// (user, buffer, size)
 XAM_EXPORT(0x20E, XamUserGetName) {
     if (!SignedIn(a[0])) return kErrorNoSuchUser;
     std::string name = Gamertag();
@@ -177,7 +115,7 @@ XAM_EXPORT(0x2F0, XamWriteGamerTile) { return Complete(a[5], kErrorSuccess); }
 namespace {
 
 // A setting id carries its data type in bits 28 to 31 and its largest size in bits 16 to 27. Values the title wrote
-// are kept in the data folder: the XUSER_DATA value bytes, or the bytes a binary or string value points at.
+// are kept in the profile's folder: the XUSER_DATA value bytes, or the bytes a binary or string value points at.
 constexpr uint32_t kTypeUnicode = 4;
 constexpr uint32_t kTypeBinary = 6;
 // XUSER_PROFILE_SETTING: source, user index or XUID, setting id, XUSER_DATA (type, value)
@@ -202,7 +140,7 @@ std::mutex g_lock;
 std::map<uint32_t, std::vector<uint8_t>> g_settings;
 bool g_loaded = false;
 
-std::string SettingsFile() { return DataDir() + "/profile.bin"; }
+std::string SettingsFile() { return ProfileDir() + "/profile.bin"; }
 
 void Load() {
     if (g_loaded) return;
@@ -300,3 +238,13 @@ XAM_EXPORT(0x21A, XamUserWriteProfileSettings) {
 }
 
 }  // namespace kernel
+
+namespace xam {
+
+void ReloadTitleSettings() {
+    std::lock_guard<std::mutex> lock(kernel::g_lock);
+    kernel::g_settings.clear();
+    kernel::g_loaded = false;
+}
+
+}  // namespace xam

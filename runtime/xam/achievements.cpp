@@ -125,7 +125,7 @@ void LoadSpa() {
     LOGR("achievements: %zu in the title's SPA", g_list.size());
 }
 
-std::string DefaultFile() { return DataDir() + "/achievements.bin"; }
+std::string DefaultFile() { return ProfileDir() + "/achievements.bin"; }
 
 void Load() {
     if (g_loaded) return;

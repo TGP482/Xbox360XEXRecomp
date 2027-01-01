@@ -38,7 +38,11 @@ struct TextPrompt {
 void AnswerText(const TextPrompt& ask, const std::wstring* typed);  // any thread, null when backed out
 
 constexpr size_t kMaxGamertag = 15;
-std::string Gamertag();                 // the profile's name, "Player" until it has one
-void SignIn(const std::string& name);  // any thread: saves the name and tells the title
+std::string Gamertag();               // the signed in profile's name, "Player" until there is one
+std::vector<std::string> Profiles();  // their names, oldest first
+std::string ChosenProfile();          // the signed in one, or the one about to be
+// any thread: signs in the profile of that name, made when there is none. One already in signs out first, which takes
+// the title a second and sends most back to their first screen
+void SignIn(const std::string& name);
 
 }  // namespace xam

@@ -34,21 +34,24 @@ std::atomic<uint32_t> g_popup_position{kPopupBottom};
 // an id's area is its top bits
 uint64_t AreaOf(uint32_t id) { return 1ull << (id >> 25); }
 
-void Push(Listener& l, uint32_t id, uint32_t param, bool held = false) {
-    if (!(l.mask & AreaOf(id))) return;
+bool Push(Listener& l, uint32_t id, uint32_t param, bool held = false) {
+    if (!(l.mask & AreaOf(id))) return false;
     l.queue.push_back({id, param, held});
     SetEvent(l);
+    return true;
 }
 
-void PushAll(uint32_t id, uint32_t param, bool held) {
+bool PushAll(uint32_t id, uint32_t param, bool held) {
     std::lock_guard<std::mutex> lock(g_lock);
+    bool pushed = false;
     for (auto& w : g_listeners)
-        if (auto l = w.lock()) Push(*l, id, param, held);
+        if (auto l = w.lock()) pushed |= Push(*l, id, param, held);
+    return pushed;
 }
 
 }  // namespace
 
-void Notify(uint32_t id, uint32_t param) { PushAll(id, param, false); }
+bool Notify(uint32_t id, uint32_t param) { return PushAll(id, param, false); }
 
 uint32_t PopupPosition() { return g_popup_position; }
 
@@ -83,6 +86,7 @@ XAM_EXPORT(0x28A, XamNotifyCreateListener) {
 XAM_EXPORT(0x28B, XNotifyGetNext) {
     auto l = std::dynamic_pointer_cast<Listener>(FromHandle(a[0]));
     if (!l) return 0;
+    FinishSwitch();
     std::lock_guard<std::mutex> lock(g_lock);
     auto it = l->queue.begin();
     while (it != l->queue.end() && (it->held || (a[1] && it->id != a[1]))) ++it;
@@ -92,6 +96,7 @@ XAM_EXPORT(0x28B, XNotifyGetNext) {
     }
     W32(a[2], it->id);
     W32(a[3], it->param);
+    if (it->id == kNotifySigninChanged) HeardSignIn();
     l->queue.erase(it);
     if (l->queue.empty()) ResetEvent(*l);
     return 1;

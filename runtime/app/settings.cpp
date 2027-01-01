@@ -176,7 +176,6 @@ toml::table Table() {
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
-                  {"gamertag", s.gamertag},
                   {"join_ip", s.join_ip},
                   {"server_password", s.server_password},
                   {"microphone", s.microphone},

@@ -162,6 +162,9 @@ constexpr Phrase kPhrases[] = {
       "¿Restablecer los valores predeterminados de *?"}},
     {"Reset", {"Rétablir", "Zurücksetzen", "Ripristina", "Restablecer"}},
     {"Cancel", {"Annuler", "Abbrechen", "Annulla", "Cancelar"}},
+    {"PROFILES", {"PROFILS", "PROFILE", "PROFILI", "PERFILES"}},
+    {"CREATE PROFILE", {"CRÉER UN PROFIL", "PROFIL ERSTELLEN", "CREA PROFILO", "CREAR PERFIL"}},
+    {"SIGNED IN", {"CONNECTÉ", "ANGEMELDET", "CONNESSO", "CONECTADO"}},
     {"PROFILE NAME", {"NOM DU PROFIL", "PROFILNAME", "NOME DEL PROFILO", "NOMBRE DEL PERFIL"}},
 };
 

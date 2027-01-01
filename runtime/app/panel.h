@@ -29,7 +29,7 @@ void Toggle();
 void OpenPage(int page);  // 0 the settings, then the game's tabs in the order they were added
 // the console's screens, in place of the settings
 bool ShowAchievements();  // the title's list: achievements = ShowAchievements
-bool ShowSignIn();        // a keyboard for the profile's name: sign_in = ShowSignIn
+bool ShowSignIn();        // a keyboard for a new profile's name: sign_in = ShowSignIn
 bool ShowMessageBox(const xam::Prompt& box);  // message_box = ShowMessageBox
 bool ShowKeyboard(const xam::TextPrompt& ask);  // type_text = ShowKeyboard
 
@@ -91,6 +91,8 @@ bool ItemFocused();  // ImGui::IsItemFocused, false while the mouse is used
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
 bool ButtonRow(const char* label, const char* id = nullptr);  // true when picked, with an id when its label changes
+// ButtonRow with its texts left as they are, such as a player's name
+bool NameRow(const char* name, const char* value, const char* id);
 // typed in and saved with each key, true once the player is done with a new text
 bool TextRow(const char* label, std::string& setting, ImGuiInputTextFlags flags = 0);
 void SetHint(const char* text);                       // beside the buttons, for this frame
@@ -106,6 +108,7 @@ struct RowBox {
 };
 RowBox MeasureRow();
 void RowLabel(const RowBox& box, const char* label);
+void RowTexts(const RowBox& box, const char* left, const char* right);  // never translated
 void EndRow(const RowBox& box);  // moves the cursor past the row
 
 int Wrap(int index, int step, int count);

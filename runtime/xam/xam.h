@@ -42,13 +42,18 @@ constexpr uint32_t kLiveDisconnected = 0x001510F1;  // XONLINE_S_LOGON_DISCONNEC
 
 constexpr uint32_t kUserIndexNone = 0xFF;
 constexpr uint32_t kUserZero = 1;  // its bit in a notification
-constexpr uint64_t kOfflineXuid = 0xE000000000000001ull;
-// user 0 is; nobody until the player names a profile, in a game that asks for one
+// user 0 is; nobody until the player names a profile, in a game that asks for one, and while another takes over
 bool SignedIn(uint32_t user);
 bool OnLive();         // on Live too: the title plays there and the link is on
 void LiveChanged();    // the link went on or off
 uint64_t Xuid();       // the one the title sees now, a Live account's or the offline profile's
+uint64_t OfflineXuid();
 bool Ours(uint64_t xuid);  // either
+std::string ProfileDir();  // the host folder of the signed in profile's files
+void ReloadTitleSettings();  // the profile's, on next use
+// a switch to another profile (profiles.cpp), told when the title hears of a sign in change and when it polls
+void HeardSignIn();
+void FinishSwitch();
 
 // XOVERLAPPED: the result is written, the event set and the completion routine queued, before the call returns
 // ERROR_IO_PENDING; without one the result is the return value
@@ -67,7 +72,7 @@ uint32_t NewEnumerator(std::shared_ptr<Enumerator> e);
 
 // XN_SYS_UI shown, then gone once the title polled past it
 void ShowUi();
-void Notify(uint32_t id, uint32_t param);
+bool Notify(uint32_t id, uint32_t param);  // false when the title has no listener for it
 
 // system link sockets closed, before another executable takes over
 void CloseSockets();

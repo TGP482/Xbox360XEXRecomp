@@ -64,7 +64,7 @@ struct Settings {
     bool achievement_notification = true;  // the F10 panel's popup, games with their own menu draw theirs
     bool trial_version = false;        // an arcade game starts as its free trial
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
-    std::string gamertag;                  // the profile's name, empty until the player gives one
+    std::string gamertag;                  // the only profile's name in earlier builds, read and no longer written
     std::string join_ip;                   // system link: a host past the LAN the session search also asks
     std::string server_password;           // online: players who type the same one meet
     std::string microphone;                // the headset's recording device by name, empty the system default

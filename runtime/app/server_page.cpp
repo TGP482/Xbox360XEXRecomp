@@ -1,4 +1,4 @@
-// the part of the F10 panel that links players (xam/link.h)
+// the parts of the F10 panel's Dashboard: the profiles and what links players (xam/link.h)
 #include "app/server_page.h"
 
 #include <string>
@@ -6,6 +6,7 @@
 #include "app/app.h"
 #include "app/panel.h"
 #include "xam/link.h"
+#include "xam/system_ui.h"
 
 namespace app::panel {
 
@@ -19,21 +20,25 @@ void GreyRow(const char* text) {
     ImGui::EndDisabled();
 }
 
-// a name is never translated, so it is drawn here
 void PlayerRow(const link::Player& player) {
     RowBox box = MeasureRow();
-    float inset = ImGui::GetStyle().ItemInnerSpacing.x;
-    std::string ping = std::to_string(player.ping) + " MS";
-    ImGui::SetCursorPos(ImVec2(box.row_x + inset, box.row_y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(player.name.c_str());
-    ImGui::SetCursorPos(ImVec2(box.row_x + box.row_w - inset - ImGui::CalcTextSize(ping.c_str()).x, box.row_y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(ping.c_str());
+    RowTexts(box, player.name.c_str(), (std::to_string(player.ping) + " MS").c_str());
     EndRow(box);
 }
 
 }  // namespace
+
+void DrawProfiles() {
+    Section("PROFILES");
+    std::string chosen = xam::ChosenProfile();
+    ImGui::PushID("profiles");  // one may be named as another row
+    for (const std::string& name : xam::Profiles()) {
+        std::string state = name == chosen ? Translate("SIGNED IN") : "";
+        if (NameRow(name.c_str(), state.c_str(), name.c_str())) xam::SignIn(name);
+    }
+    ImGui::PopID();
+    if (ButtonRow("CREATE PROFILE")) ShowSignIn();
+}
 
 void DrawServer() {
     Settings& s = Get();

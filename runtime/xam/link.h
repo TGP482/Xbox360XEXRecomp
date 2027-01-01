@@ -30,11 +30,12 @@ void Send(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, int
 
 }  // namespace xam::link
 
-// what the link asks of net.cpp
+// what the link and the sessions ask of net.cpp
 namespace kernel {
 
 constexpr uint32_t kXnAddrSize = 0x24;
 void OwnXnAddr(uint8_t* out);
+void Random(uint32_t va, uint32_t n);  // fills n bytes of guest memory
 uint32_t JoinAddress();  // the join IP setting's, 0 for none
 bool Private(uint32_t address);  // only reached on its own network
 // a player's packet, from its made up address and port to the title's socket on port to

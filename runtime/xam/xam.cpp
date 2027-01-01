@@ -215,6 +215,7 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
     uint32_t result = kErrorSuccess;
     if (StatsMessage(a[1], a[3], result)) return Complete(a[2], result);
     if (AchievementsMessage(a[1], a[3], result)) return Complete(a[2], result);
+    if (SessionMessage(a[1], a[3])) return Complete(a[2], kErrorSuccess);
     if (MusicMessage(a[1], a[3], result)) return Complete(a[2], result);
     if (a[1] == kMsgVolumeDeviceType) {
         W32(R32(a[3]), kHardDisk);
@@ -576,7 +577,7 @@ XAM_EXPORT(0x2D9, XamShowDirtyDiscErrorUI) {
     Shutdown(1);
 }
 
-// sessions: a handle to an object nothing reads
+// sessions: session.cpp knows each by its object's address
 
 XAM_EXPORT(0x316, XamSessionCreateHandle) {
     auto o = std::make_shared<Object>(ObjType::Other);

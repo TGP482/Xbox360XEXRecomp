@@ -98,6 +98,9 @@ bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result);
 // the file the signed in player's stats are kept in, empty for stats.bin beside the profile; read on next use
 void UseStatsFile(const std::string& path);
 
+// the session messages of XMsgStartIORequest, false for any other message
+bool SessionMessage(uint32_t message, uint32_t args);
+
 // the XUserWriteAchievements message of XMsgStartIORequest, false for any other message
 bool AchievementsMessage(uint32_t message, uint32_t args, uint32_t& result);
 

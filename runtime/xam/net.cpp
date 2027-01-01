@@ -486,14 +486,14 @@ void ToTitle(uint32_t address, uint16_t from, uint16_t to, const uint8_t* data, 
     SendRaw(g_relay, packet.data(), int(packet.size()), at);
 }
 
-namespace {
-
 // titles make their keys with it, so every byte is Windows' own
 void Random(uint32_t va, uint32_t n) {
     std::random_device windows;
     auto p = static_cast<uint8_t*>(HostPtr(va));
     for (uint32_t i = 0; i < n; i++) p[i] = uint8_t(windows());
 }
+
+namespace {
 
 uint32_t AddSocket(SOCKET s, bool udp, bool nonblocking) {
     u_long on = 1;

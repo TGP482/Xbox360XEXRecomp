@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -61,6 +62,9 @@ std::vector<Tab> g_tabs;
 std::vector<Rows> g_game_rows;
 AchievementHooks g_achievement_hooks;
 const char* g_hint = "";
+void (*g_play)(Sound) = nullptr;
+std::optional<Sound> g_sound;  // this frame's
+ImGuiID g_lit = 0;             // the last item lit
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
@@ -718,6 +722,12 @@ constexpr float kValueEms = 16.0f;  // the value column's width
 // the last item has the selected colour, focused or under the mouse
 bool Lit() { return ItemFocused() || ImGui::IsItemHovered(); }
 
+// for the sound of moving to the last item. The mouse doesn't light one while the arrow keys are used
+void NoteLit() {
+    bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
+    if (g_show_focus ? ImGui::IsItemFocused() : hovered) g_lit = ImGui::GetItemID();
+}
+
 // the last item's background when it is the focused row
 bool FillFocused() {
     if (!ItemFocused()) return false;
@@ -777,7 +787,9 @@ void DrawRow(const Row& r) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, greyed ? style.Alpha * style.DisabledAlpha : style.Alpha);
     int step = OptionRow(r.label, value.c_str());
     ImGui::PopStyleVar();
-    if (step && !greyed) ChangeRow(r.id, step);
+    if (!step) return;
+    if (greyed) g_sound.reset();
+    else ChangeRow(r.id, step);
 }
 
 void DrawRows() {
@@ -838,6 +850,7 @@ void DrawTabs() {
                 if (!set) g_page = i;
                 ImGui::EndTabItem();
             }
+            NoteLit();
             ImGui::PopStyleColor();
         }
         ImGui::EndTabBar();
@@ -877,9 +890,11 @@ void DrawConfirm(const Question& question) {
     float spare = ImGui::CalcTextSize(question.text.c_str()).x - size.x * 2 - ImGui::GetStyle().ItemSpacing.x;
     if (spare > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::floor(spare / 2));  // centres the two
     bool reset = ImGui::Button(Translate("Reset").c_str(), size);
+    NoteLit();
     if (!question.lasting) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
     bool cancel = ImGui::Button(Translate("Cancel").c_str(), size) || Pressed(input::kB);
+    NoteLit();
     if (question.lasting) ImGui::SetItemDefaultFocus();
     if (reset) question.reset();
     if (reset || cancel) g_confirming = false;
@@ -891,7 +906,9 @@ void DrawConfirm(const Question& question) {
 bool FooterButton(const char* label, const char* button, float width) {
     std::string text = Translate(label);
     if (g_controller) text += std::string(" (") + button + ")";
-    return ImGui::Button((text + "###" + label).c_str(), ImVec2(width, 0));
+    bool pressed = ImGui::Button((text + "###" + label).c_str(), ImVec2(width, 0));
+    NoteLit();
+    return pressed;
 }
 
 // B, X and A press them too. On anything but an option A is that item's own press
@@ -918,7 +935,9 @@ void DrawButtons() {
     bool apply = FooterButton("Apply", "A", bw);
     ImGui::EndDisabled();
     if (Pressed(input::kA) && g_on_option && !asking) apply = true;
-    if (apply && g_display_held) ApplyHeld();
+    if (!apply || !g_display_held) return;
+    ApplyHeld();
+    Play(Sound::Press);
 }
 
 int PushColors() {
@@ -1429,6 +1448,7 @@ bool DrawKey(const Key& key, bool lit) {
     ImGui::PushID(key.row * kKeyColumns + key.column);
     ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, Repeats(key));
     bool clicked = ImGui::InvisibleButton("##key", box.GetSize());
+    if (lit || ImGui::IsItemHovered()) g_lit = ImGui::GetItemID();
     ImGui::PopItemFlag();
     ImGui::PopID();
     ImGui::SetCursorPos(origin);
@@ -1468,7 +1488,9 @@ void DrawKeys() {
         }
     }
     if (g_trigger_pressed) g_symbols = !g_symbols;
-    if (press) PressKey(pressed);
+    if (!press) return;
+    Play(Sound::Press);
+    PressKey(pressed);
 }
 
 std::string Selected() {
@@ -1747,6 +1769,32 @@ void DrawPopup() {
     ImGui::PopStyleVar();
 }
 
+struct View {
+    bool open = false;
+    Screen screen = Screen::Settings;
+    int page = 0;
+    bool asking = false;
+    bool operator==(const View&) const = default;
+};
+
+// one sound a frame at most. What a new page lights up first is not heard
+void PlayFrameSound() {
+    static View was;
+    static ImGuiID was_lit = 0;
+    View now{IsOpen(), g_screen, g_page, g_confirming};
+    bool asked = now.asking != was.asking;
+    if (now != was) {
+        g_sound = asked && now.open ? Sound::Press : Sound::Page;
+        g_lit = 0;
+    } else if (!g_sound && was_lit && g_lit != was_lit) {
+        g_sound = Sound::Move;
+    }
+    was = now;
+    was_lit = g_lit;
+    std::optional<Sound> sound = std::exchange(g_sound, std::nullopt);
+    if (sound && g_play) g_play(*sound);
+}
+
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
@@ -1791,6 +1839,10 @@ void AddTab(const Tab& tab) { g_tabs.push_back(tab); }
 void AddRows(const Rows& rows) { g_game_rows.push_back(rows); }
 
 void SetAchievementHooks(const AchievementHooks& hooks) { g_achievement_hooks = hooks; }
+
+void SetSounds(void (*play)(Sound sound)) { g_play = play; }
+
+void Play(Sound sound) { g_sound = sound; }
 
 void SetHint(const char* text) { g_hint = text; }
 
@@ -1838,6 +1890,7 @@ bool ItemFocused() {
     // the arrow keys start from the row under the mouse, its own arrows included
     bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
     if (hovered && !g_show_focus) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+    NoteLit();
     if (!ImGui::IsItemFocused()) return false;
     g_hidden_focus = ImGui::IsItemVisible() && !hovered;
     return g_show_focus;
@@ -1872,6 +1925,7 @@ int OptionRow(const char* label, const char* value) {
     RowLabel(box, label);
     ImGui::PopStyleColor();
     if (int clicked = ValueBlock(box, Translate(value).c_str(), text, focused)) step = clicked;
+    if (step) Play(Sound::Change);
     ImGui::PopID();
     EndRow(box);
     return step;
@@ -1883,6 +1937,7 @@ bool NameRow(const char* name, const char* value, const char* id) {
     bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(box.row_w, box.row_h));
     const ImVec4& text = TextOn(Lit());
     FillFocused();
+    if (picked) Play(Sound::Press);
     ImGui::PushStyleColor(ImGuiCol_Text, text);
     RowTexts(box, name, value);
     ImGui::PopStyleColor();
@@ -1999,6 +2054,7 @@ void Draw(double fps) {
     if (IsOpen()) UpdateFocus();
     if (Get().fps_counter && !Replaced("FPS COUNTER")) DrawFpsCounter(fps);
     if (IsOpen()) DrawPanel();
+    PlayFrameSound();
     if (!Replaced("ACHIEVEMENT NOTIFICATION") && StepPopup()) DrawPopup();
 }
 

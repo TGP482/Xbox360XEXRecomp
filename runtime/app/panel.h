@@ -69,6 +69,16 @@ struct Rows {
 };
 void AddRows(const Rows& rows);
 
+// the game's own menu sounds on the panel, which has none itself
+enum class Sound {
+    Move,    // another row, button or key lights up
+    Change,  // an option stepped
+    Press,
+    Page,    // the panel opened or closed, or shows another page
+};
+void SetSounds(void (*play)(Sound sound));  // called from the frame, play it on the game's own thread
+void Play(Sound sound);                     // for a row drawn by hand, the last one in a frame is heard
+
 // for a game that lists its achievements differently or keeps its own record of them; either may be null
 struct AchievementHooks {
     std::vector<xam::Achievement> (*list)() = nullptr;  // in place of the title's

@@ -291,13 +291,12 @@ bool SameAddr(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
 
-// who the title hears. With the link on only its players, who come another way. With it off our own networks and the
-// friend's IP, or everyone in a game without the page that links players
-bool Hears(uint32_t address) {
+// who the title hears and sends to. With the link on only its players, who come another way. With it off our own
+// networks, or everyone in a game without the page that links players
+bool Reaches(uint32_t address) {
     if (address == g_local || address == htonl(INADDR_LOOPBACK)) return true;
     if (link::On()) return false;
-    if (!app::g_dashboard || Private(address)) return true;
-    return OnNetworkOf(Cards(), address) || address == JoinAddress();
+    return !app::g_dashboard || Private(address) || OnNetworkOf(Cards(), address);
 }
 
 // one datagram, or a stream's next bytes, which have no sender
@@ -315,7 +314,7 @@ int Read(SOCKET s, std::vector<uint8_t>& buf, sockaddr_in& src) {
             std::memmove(&buf[0], &buf[kSenderSize], size_t(n - kSenderSize));
             return n - kSenderSize;
         }
-        if (!address || Hears(address)) return n;
+        if (!address || Reaches(address)) return n;
     }
     WSASetLastError(WSAEWOULDBLOCK);
     return -1;
@@ -349,7 +348,7 @@ void SendRaw(SOCKET s, const uint8_t* data, int len, const sockaddr_in& to) {
 
 // a broadcast also goes to the join address and the public peers, on the ports their NAT gave
 void SendPastLan(SOCKET s, const uint8_t* data, int len, sockaddr_in to) {
-    if (uint32_t join = JoinAddress()) {
+    if (uint32_t join = JoinAddress(); join && Reaches(join)) {
         to.sin_addr.s_addr = join;
         SendRaw(s, data, len, to);
     }
@@ -365,6 +364,7 @@ void SendPastLan(SOCKET s, const uint8_t* data, int len, sockaddr_in to) {
 
 int SendTo(SOCKET s, const uint8_t* data, int len, sockaddr_in to) {
     if (to.sin_addr.s_addr != INADDR_BROADCAST) {
+        if (!Reaches(to.sin_addr.s_addr)) return len;  // lost on the way, as far as the title knows
         std::lock_guard lock(g_nat_lock);
         auto it = g_nat.find(NatKey(to.sin_addr.s_addr, to.sin_port));
         if (it != g_nat.end()) to.sin_port = it->second;
@@ -835,6 +835,7 @@ XAM_EXPORT(0xC, NetDll_connect) {
     if (k.s == INVALID_SOCKET) return Fail(WSAENOTSOCK);
     sockaddr_in to = GuestAddr(a[2]);
     if (link::MadeUp(to.sin_addr.s_addr)) return ConnectPlayer(a[1], k.s, to);
+    if (!Reaches(to.sin_addr.s_addr)) return Fail(WSAEHOSTUNREACH);
     if (::connect(k.s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) return 0;
     int e = HostError();
     if (e != WSAEWOULDBLOCK || k.nonblocking) return Fail(e);
@@ -860,7 +861,7 @@ XAM_EXPORT(0xE, NetDll_accept) {
         sockaddr_in from{};
         int len = sizeof(from);
         SOCKET s = ::accept(k.s, reinterpret_cast<sockaddr*>(&from), &len);
-        if (s != INVALID_SOCKET && !Hears(from.sin_addr.s_addr)) {
+        if (s != INVALID_SOCKET && !Reaches(from.sin_addr.s_addr)) {
             ::closesocket(s);
             continue;
         }
@@ -1078,7 +1079,7 @@ XAM_EXPORT(0x39, NetDll_XNetXnAddrToInAddr) {
     } else if (!own && (ina == g_local || Private(ina)) && !g_instance) {
         uint32_t join = JoinAddress();
         uint32_t remote = g_remote;
-        if (join && !Private(join))
+        if (join && !Private(join) && Reaches(join))
             ina = join;
         else if (remote)
             ina = remote;

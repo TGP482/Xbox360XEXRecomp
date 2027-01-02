@@ -2,7 +2,7 @@
 
 An unofficial native PC port of the Xbox 360 version of Game Title, with extended graphics options and other enhancements.
 
-This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/Xbox360XEX-Recomp) tool.
+This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/Xbox360XEXRecomp) tool.
 
 > [!NOTE]
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
@@ -101,5 +101,5 @@ Run `build.bat`. The first build recompiles the game and takes a while. The exe 
 
 ## Credits
 
-- [Xbox 360 XEX Recomp](https://github.com/TGP482/Xbox360XEX-Recomp), the recompiler and runtime this is built on.
+- [Xbox 360 XEX Recomp](https://github.com/TGP482/Xbox360XEXRecomp), the recompiler and runtime this is built on.
 - [toml++](https://github.com/marzer/tomlplusplus) for the configs, [Dear ImGui](https://github.com/ocornut/imgui) for the settings overlay, [SDL](https://github.com/libsdl-org/SDL) for controllers and [FFmpeg](https://ffmpeg.org)'s libavcodec for decoding XMA.

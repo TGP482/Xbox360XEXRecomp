@@ -146,5 +146,6 @@ bool FrameColour(float rows[12]);
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir; stays set while the title presents nothing
 inline std::atomic<bool> g_capture{false};
+inline bool g_capture_now = false;  // the present being run starts one, render thread
 
 }  // namespace gpu

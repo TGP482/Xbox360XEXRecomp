@@ -3334,7 +3334,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(front);
     if (cap_) {
         FinishCapture(t);
-    } else if (g_capture.exchange(false)) {
+    } else if (g_capture_now) {
         StartCapture();
     }
     hdr_ = UpdateHdrDisplay();

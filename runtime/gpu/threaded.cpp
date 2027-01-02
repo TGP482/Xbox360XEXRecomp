@@ -915,9 +915,8 @@ private:
             case Op::Resolve: inner_->Resolve(state_, c.resolve); break;
             case Op::Copy: inner_->Copy(c.copy); break;
             case Op::Present:
-                if (c.capture) g_capture = true;
+                g_capture_now = c.capture;
                 inner_->Present(c.front);
-                if (c.capture) g_capture = false;  // a renderer without a capture leaves it
                 AnswerEnded();
                 break;
             case Op::BeginQuery: inner_->BeginQuery(c.query); break;

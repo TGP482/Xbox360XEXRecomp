@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -22,7 +23,6 @@
 #include <set>
 #include <span>
 #include <thread>
-#include <utility>
 
 #include "app/app.h"
 #include "core/log.h"
@@ -262,12 +262,10 @@ struct Group {
     KeyPair pair;
     Id id{};
     SOCKET socket = INVALID_SOCKET;
-    bool easy = false;  // the password is short
     std::vector<sockaddr_in> tries;  // where others may be, greeted every beat
     std::vector<kernel::Card> cards;
     std::set<Key> guesses;  // proofs made with a wrong password. A player who mistyped it sends the same one every time
     Clock::time_point guessed{};
-    bool told_easy = false;
     std::vector<std::unique_ptr<Peer>> peers;
     std::map<Id, Past> past;
     std::map<Id, Other> others;
@@ -417,11 +415,6 @@ void OnHello(View packet, const From& from) {
     View proof = packet.subspan(kHelloBody);
     if (!Same(Hmac(g.secret, {packet.first(kHelloBody)}), proof)) {
         if (stranger) Guessed(proof);
-        return;
-    }
-    if (stranger && g.easy) {
-        bool told = std::exchange(g.told_easy, true);
-        if (!told) LOGR("link: a player was not let in, a password under 8 letters needs their IP in FRIEND'S IP");
         return;
     }
     View point = packet.subspan(1, sizeof(Point));
@@ -802,7 +795,6 @@ void Run(int run, const std::string& password) {
     auto group = std::make_unique<Group>();
     bool made = MakeSecret(password, group->secret) && group->pair.Ok() && OpenSocket(*group);
     group->id = IdOf(group->secret, group->pair.point);
-    group->easy = password.size() < kHardToGuess;
     AddTries(*group);
     SOCKET s = group->socket;
     uint32_t mark = MarkOf(group->secret);
@@ -848,10 +840,17 @@ Peer* Find(uint32_t address) {
 
 }  // namespace
 
+bool HardToGuess(const std::string& password) {
+    constexpr size_t kShortest = 8;
+    bool capital = std::any_of(password.begin(), password.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+    bool symbol = std::any_of(password.begin(), password.end(), [](char c) { return std::ispunct(uint8_t(c)); });
+    return password.size() >= kShortest && capital && symbol;
+}
+
 void Connect(const std::string& password) {
     {
         std::lock_guard lock(g_lock);
-        if (g_on) return;
+        if (g_on || !HardToGuess(password)) return;
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
         g_on = true;

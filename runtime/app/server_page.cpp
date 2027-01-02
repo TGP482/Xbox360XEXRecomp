@@ -43,24 +43,26 @@ void DrawProfiles() {
 void DrawServer() {
     Settings& s = Get();
     bool on = link::On();
+    bool strong = link::HardToGuess(s.server_password);
     Section("ONLINE");
     ImGui::BeginDisabled(on);
     TextRow("PASSWORD", s.server_password, true);
     ImGui::EndDisabled();
     if (TextRow("FRIEND'S IP", s.join_ip) && on) link::AddFriend();
+    ImGui::BeginDisabled(!on && !strong);
     if (ButtonRow(on ? "DISCONNECT" : "CONNECT", "connect")) {
         if (on)
             link::Disconnect();
         else
             link::Connect(s.server_password);
     }
+    ImGui::EndDisabled();
     Section("PLAYERS");
     std::vector<link::Player> players = link::Players();
     for (const link::Player& player : players) PlayerRow(player);
     if (players.empty()) GreyRow(on ? "LOOKING FOR PLAYERS" : "NOT CONNECTED");
-    SetHint(s.server_password.size() < link::kHardToGuess
-                ? "Use 8 letters or more, strangers can guess a shorter password"
-                : "Type the same password, and each other's IP over the internet");
+    SetHint(strong ? "Type the same password, and each other's IP over the internet"
+                   : "The password needs 8 letters or more, a capital and a symbol");
 }
 
 void DrawDashboard() {

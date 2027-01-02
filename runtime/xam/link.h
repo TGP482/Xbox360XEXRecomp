@@ -8,10 +8,9 @@
 
 namespace xam::link {
 
-constexpr size_t kHardToGuess = 8;  // letters. Under that a stranger stays out even with the right password
-
 // for a page to draw and press
-void Connect(const std::string& password);
+bool HardToGuess(const std::string& password);  // long enough, with a capital and a symbol
+void Connect(const std::string& password);      // only with one that is
 void Disconnect();
 void AddFriend();  // the friend's IP was typed while connected
 void Resume();  // connects again when the title restarted itself while the link was on

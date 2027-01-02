@@ -201,6 +201,13 @@ constexpr uint32_t kHresultFail = 0x80004005;
 // XUserMuteListQuery ({user, XUID}, muted out)
 constexpr uint32_t kMsgMuteListQuery = 0x5800E;
 
+// XFriendsCreateEnumerator (user, first, count, buffer size out, handle out): an empty list
+constexpr uint32_t kMsgFriends = 0x58020;
+constexpr uint32_t kFriendSize = 0xC4;  // XONLINE_FRIEND
+
+// Live takes its arguments as a list of 16 bytes each, a pointer to the value in the last 4
+uint32_t LiveArg(uint32_t list, uint32_t index) { return R32(list + index * 0x10 + 0xC); }
+
 // XContentQueryVolumeDeviceType (type out): where the title runs from
 constexpr uint32_t kMsgVolumeDeviceType = 0x22005;
 constexpr uint32_t kHardDisk = 1;
@@ -209,6 +216,13 @@ XAM_EXPORT(0x1F4, XMsgInProcessCall) {
     if (a[1] == kMsgInviteAccepted) return kHresultFail;
     if (a[1] == kMsgMuteListQuery) {
         W32(a[3], 0);
+        return kErrorSuccess;
+    }
+    if (a[1] == kMsgFriends) {
+        auto friends = std::make_shared<Enumerator>();
+        friends->item_size = kFriendSize;
+        W32(LiveArg(a[3], 3), R32(LiveArg(a[3], 2)) * kFriendSize);
+        W32(LiveArg(a[3], 4), NewEnumerator(friends));
         return kErrorSuccess;
     }
     uint32_t result = kErrorSuccess;

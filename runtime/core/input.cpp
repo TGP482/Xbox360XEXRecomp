@@ -106,6 +106,7 @@ Pad Read(SDL_Gamepad* pad) {
     p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
     Round(p.lx, p.ly);
     Round(p.rx, p.ry);
+    p.playstation = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH) == SDL_GAMEPAD_BUTTON_LABEL_CROSS;
     return p;
 }
 
@@ -178,6 +179,8 @@ Pad HeldOnAnyControllerPad() {
         held.buttons |= p.buttons;
         held.left_trigger = std::max(held.left_trigger, p.left_trigger);
         held.right_trigger = std::max(held.right_trigger, p.right_trigger);
+        bool used = p.buttons || p.left_trigger >= 0x80 || reach(p) >= 0x4000;  // half way, an idle stick drifts
+        if (used) held.playstation = p.playstation;
         if (reach(p) <= reach(held)) continue;
         held.lx = p.lx;
         held.ly = p.ly;

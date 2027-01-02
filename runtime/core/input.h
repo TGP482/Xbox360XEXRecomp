@@ -13,6 +13,7 @@ struct Pad {
     int16_t ly = 0;
     int16_t rx = 0;
     int16_t ry = 0;
+    bool playstation = false;  // its buttons are cross, circle, square and triangle
 };
 
 // XINPUT_GAMEPAD button masks

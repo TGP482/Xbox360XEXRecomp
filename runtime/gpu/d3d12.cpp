@@ -3427,16 +3427,18 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
     // those of a title with its centres at half a pixel
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     bool centred = app::kGame.half_pixel_offset;
-    if (whole_centres) {
+    // a pass over the screen compares no depth: bit 1 tests, bits 4 to 6 hold the function, 7 always
+    uint32_t depth_control = s.Reg(kRbDepthControl);
+    bool compares_depth = Bits(depth_control, 1, 1) && Bits(depth_control, 4, 3) != 7;
+    // with MSAA that half host pixel leaves half of a plain fill's first column and row uncovered
+    bool plain_fill = !compares_depth && SurfaceSamples(s) > 1 && (!s.ps || s.ps->info.textures.empty());
+    if (whole_centres && (centred || !plain_fill)) {
         float half = centred ? 0.5f : 0.5f / b.scale;
         xo += half;
         yo += half;
     }
     c = {};
     c.resolve_centred = !whole_centres || centred ? 1.0f : 0.0f;
-    // a pass over the screen compares no depth: bit 1 tests, bits 4 to 6 hold the function, 7 always
-    uint32_t depth_control = s.Reg(kRbDepthControl);
-    bool compares_depth = Bits(depth_control, 1, 1) && Bits(depth_control, 4, 3) != 7;
     c.snap_centres = whole_centres && centred && !compares_depth;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;

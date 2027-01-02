@@ -182,7 +182,7 @@ std::recursive_mutex& UiLock();
 inline void (*g_dashboard)() = nullptr;  // set by the panel, any thread: opens the page that links players
 
 // what the game repo defines once
-// the first start compiler window's colours as 0xFFRRGGBB, the game's F10 menu ones; 0 keeps the default
+// the first start windows' colours as 0xFFRRGGBB, the game's F10 menu ones; 0 keeps the default
 struct WindowColours {
     uint32_t background = 0;
     uint32_t text = 0;
@@ -191,6 +191,7 @@ struct WindowColours {
     uint32_t bar_full = 0;
     uint32_t lit_text = 0;  // a lit button's label; 0 is the background colour
 };
+inline WindowColours g_panel_colours;  // panel::SetColors's, where GameInfo::compiler_colours is left out
 struct Option {  // a setting in the settings file, flag or value
     const char* key;
     bool* flag;

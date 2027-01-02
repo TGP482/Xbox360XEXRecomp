@@ -30,7 +30,7 @@ const app::GameInfo app::kGame = {
     .type_text = app::panel::ShowKeyboard,      // the text it asks for
     .font = nullptr,                      // reads a .ttf from the game's files for the F10 panel
     .picture_font = nullptr,              // or its letters as a picture
-    .compiler_colours = {},               // first start compiler window, 0xFFRRGGBB as the F10 menu; 0 the default
+    .compiler_colours = {},               // first start windows, 0xFFRRGGBB; {} takes the F10 panel's
     .languages = {GAME_LANGUAGES},        // the ones the game is translated to, English alone when empty
     .keyboard = false,                    // src feeds it the keyboard and mouse, not the runtime
 };

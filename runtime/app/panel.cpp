@@ -2013,9 +2013,26 @@ void DrawPanel() {
     ImGui::PopStyleColor(colors);
 }
 
+uint32_t Argb(const ImVec4& c) {
+    auto byte = [](float v) { return uint32_t(v * 255.0f + 0.5f); };
+    return 0xFF000000 | byte(c.x) << 16 | byte(c.y) << 8 | byte(c.z);
+}
+
 }  // namespace
 
-void SetColors(const Colors& colors) { g_colors = colors; }
+void SetColors(const Colors& colors) {
+    g_colors = colors;
+    const ImVec4& back = colors.background;
+    const ImVec4& text = colors.text;
+    auto fade = [](float from, float to) { return from + (to - from) * 0.6f; };
+    ImVec4 dim(fade(back.x, text.x), fade(back.y, text.y), fade(back.z, text.z), 1);
+    g_panel_colours = {.background = Argb(back),
+                       .text = Argb(text),
+                       .dim = Argb(dim),
+                       .bar_empty = Argb(colors.button),
+                       .bar_full = Argb(colors.selected),
+                       .lit_text = Argb(TextOn(true))};
+}
 
 const Colors& GetColors() { return g_colors; }
 

@@ -60,7 +60,7 @@ constexpr uint64_t kGigabyte = 1ull << 30;
 constexpr uint64_t kDiskNeeded = kGigabyte;    // both images' sources, objects and DLLs, with room to spare
 constexpr uint64_t kDiskPerModule = 128ull << 20;
 
-// the window's colours, the game's where GameInfo::compiler_colours sets them
+// the window's colours, the F10 panel's where GameInfo::compiler_colours leaves them out
 struct Palette {
     COLORREF background;
     COLORREF text;
@@ -75,7 +75,7 @@ COLORREF Pick(uint32_t argb, COLORREF fallback) {
 }
 
 Palette GamePalette() {
-    const WindowColours& c = kGame.compiler_colours;
+    const WindowColours& c = kGame.compiler_colours.background ? kGame.compiler_colours : g_panel_colours;
     COLORREF background = Pick(c.background, RGB(10, 11, 10));
     return {background, Pick(c.text, RGB(227, 232, 219)), Pick(c.dim, RGB(145, 153, 138)),
             Pick(c.bar_empty, RGB(28, 33, 26)), Pick(c.bar_full, RGB(145, 158, 130)), Pick(c.lit_text, background)};
@@ -558,16 +558,19 @@ std::wstring StageText() {
     }
 }
 
-// from the rate the files compiled so far went at, once every compiler has finished one
-std::wstring TimeLeftText() {
-    if (g_progress.stage != Stage::Compiling) return {};
-    uint64_t done = g_progress.bytes_done;
-    if (g_progress.files_done < g_progress.first_wave || !done) return L"Working out the time left";
-    double elapsed = double(NowMs() - g_progress.compile_start);
-    double left = elapsed * double(g_progress.bytes_total - done) / double(done);
+// from the rate since start; known once every compiler has finished one
+std::wstring TimeLeft(bool known, int64_t start, uint64_t done, uint64_t total) {
+    if (!known || !done) return L"Working out the time left";
+    double left = double(NowMs() - start) * double(total - done) / double(done);
     int minutes = int(left / 60000.0 + 0.5);
     if (minutes < 1) return L"Less than a minute left";
     return L"About " + std::to_wstring(minutes) + (minutes == 1 ? L" minute left" : L" minutes left");
+}
+
+std::wstring TimeLeftText() {
+    if (g_progress.stage != Stage::Compiling) return {};
+    return TimeLeft(g_progress.files_done >= g_progress.first_wave, g_progress.compile_start, g_progress.bytes_done,
+                    g_progress.bytes_total);
 }
 
 float Fraction() {
@@ -994,6 +997,8 @@ struct ShaderProgress {
     std::atomic<bool> cancel{false};
     std::atomic<HWND> window{nullptr};
     size_t total = 0;
+    unsigned threads = 0;
+    int64_t start = 0;  // steady clock ms
 };
 ShaderProgress g_shaders;
 const GameFiles* g_game = nullptr;  // where the shaders are read from
@@ -1016,6 +1021,8 @@ void PaintShaders(HDC dc, const RECT& client, int unit) {
     filled.right = l.bar.left + LONG(float(l.bar.right - l.bar.left) * fraction);
     FillBox(dc, filled, g_colours.bar_full);
     DrawLine(dc, l.bottom, std::to_wstring(int(fraction * 100.0f)) + L"%", g_colours.dim, DT_LEFT);
+    DrawLine(dc, l.bottom, TimeLeft(done >= g_shaders.threads, g_shaders.start, done, g_shaders.total), g_colours.dim,
+             DT_RIGHT);
 }
 
 LRESULT CALLBACK ShaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1105,6 +1112,8 @@ void BuildShaders(const std::vector<Renderer>& renderers) {
     g_shaders.window = nullptr;
     g_shaders.total = builds.size();
     unsigned count = ShaderThreads(builds.size());
+    g_shaders.threads = count;
+    g_shaders.start = NowMs();
     std::atomic<size_t> next = 0;
     std::atomic<unsigned> running = count;
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);

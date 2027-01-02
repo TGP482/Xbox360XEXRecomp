@@ -777,7 +777,9 @@ private:
     // the first renderer in order that starts, skip aside; the settings keep it
     bool StartOther(app::Renderer skip) {
         for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
-            if (r == skip || !Start(r)) continue;
+            if (r == skip) continue;
+            if (Supported(r)) app::PrepareShaders(r);
+            if (!Start(r)) continue;
             LOGR("Renderer: %s in place of %s", app::RendererName(r), app::RendererName(skip));
             app::Get().renderer = r;
             app::Save();
@@ -827,6 +829,8 @@ private:
         app::Renderer want = app::Get().renderer;
         app::Renderer was = renderer_;
         LOGR("Renderer: %s to %s", app::RendererName(was), app::RendererName(want));
+        // before the old one goes, so its last frame stays on screen
+        app::PrepareShaders(want);
         Stop();
         if (Start(want)) return;
         app::Get().renderer = was;

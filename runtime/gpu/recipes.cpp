@@ -186,6 +186,9 @@ struct Translator {
     }
 };
 
+std::mutex g_made_lock;
+GameShaders g_made;  // listed shaders the title made, which its files may lack; under g_made_lock
+
 std::atomic<size_t> g_late_left = 0;   // listed shaders on their way to the build threads
 std::atomic<size_t> g_late_built = 0;  // since the last time none were
 
@@ -224,6 +227,10 @@ void BuildListed(std::vector<uint32_t> code) {
         uint64_t hash = Hash64(code.data(), code.size() * 4);
         auto [first, last] = Listed().by_shader.equal_range(hash);
         if (first == last) return;
+        {
+            std::lock_guard lock(g_made_lock);
+            g_made.try_emplace(hash, code);
+        }
         app::Renderer renderer = app::Get().renderer;
         ShaderTarget target = TargetOf(renderer);
         uint64_t done = Hash64(&hash, sizeof(hash), DoneKey(target));
@@ -245,6 +252,11 @@ void BuildListed(std::vector<uint32_t> code) {
             });
         }
     });
+}
+
+void AddMade(GameShaders& shaders) {
+    std::lock_guard lock(g_made_lock);
+    shaders.insert(g_made.begin(), g_made.end());
 }
 
 void HandOver(RecipeSet set) {

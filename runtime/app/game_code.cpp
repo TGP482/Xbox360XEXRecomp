@@ -803,7 +803,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// centred on the primary monitor, sized for its DPI, in the message font; a class per window procedure
+// centred on the primary monitor, or on the running game, which stays the active window; sized for the DPI, in the
+// message font; a class per window procedure
 HWND OpenWindow(WNDPROC proc, const wchar_t* class_suffix, int height) {
     g_colours = GamePalette();
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -821,14 +822,18 @@ HWND OpenWindow(WNDPROC proc, const wchar_t* class_suffix, int height) {
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, dpi);
     int w = r.right - r.left;
     int h = r.bottom - r.top;
-    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, kGame.title, style, x, y, w, h, nullptr, nullptr, inst, nullptr);
+    HWND game = static_cast<HWND>(Window());
+    RECT over{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (game) GetWindowRect(game, &over);
+    int x = (over.left + over.right - w) / 2;
+    int y = (over.top + over.bottom - h) / 2;
+    HWND hwnd = CreateWindowExW(game ? WS_EX_NOACTIVATE : 0, wc.lpszClassName, kGame.title, style, x, y, w, h, game,
+                                nullptr, inst, nullptr);
     NONCLIENTMETRICSW metrics{sizeof(metrics)};
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, LONG_PTR(CreateFontIndirectW(&metrics.lfMessageFont)));
     SetTimer(hwnd, 1, 16, nullptr);  // the controller and cursor are read with each repaint
-    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, game ? SW_SHOWNOACTIVATE : SW_SHOW);
     return hwnd;
 }
 
@@ -991,6 +996,7 @@ struct ShaderProgress {
     size_t total = 0;
 };
 ShaderProgress g_shaders;
+const GameFiles* g_game = nullptr;  // where the shaders are read from
 constexpr UINT kShadersDone = WM_APP + 2;
 constexpr DWORD kShaderWindowMs = 300;  // quicker builds show no window
 
@@ -1068,33 +1074,46 @@ gpu::GameShaders ReadGameShaders(const GameFiles& game) {
     return shaders;
 }
 
-}  // namespace
+bool ShadersWaiting(Renderer r) {
+    return (*gpu::kPipelines || gpu::g_list_shaders) && !gpu::RecipesDone(gpu::TargetOf(r));
+}
 
-void PrepareShaders(const GameFiles& game) {
-    Renderer r = Get().renderer;
-    gpu::ShaderTarget target = gpu::TargetOf(r);
-    bool own_list = gpu::g_list_shaders != nullptr;
-    if ((!*gpu::kPipelines && !own_list) || gpu::RecipesDone(target)) return;
+// the first renderer starts next: it gets its set for the pipelines, the others only the cache
+void BuildShaders(const std::vector<Renderer>& renderers) {
     int64_t start = NowMs();
-    gpu::GameShaders shaders = ReadGameShaders(game);
-    gpu::RecipeSet set;
-    set.target = target;
-    if (own_list) gpu::g_list_shaders(shaders, set);
-    else set = gpu::TranslateRecipes(target, gpu::Barycentrics(r), shaders);
-    if (set.built.empty()) {
+    gpu::GameShaders shaders = ReadGameShaders(*g_game);
+    gpu::AddMade(shaders);
+    bool own_list = gpu::g_list_shaders != nullptr;
+    gpu::ShaderTarget target = gpu::TargetOf(renderers[0]);
+    std::vector<gpu::RecipeSet> sets(renderers.size());
+    std::vector<std::pair<gpu::RecipeSet*, size_t>> builds;
+    std::string names;
+    for (size_t s = 0; s < sets.size(); s++) {
+        sets[s].target = gpu::TargetOf(renderers[s]);
+        if (own_list) gpu::g_list_shaders(shaders, sets[s]);
+        else sets[s] = gpu::TranslateRecipes(sets[s].target, gpu::Barycentrics(renderers[s]), shaders);
+        for (size_t i = 0; i < sets[s].built.size(); i++) builds.push_back({&sets[s], i});
+        names += (s ? ", " : "") + std::string(RendererName(renderers[s]));
+    }
+    if (builds.empty()) {
         gpu::SetRecipesDone(target);
         return;
     }
-    g_shaders.total = set.built.size();
-    unsigned count = ShaderThreads(set.built.size());
+    g_shaders.done = 0;
+    g_shaders.failed = 0;
+    g_shaders.cancel = false;
+    g_shaders.window = nullptr;
+    g_shaders.total = builds.size();
+    unsigned count = ShaderThreads(builds.size());
     std::atomic<size_t> next = 0;
     std::atomic<unsigned> running = count;
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::vector<std::thread> threads;
     for (unsigned t = 0; t < count; t++) {
         threads.emplace_back([&] {
-            for (size_t i; !g_shaders.cancel && (i = next++) < set.built.size();) {
-                if (!set.Build(i)) g_shaders.failed++;
+            for (size_t i; !g_shaders.cancel && (i = next++) < builds.size();) {
+                auto [set, place] = builds[i];
+                if (!set->Build(place)) g_shaders.failed++;
                 g_shaders.done++;
             }
             if (--running) return;
@@ -1115,11 +1134,28 @@ void PrepareShaders(const GameFiles& game) {
     }
     for (std::thread& t : threads) t.join();
     CloseHandle(done);
-    LOGR("Shaders: %zu of %zu built (%zu failed) on %u threads in %lld ms", g_shaders.done.load(), set.built.size(),
-         g_shaders.failed.load(), count, static_cast<long long>(NowMs() - start));
+    LOGR("Shaders: %zu of %zu built for %s (%zu failed) on %u threads in %lld ms", g_shaders.done.load(),
+         builds.size(), names.c_str(), g_shaders.failed.load(), count, static_cast<long long>(NowMs() - start));
     if (!g_shaders.cancel) gpu::SetRecipesDone(target);
-    // the others find the shaders in the cache
-    if (!own_list && target != gpu::ShaderTarget::Dxbc) gpu::HandOver(std::move(set));
+    // Direct3D 11 has no pipelines
+    if (!own_list && target != gpu::ShaderTarget::Dxbc) gpu::HandOver(std::move(sets[0]));
+}
+
+}  // namespace
+
+void PrepareShaders(const GameFiles& game) {
+    g_game = &game;
+    Renderer chosen = Get().renderer;
+    if (!ShadersWaiting(chosen)) return;
+    std::vector<Renderer> renderers = {chosen};
+    for (Renderer r : {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan}) {
+        if (r != chosen && gpu::Supported(r)) renderers.push_back(r);
+    }
+    BuildShaders(renderers);
+}
+
+void PrepareShaders(Renderer r) {
+    if (ShadersWaiting(r)) BuildShaders({r});
 }
 
 int Choose(const wchar_t* heading, const std::vector<std::wstring>& choices) {

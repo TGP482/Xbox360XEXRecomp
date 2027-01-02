@@ -11,9 +11,9 @@
 #include "gpu/shaders.h"
 #include "gpu/state.h"
 
-// The pipelines the title's draws used, by their microcode's hash (config\pipelines.txt). The first start builds those
-// whose shaders are in the game's files into the renderer's own caches, which every later start reads instead. The
-// other shaders are built once the title makes them
+// The pipelines the title's draws used, by their microcode's hash (config\pipelines.txt). The first start builds the
+// shaders in the game's files into every renderer's own cache, and a renderer makes its pipelines of them as it first
+// starts; every later start reads the caches instead. The other shaders are built once the title makes them
 namespace gpu {
 
 // written by CMake
@@ -71,7 +71,7 @@ struct RecipeSet {
     bool Build(size_t i);  // built[i], from the cache or compiled; any thread
 };
 
-// an earlier start of this executable went through the list for target
+// the renderer went through the list with this executable, its pipelines too
 bool RecipesDone(ShaderTarget target);
 void SetRecipesDone(ShaderTarget target);
 RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders);
@@ -85,6 +85,8 @@ RecipeSet TakeRecipes(ShaderTarget target);
 // a shader the title just made, as its container holds it: the listed versions no start has built yet go to the build
 // threads, behind those a draw waits for. Any thread
 void BuildListed(std::vector<uint32_t> code);
+// those so far, for a renderer the game changes to
+void AddMade(GameShaders& shaders);
 
 // sets a bound vertex shader's file_hash and bound; compiled: its fetches before that, three words for each of elements,
 // which name their instructions in the low 12 bits

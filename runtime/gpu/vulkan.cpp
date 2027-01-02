@@ -2011,7 +2011,7 @@ void VulkanBackend::StorePipeline(const PipelineKey& k, const void* vs, uint32_t
     records_.flush();
 }
 
-// the list's pipelines on the first start, whose shaders were built before it: the records have them from then on
+// the list's pipelines, on the first start and at an MSAA setting not used before: the records have them from then on
 void VulkanBackend::MakeRecipes() {
     RecipeSet set = TakeRecipes(ShaderTarget::Spirv);
     if (set.recipes.empty()) return;
@@ -5228,6 +5228,8 @@ void VulkanBackend::ApplySettings() {
         DropTargets();
         msaa_set_ = app::Get().msaa;
         msaa_ = Samples(msaa_set_);
+        app::PrepareShaders(app::Renderer::Vulkan);
+        MakeRecipes();
         remade = true;
     }
     if (!hooks_) return;

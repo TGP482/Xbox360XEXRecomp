@@ -123,7 +123,7 @@ bool PrepareGameCode(const GameFiles& game);
 // the first start builds the shaders config\pipelines.txt lists for every renderer this PC runs, behind a progress
 // window. game stays alive, the other one reads it
 void PrepareShaders(const GameFiles& game);
-// before the game changes to r: the cached shaders for its pipelines, and any the first start left
+// before the game changes to r or its MSAA: the cached shaders for the pipelines, and any the first start left
 void PrepareShaders(Renderer r);
 // a launch question in the first start window's look: the heading over a button per choice, a controller's A, X and
 // Y on the first three; the index picked, -1 when the player closed it

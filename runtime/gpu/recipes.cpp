@@ -46,6 +46,12 @@ uint64_t DoneKey(ShaderTarget target) {
     return Hash64(id, sizeof(id));
 }
 
+// that and the MSAA setting, which the pipelines are made for; Direct3D 11 has none
+uint64_t ListKey(ShaderTarget target) {
+    uint32_t msaa = target == ShaderTarget::Dxbc ? 0 : app::Get().msaa;
+    return Hash64(&msaa, sizeof(msaa), DoneKey(target));
+}
+
 uint64_t KeyOf(const Recipe& r) {
     uint64_t k = Hash64(&r.vs_opt, sizeof(r.vs_opt), r.vs);
     k = Hash64(&r.ps_opt, sizeof(r.ps_opt), k ^ r.ps);
@@ -100,7 +106,7 @@ struct Recorder {
     }
 };
 
-// cache\recipes_done.bin: what this start and earlier ones went through, each a DoneKey or a hash over one
+// cache\recipes_done.bin: what this start and earlier ones went through, each a ListKey or a hash over a DoneKey
 class DoneList {
 public:
     DoneList() {
@@ -205,8 +211,8 @@ bool RecipeSet::Build(size_t i) {
     return CompileHlsl(b.hlsl, b.profile, b.code, target);
 }
 
-bool RecipesDone(ShaderTarget target) { return Done().Has(DoneKey(target)); }
-void SetRecipesDone(ShaderTarget target) { Done().Add(DoneKey(target)); }
+bool RecipesDone(ShaderTarget target) { return Done().Has(ListKey(target)); }
+void SetRecipesDone(ShaderTarget target) { Done().Add(ListKey(target)); }
 
 RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders) {
     Translator to(target, barycentrics);

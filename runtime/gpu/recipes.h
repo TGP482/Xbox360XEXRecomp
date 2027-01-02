@@ -31,7 +31,7 @@ struct RecipeState {
     float poly_offset[2] = {};
     uint32_t colors[4] = {};  // DXGI_FORMAT, 0 none
     uint32_t depth = 0;
-    uint32_t samples = 1;
+    uint32_t samples = 1;     // over 1 follows the MSAA setting
     uint32_t topology = 0;  // 1 points, 2 lines, 3 triangles
     uint32_t strip_cut = 0;
     uint32_t unused = 0;  // no padding: hashed and written as bytes
@@ -71,7 +71,7 @@ struct RecipeSet {
     bool Build(size_t i);  // built[i], from the cache or compiled; any thread
 };
 
-// the renderer went through the list with this executable, its pipelines too
+// the renderer went through the list with this executable, its pipelines at the MSAA setting too
 bool RecipesDone(ShaderTarget target);
 void SetRecipesDone(ShaderTarget target);
 RecipeSet TranslateRecipes(ShaderTarget target, bool barycentrics, const GameShaders& shaders);
@@ -95,6 +95,7 @@ void FindFileCode(Shader& s, const std::vector<uint32_t>& elements, const std::v
 // a draw's, written to cache\recipes_all.bin unless it is known; build.bat adds those to the list. Any thread
 void Record(Recipe r, const Shader& vs, const Shader* ps);
 
+constexpr uint32_t kHookedSamples = 4;  // of a target the title has without MSAA and the game's hooks with
 constexpr uint32_t kSrgb8888 = 29;  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, xex_symbols builds without DXGI
 
 // a draw's; K and B: a renderer's state key and Bound, strip: its topology is one
@@ -117,7 +118,9 @@ RecipeState RecipeOf(const State& s, const K& k, const B& b, uint32_t topology, 
         r.colors[i] = GammaForm(s, i, *b.color[i]) ? kSrgb8888 : uint32_t(b.color[i]->fmt);
     }
     r.depth = b.ds != nullptr;
-    r.samples = (b.rt ? b.rt : b.ds)->surface.samples;
+    const auto& target = *(b.rt ? b.rt : b.ds);
+    r.samples = target.surface.samples;
+    if (r.samples == 1 && target.samples > 1) r.samples = kHookedSamples;
     r.topology = topology;
     r.strip_cut = strip && (s.Reg(kPaSuScModeCntl) >> 21 & 1);
     return r;

@@ -1767,7 +1767,7 @@ void D3D12Backend::StorePipeline(const PipelineKey& k, D3D12_SHADER_BYTECODE vs,
     pipeline_cache_.flush();
 }
 
-// the list's pipelines on the first start, whose shaders were built before it: pipelines.bin has them from then on
+// the list's pipelines, on the first start and at an MSAA setting not used before: pipelines.bin has them from then on
 void D3D12Backend::MakeRecipes() {
     RecipeSet set = TakeRecipes(ShaderTarget::Dxil);
     if (set.recipes.empty()) return;
@@ -5202,6 +5202,8 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         DropTargets();
         msaa_set_ = app::Get().msaa;
         msaa_ = Samples(msaa_set_);
+        app::PrepareShaders(app::Renderer::D3D12);
+        MakeRecipes();
         remade = true;
     }
     if (!hooks_) return;

@@ -198,7 +198,7 @@ uint32_t CreateContent(const Args& a, uint32_t overlapped) {
     CreateSymbolicLink(RootLink(root), console);
     if (a[4]) W32(a[4], reported);
     if (a[5]) W32(a[5], 0);
-    return Complete(overlapped, kErrorSuccess);
+    return Complete(overlapped, kErrorSuccess, reported);  // XGetOverlappedResult gives it too
 }
 
 }  // namespace

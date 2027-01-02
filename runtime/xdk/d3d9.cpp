@@ -2895,8 +2895,27 @@ HLE_FUNC(D3D_SetDefaultRegisters) {
 
 // Occlusion queries count on the host; other types stay with the library
 namespace {
-std::unordered_map<uint32_t, uint32_t> g_queries;  // the library's query to its own host slot, kept for life
+struct Query {
+    uint32_t slot;
+    bool open;  // begun, not ended
+};
+std::unordered_map<uint32_t, Query> g_queries;               // by the library's own
+std::array<uint32_t, gpu::kQuerySlots> g_query_slots = {};  // which of those has each host slot
+uint32_t g_next_query_slot = 0;
+
+// a slot each begin, from the query begun longest ago. Titles free queries and make new ones all the time, so a slot
+// kept for life came to be shared
+uint32_t TakeQuerySlot(uint32_t query) {
+    auto known = g_queries.find(query);
+    if (known != g_queries.end() && known->second.open) return known->second.slot;
+    uint32_t slot = g_next_query_slot++ % gpu::kQuerySlots;
+    auto last = g_queries.find(g_query_slots[slot]);
+    if (last != g_queries.end() && last->second.slot == slot) g_queries.erase(last);
+    g_query_slots[slot] = query;
+    g_queries[query] = {slot, true};
+    return slot;
 }
+}  // namespace
 
 PPC_EXTERN_FUNC(GUEST_ORIG(D3DQuery_Issue));
 PPC_EXTERN_FUNC(GUEST_ORIG(D3DQuery_GetData));
@@ -2913,12 +2932,12 @@ PPC_FUNC(GUEST(D3DQuery_Issue)) {
     // a BeginVertices draw counts in the query it was made in: a title may end its vertices inline
     FlushAllVertices();
     gpu::Backend* backend = Backend();
-    if (flags & 2) {
-        uint32_t slot = g_queries.try_emplace(query, uint32_t(g_queries.size())).first->second;
-        backend->BeginQuery(slot);
-    }
+    if (flags & 2) backend->BeginQuery(TakeQuerySlot(query));
     auto it = g_queries.find(query);
-    if (flags & 1 && it != g_queries.end()) backend->EndQuery(it->second);
+    if (flags & 1 && it != g_queries.end()) {
+        backend->EndQuery(it->second.slot);
+        it->second.open = false;
+    }
 }
 
 // (query, data, size, flags): S_FALSE while pending
@@ -2932,7 +2951,7 @@ PPC_FUNC(GUEST(D3DQuery_GetData)) {
     std::lock_guard lock(g_lock);
     auto it = g_queries.find(query);
     uint32_t samples = 0;
-    bool done = it == g_queries.end() || Backend()->QueryResult(it->second, samples);
+    bool done = it == g_queries.end() || Backend()->QueryResult(it->second.slot, samples);
     if (done && data) W32(data, samples);
     ctx.r[3] = done ? 0 : kHrPending;
 }

@@ -101,7 +101,8 @@ void Merge(Sync& into, const Sync& from) {
 void CodeGen::Line(std::string s) {
     static const std::string kSpill = "PPC_SPILL;";
     bool always = s.rfind("\t" + kSpill, 0) == 0 || s.rfind("\tif (true) {", 0) == 0;
-    bool call = always && s.find("PPC_RELOAD;") != std::string::npos;
+    bool reloads = s.find("PPC_RELOAD;") != std::string::npos || s.find("PPC_RELOAD_ALL;") != std::string::npos;
+    bool call = always && reloads;
     bool every = sync_.all || !reachable_;
     const RegSet* touched = callee_ ? &summaries_.at(callee_).touched : hook_regs_;
     RegSet stored = touched ? Both(sync_.dirty, *touched) : sync_.dirty;
@@ -394,7 +395,7 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
         jumps_.insert(i.addr);
         callees_.push_back(target);
         Line(Fmt("\tPPC_SPILL; ppc_jump_mark(uint32_t(ctx.r[3]), &jump_%08X); %s(ctx, base); "
-                 "setjmp(jump_%08X); PPC_RELOAD;",
+                 "setjmp(jump_%08X); PPC_RELOAD_ALL;",
                  i.addr, Sub(target).c_str(), i.addr));
     } else if (f == an_.functions.end()) {
         unknown_calls_ = true;
@@ -406,7 +407,8 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
     } else {
         callees_.push_back(target);
         if (!Exact(target) || sync_.all || !reachable_) {
-            Leave(Fmt("\tPPC_SPILL; %s(ctx, base); PPC_RELOAD;", Sub(target).c_str()), Arguments(target, i.addr));
+            const char* reload = KeepsAll(target) ? "PPC_RELOAD" : "PPC_RELOAD_ALL";
+            Leave(Fmt("\tPPC_SPILL; %s(ctx, base); %s;", Sub(target).c_str(), reload), Arguments(target, i.addr));
             return;
         }
         reloads_.insert(target);
@@ -538,6 +540,7 @@ void CodeGen::EmitInsn(const Insn& i) {
     if (i.op == Op::vxor && i.Ra() == i.Rb()) step_.read.vr.reset(i.Ra());
     if (i.op == Op::vxor128 && i.Va128() == i.Vb128()) step_.read.vr.reset(i.Va128());
     if (HomesArgument(i)) std::swap(step_.homed.gpr, step_.read.gpr);
+    NoteKept(i);
     step_.runs_on = !EndsPath(i) || i.op == Op::tw || i.op == Op::twi;
     EndStep();
 }
@@ -612,6 +615,7 @@ void CodeGen::EmitPass(const std::vector<uint32_t>& body, bool entry_first) {
     halves_.clear();
     flushed_.reset();
     half_loads_.clear();
+    saved_ = {};
     unknown_calls_ = false;
     callees_.clear();
     reloads_.clear();
@@ -721,10 +725,12 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         break;
     }
     std::string out = Fmt("#define PPC_SPILL%s\n#define PPC_RELOAD%s\n", RegisterBlock(written_, true).c_str(),
-                          RegisterBlock(used_, false).c_str());
+                          RegisterBlock(Without(used_, Kept(0)), false).c_str());
+    bool reloads_all = body_.find("PPC_RELOAD_ALL;") != std::string::npos;
+    if (reloads_all) out += Fmt("#define PPC_RELOAD_ALL%s\n", RegisterBlock(used_, false).c_str());
     // after a direct call: what the callee can write, of what this function keeps in locals
     for (uint32_t c : reloads_) {
-        std::string loads = RegisterBlock(Both(summaries_.at(c).written, used_), false);
+        std::string loads = RegisterBlock(Both(Without(summaries_.at(c).written, Kept(c)), used_), false);
         out += Fmt("#define PPC_RELOAD_%08X%s\n", c, loads.c_str());
     }
     std::string name = Sub(entry);
@@ -743,6 +749,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     }
     out += body_;
     out += "}\n#undef PPC_SPILL\n#undef PPC_RELOAD\n";
+    if (reloads_all) out += "#undef PPC_RELOAD_ALL\n";
     for (uint32_t c : reloads_) out += Fmt("#undef PPC_RELOAD_%08X\n", c);
     if (resume) return out + "\n";
     if (an_.cfg.trace.count(entry))

@@ -35,7 +35,14 @@ RegSet Everything() {
     return s;
 }
 
+// of those, the ones a call is not followed by loads of. Not r13, as a fiber can go on in another thread, nor v14 to
+// v31, which XDK code uses without saving them
+RegSet NotReloaded() {
+    return Registers({{1, 2}, {14, 31}}, {{14, 31}}, {{64, 127}});
+}
+
 const RegSet kPreserved = Preserved();
+const RegSet kNotReloaded = NotReloaded();
 const RegSet kEverything = Everything();
 const RegSet kArguments = Registers({{3, 10}}, {{1, 13}}, {{1, 13}});
 const RegSet kResults = Registers({{3, 4}}, {{1, 1}}, {{1, 1}});
@@ -66,6 +73,7 @@ void CodeGen::EndStep() {
         return;
     }
     Step& last = steps.back();
+    Add(step.spoils, Without(last.spoils, step.wrote));
     Add(step.read = Without(step.read, last.wrote), last.read);
     Add(step.homed = Without(step.homed, last.wrote), last.homed);
     Add(step.wrote, last.wrote);
@@ -94,6 +102,39 @@ Needed CodeGen::AfterStep(Flow& flow, size_t k) {
         needed_grew_ = needed_grew_ || !(before == results);
     }
     return after;
+}
+
+// a kept register saved before anything wrote it and loaded back later is as it was, any other write spoils it
+void CodeGen::NoteKept(const ppc::Insn& i) {
+    using ppc::Op;
+    step_.spoils = Both(step_.wrote, kNotReloaded);
+    // making a frame moves r1, every other write puts it back
+    if (!to_context_ && i.op != Op::stwu && i.op != Op::stwux) step_.spoils.gpr.reset(1);
+    bool stack = i.Ra() == 1 || i.Ra() == 12;  // the save helpers count from r12
+    switch (i.op) {
+        case Op::std:
+            if (stack && !written_.gpr[i.Rt()]) saved_.gpr.set(i.Rt());
+            break;
+        case Op::stfd:
+            if (stack && !written_.fpr[i.Rt()]) saved_.fpr.set(i.Rt());
+            break;
+        case Op::stvx:
+            if (!written_.vr[i.Rt()]) saved_.vr.set(i.Rt());
+            break;
+        case Op::stvx128:
+            if (!written_.vr[i.Vd128()]) saved_.vr.set(i.Vd128());
+            break;
+        case Op::ld:
+        case Op::lfd:
+            if (stack) step_.spoils = Without(step_.spoils, saved_);
+            break;
+        case Op::lvx:
+        case Op::lvx128:
+            step_.spoils = Without(step_.spoils, saved_);
+            break;
+        default:
+            break;
+    }
 }
 
 // flow is the caller's
@@ -167,8 +208,65 @@ void CodeGen::FindNeeded(const std::vector<uint32_t>& funcs) {
             Add(used, Both(after.through, results));
         }
     }
+    FindSpoiled();
     for (auto& [entry, flow] : flows_) flow.steps = {};
 }
+
+// the kept registers each function returns changed on some way through it, its callees' included
+void CodeGen::FindSpoiled() {
+    struct Use {
+        uint32_t callee;
+        RegSet open;  // not written again on some way from the call to the end
+    };
+    std::unordered_map<uint32_t, std::vector<Use>> uses;
+    for (auto& [entry, flow] : flows_) {
+        std::vector<RegSet> in(flow.steps.size());
+        auto after = [&](size_t k) {
+            const Step& step = flow.steps[k];
+            RegSet open;
+            if (step.returns || step.leaves || !step.tails.empty()) open = kNotReloaded;
+            if (step.runs_on && k + 1 < in.size()) Add(open, in[k + 1]);
+            for (uint32_t label : step.jumps) Add(open, in[flow.labels.at(label)]);
+            return open;
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t k = in.size(); k-- > 0;) {
+                RegSet open = Without(after(k), flow.steps[k].wrote);
+                changed = changed || !(open == in[k]);
+                in[k] = open;
+            }
+        }
+        RegSet& spoiled = spoiled_[entry];
+        for (size_t k = 0; k < in.size(); k++) {
+            const Step& step = flow.steps[k];
+            RegSet open = after(k);
+            Add(spoiled, Both(open, step.spoils));
+            if (step.call != Step::Call::None && step.callee) uses[entry].push_back({step.callee, open});
+            for (uint32_t t : step.tails)
+                if (t) uses[entry].push_back({t, kNotReloaded});
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto& [entry, calls] : uses) {
+            RegSet& spoiled = spoiled_[entry];
+            RegSet before = spoiled;
+            for (const Use& u : calls)
+                if (auto s = spoiled_.find(u.callee); s != spoiled_.end()) Add(spoiled, Both(u.open, s->second));
+            changed = changed || !(before == spoiled);
+        }
+    }
+}
+
+// what a call hands back as it was; host functions and calls through a pointer keep to the calling convention
+RegSet CodeGen::Kept(uint32_t callee) const {
+    auto s = spoiled_.find(callee);
+    if (s == spoiled_.end() || Replaced(callee)) return kNotReloaded;
+    return Without(kNotReloaded, s->second);
+}
+
+bool CodeGen::KeepsAll(uint32_t callee) const { return Kept(callee) == kNotReloaded; }
 
 // what a function leaves in the context when it returns
 RegSet CodeGen::Results(uint32_t entry) const {

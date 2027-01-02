@@ -13,6 +13,7 @@
 // stored back before each call and return. Inside a function the host compiler keeps them in host registers.
 // A store covers the registers some path wrote since the last call on it; the context still holds the others.
 // A direct call to a function without unknown calls below it stores and reloads only the registers it touches.
+// Registers the calling convention keeps are not reloaded after a callee that puts them back.
 struct RegSet {
     std::bitset<32> gpr;
     std::bitset<32> fpr;
@@ -55,6 +56,7 @@ struct Step {
     RegSet read;   // before the step writes it
     RegSet homed;  // the same, only to save the arguments a function with any number of them may have
     RegSet wrote;  // on every way through
+    RegSet spoils;  // kept registers it leaves with another value than the caller's
     Call call = Call::None;
     uint32_t at = 0;      // the call's address
     uint32_t callee = 0;  // 0 through a pointer
@@ -102,6 +104,7 @@ private:
     std::unordered_map<uint32_t, Flow> flows_;
     std::unordered_map<uint32_t, RegSet> after_call_;  // by the call's address: what is read once it returns
     RegSet any_results_;  // the same over every call to an unknown function
+    std::unordered_map<uint32_t, RegSet> spoiled_;  // by function: kept registers it returns changed
     bool needed_grew_ = false;
 
     // the function being emitted
@@ -125,6 +128,7 @@ private:
     };
     std::map<uint32_t, Half> halves_;
     std::bitset<128> flushed_;  // vector registers holding a float operation's result
+    RegSet saved_;  // kept registers on the stack as the caller had them
     std::set<uint32_t> half_loads_;  // their instructions, each with its address in a local
     bool to_context_ = false;   // it takes r1 from a saved context, so its blr may not go back to its caller
     std::vector<uint32_t> resume_at_;  // emitting the function entered at these, not at its start
@@ -179,6 +183,10 @@ private:
     // which registers are still needed (liveness.cpp)
     void EndStep();
     void FindNeeded(const std::vector<uint32_t>& funcs);
+    void NoteKept(const ppc::Insn& i);
+    void FindSpoiled();
+    RegSet Kept(uint32_t callee) const;
+    bool KeepsAll(uint32_t callee) const;
     void FollowBack(Flow& flow);
     Needed AfterStep(Flow& flow, size_t k);
     Needed BeforeCall(const Flow& flow, const Step& step, const Needed& after);

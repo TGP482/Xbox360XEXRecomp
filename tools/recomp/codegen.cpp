@@ -103,7 +103,7 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
         const Hook& h = it->second;
         if (h.after != after) continue;
         RegSet regs;
-        std::string reload = " PPC_RELOAD;";
+        std::string reload = " PPC_RELOAD_ALL;";
         if (h.regs) {
             for (const std::string& r : *h.regs) AddReg(r, regs);
             Add(used_, regs);

@@ -523,7 +523,7 @@ bool CodeGen::EmitSystem(const Insn& i) {
             return true;
         case Op::sc:
             unknown_calls_ = true;
-            Line("\tPPC_SPILL; ppc_syscall(ctx, base); PPC_RELOAD;");
+            Line("\tPPC_SPILL; ppc_syscall(ctx, base); PPC_RELOAD_ALL;");
             return true;
         default:
             return EmitTrap(i);
